@@ -7,13 +7,25 @@ on:
     branches: [ main, master ]
 
 jobs:
+  desktop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Desktop test dependencies
+        run: npm install --ignore-scripts --no-audit --no-fund --no-save --no-package-lock react@19.2.8 react-dom@19.2.8 jsdom@26.1.0 @tanstack/react-query@5.101.4
+      - name: Exercise Desktop in React
+        run: node --experimental-vm-modules --test tests/desktop.test.cjs
+
   validate-and-test:
     strategy:
       fail-fast: false
       matrix:
         os: [ ubuntu-latest, windows-latest ]
         python-version: [ "3.12", "3.14" ]
-        hermes: [ "750c82d8c6ea29fe0d431cd71d4baef86692eb64", "main" ]
+        hermes: [ "1432f26bd6df5474ce36fb3c77acf4555de283c7", "750c82d8c6ea29fe0d431cd71d4baef86692eb64", "main" ]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout codex-multi-account

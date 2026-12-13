@@ -13,8 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Changed
 - Keep Fill First priority stable through quota exhaustion and recovery. Manual moves and explicit balancing still change priority.
-- Require Hermes 1.0.1 for order-preserving credential updates.
-- Test a pinned Hermes revision and upstream main on Python 3.12 and 3.14 in CI.
+- Require Hermes 1.0.1 for order-preserving credential updates. Exercise 1.0.1, 1.0.2 and upstream main on Windows and Ubuntu with Python 3.12 and 3.14, plus React interaction tests on Node.js 22.
 - Limit automatic redemption to an identified HTTP 429 request for the default shared Codex provider and model. Show a manual option when all accounts are exhausted.
 - Synchronize virtual providers and notify Desktop once per login or JSON batch. Localize command palette actions, quota errors and sign-in feedback.
 - Recommend the top-ranked live Codex model in `codex_pool.service._recommended_codex_model()` instead of preferring `gpt-6-sol` when newer models lead the catalog.

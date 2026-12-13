@@ -71,9 +71,16 @@ Requires Hermes Agent **1.0.1 or later** for credential updates that preserve th
 
 ## Verification
 
-CI exercises Python 3.12 and 3.14 on Windows and Linux against the reference Hermes 1.0.2 revision and upstream main. Run the offline sandboxed test suite (touches zero live user files or network endpoints):
+CI runs the Python suite on Windows and Ubuntu with Python 3.12 and 3.14 against Hermes 1.0.1, 1.0.2 and upstream main. Run it from an environment with Hermes and the [CI dependencies](.github/workflows/ci.yml) available.
+
 ```powershell
 python tests/test_codex_multi_account.py
+```
+
+For Desktop, use Node.js 22 and the pinned test dependencies in the [Desktop job](.github/workflows/ci.yml). The tests mount the plugin in React with a simulated Hermes SDK and synthetic accounts.
+
+```powershell
+node --experimental-vm-modules --test tests/desktop.test.cjs
 ```
 
 The concurrent move and removal tests cover a Hermes integration detail. The plugin supplies ID-based updates to `persist_pool_entries`, which reads the iterable under the credential store lock in the tested versions. A public Hermes operation to update a row by ID under that lock would remove this dependency.
