@@ -1,0 +1,64 @@
+# Changelog
+
+All notable changes to the **Codex Multi-Account** plugin are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Changed
+- Recommend the top-ranked live Codex model in `codex_pool.service._recommended_codex_model()` instead of preferring `gpt-6-sol` when newer models lead the catalog.
+
+## [1.3.0] - 2026-12-13
+
+### Added
+- Add JSON File and Paste JSON account import (single or bulk, supporting Codex CLI `tokens`, flat snake/camelCase, 9Router `providerConnections`/`data`, and `accounts` containers while rejecting encrypted vault payloads) across `codex_pool/oauth_flow.py`, `codex_pool/service.py`, `POST /accounts/import-json`, Desktop `AddAccountDialog`, and `/codex-pool import-json` CLI and slash commands.
+
+### Changed
+- Align Codex model discovery and the Chat Model switcher (`codex_pool/virtual_providers.py`, `codex_pool/service.py`, `desktop/plugin.js`) with Hermes's live account-verified catalog (`$HERMES_HOME/provider_models_cache.json` and `client_version=99.0.0`/`0.0.0` probes), widen available selector models to 40 entries, exclude retired slugs (`gpt-5.4`, `gpt-5.4-mini`, `gpt-5.5`, `gpt-5.3-codex-spark`), and align `-900k` virtual seat context length to `872,000` tokens.
+- Update Hermes v1.0.2 compatibility across identity extraction (`chatgpt_user_id` priority and `json_import` label humanization in `codex_pool/jwt_meta.py`), dynamic `hermes_user_agent()` headers, and `validate_plugin_dir` admission checks.
+
+### Fixed
+- Persist `STATUS_EXHAUSTED` rows in `_sync_proactive_quota_benches()` and `park_account()` directly via `persist_pool_entries()` instead of `mark_exhausted_and_rotate()`, preventing synthetic `request_count` increments and `round_robin` priority rotations during administrative park/unpark and quota refreshes.
+- Sync `/codex-pool` slash `args_hint` (`__init__.py`) and CLI `argparse` help (`codex_pool/commands.py`) with all `1.2.0` subcommands (`refresh`, `move`, `activate`, `rename`, `remove`).
+- Re-arm proactive `proactive_window_pause` cooldowns via `_sync_proactive_quota_benches()` immediately after `unpark_account()`, `reset_account_cooldown()`, and `promote_account()` clear status on a `100%`-exhausted account, returning `"quota_exhausted"` from `unpark_account()`.
+
+## [1.2.0] - 2026-11-21
+
+### Added
+- Sync `100%`-used OpenAI quota windows (`7d` / `5h`) proactively into `CredentialPool` cooldowns (`reset_at`) so all four rotation modes (`fill_first`, `least_used`, `round_robin`, `random`) skip `0%` accounts on the first turn without hitting `429` errors, lifting automatically once `reset_at` passes or a banked reset is redeemed.
+- Add Main Chat routing status banner and 1-click model activation (`POST /activate-model`, Desktop `Use for Main Chat` bar, Command Palette action, and `/codex-pool activate [provider] [model]`) via `codex_pool.service.activate_chat_model()` using `hermes_cli.config` while clearing stale endpoint keys.
+- Register `MODEL_MENU_ROW_AREA` row decorator in `desktop/plugin.js` to display live remaining quota percentages beside `openai-codex` and `codex-<seat>` entries inside the Chat Composer model picker.
+- Add full Vietnamese and English UI localization (`ui_language`: `auto` / `vi` / `en` with header quick-toggle), exact local reset wall-clock tooltips on quota bars and badges, `↑` / `↓` multi-account slot reordering (`/codex-pool move`), `<=10%` low-quota amber warning on the status-bar chip, and `.github/workflows/ci.yml` cross-platform CI workflow.
+
+### Changed
+- Consolidate post-OAuth quota refresh, virtual seat sync, and event broadcast into `codex_pool.service.complete_oauth_login()` across CLI, slash, and FastAPI login flows, and remove the unused `PLUGIN_PKG_NAME` test constant.
+
+### Fixed
+- Hold `_STATE_LOCK` across the read-modify-write `_ensure_seat_map()` block inside `codex_pool.virtual_providers.sync_virtual_providers()` so concurrent first-time seat slug minting cannot clobber concurrent `quota_cache` updates.
+
+## [1.1.0] - 2026-11-18
+
+### Added
+- Detect `100%` weekly or session quota exhaustion (`quota_exhausted`) before runtime `429` errors hit, automatically promote a healthy `<100%` pooled account to `#1` during quota refresh, and pause exhausted `codex-<seat>` virtual providers until reset.
+- Add per-account banked rate-limit reset redemption (`POST /accounts/{entry_id}/redeem-reset`, Desktop `Redeem Reset (N)` dialog with early-redemption guard, and `/codex-pool redeem-reset <target> [--force]`) backed by `agent.account_usage.redeem_codex_reset_credit`.
+- Add interactive CLI and chat OAuth sign-in via `hermes codex-pool login [--browser] [--label <name>] [--reauth <target>]` and `/codex-pool login`.
+- Add `Quota Cache Refresh Interval` control to the main Desktop settings page, listen to `plugin.codex-multi-account.settings.changed` for two-way sync with Hermes's `Agent settings` sub-page, and trigger non-blocking background quota refresh when opening stale pool state.
+- Add standalone repository structure, `scripts/sync_live.py` SHA-256 deployment helper, and `tests/test_codex_multi_account.py` offline sandboxed acceptance suite.
+
+### Changed
+- Humanize generic auth mechanism labels (`device_code`, `loopback_pkce`, `oauth`) automatically using the decoded JWT email prefix (`alice` and `codex-alice`) while preserving explicit user `Rename` overrides.
+- Switch per-account quota reads in `codex_pool/service.py` and `CodexSeatProfile.fetch_account_usage` to `fetch_account_usage(..., read_only=True, identity_id=...)` so pool status polls never mutate singleton auth state and populate Hermes's per-identity model-picker cache.
+- Update the Desktop status-bar chip to display the tightest remaining window (`min(5h_left, 7d_left)`) and clarify `5h Session Window` copy as `Paused until 7d reset` when OpenAI omits the session window under `100%` weekly exhaustion.
+
+### Fixed
+- Clear expired `100%` quota exhaustion states automatically as soon as `session_reset_at` or `weekly_reset_at` passes wall-clock time instead of pinning stale exhaustion until manual refresh.
+- Prevent `rename_account` from rewriting the singleton-mirrored `device_code` row's raw source metadata in `auth.json`, persisting primary-slot custom names cleanly in `label_overrides`.
+
+## [1.0.0] - 2026-11-18
+
+### Added
+- Initial unified Hermes Agent + Desktop plugin managing multiple ChatGPT / OpenAI Codex OAuth accounts directly in `credential_pool["openai-codex"]`.
+- Non-blocking Device Code and Browser PKCE (`localhost:1455` with automatic fallback) OAuth flows with duplicate-principal detection.
+- Desktop settings UI (`Settings > Plugins > Codex Multi-Account`), status-bar indicator, Command Palette actions, 5h/7d quota bars, Park/Unpark/Promote/Reset/Rename/Remove controls, and pool selection strategy switcher.
+- Toggleable per-account virtual `ProviderProfile` seats (`codex-<seat>`) with pointer-backed `credential_pool` entries for simultaneous assignment across Models, True-MoA, and Subagent Delegation.

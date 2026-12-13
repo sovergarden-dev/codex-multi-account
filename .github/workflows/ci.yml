@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  validate-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest ]
+        python-version: [ "3.12" ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout codex-multi-account
+        uses: actions/checkout@v4
+        with:
+          path: codex-multi-account
+
+      - name: Checkout NousResearch/hermes-agent (shallow)
+        uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          depth: 1
+          path: hermes-agent
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install lint and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install ruff pyyaml httpx fastapi pydantic
+
+      - name: Check Desktop plugin JavaScript syntax
+        working-directory: codex-multi-account
+        run: node --check desktop/plugin.js
+
+      - name: Run Ruff lint
+        working-directory: codex-multi-account
+        run: ruff check --isolated --select E,F,W,B --ignore E501 --per-file-ignores "tests/*:E402" .
+
+      - name: Run sandboxed acceptance suite against Hermes core
+        working-directory: codex-multi-account
+        env:
+          PYTHONPATH: ${{ github.workspace }}/hermes-agent
+        run: python -X utf8 tests/test_codex_multi_account.py

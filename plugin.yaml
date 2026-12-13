@@ -1,0 +1,43 @@
+manifest_version: 2
+name: codex-multi-account
+version: "1.3.0"
+kind: standalone
+description: "Manage multiple ChatGPT/Codex OAuth subscriptions in Hermes Credential Pool, monitor 5h/7d quotas, redeem banked resets, and expose toggleable per-account model providers for Models, True-MoA, and subagents."
+author: "sovergarden-dev"
+license: "MIT"
+requires_hermes: ">=0.23.0"
+provides_tools: []
+provides_hooks:
+  - on_session_open
+emits:
+  - updated
+config_keys:
+  - credential_pool_strategies.openai-codex
+tags:
+  - codex
+  - chatgpt
+  - oauth
+  - multi-account
+  - credential-pool
+  - moa
+config_schema:
+  expose_account_providers:
+    type: boolean
+    default: true
+    description: "Expose each healthy, unparked Codex account as its own selectable model provider (codex-<seat>) for the Models picker, True-MoA, and subagent delegation."
+  auto_promote_least_used:
+    type: boolean
+    default: false
+    description: "When a new chat session opens, promote the healthy account with the lowest quota usage to priority 0 while keeping prompt caching stable within active sessions."
+  quota_refresh_minutes:
+    type: integer
+    default: 5
+    description: "Minimum cache TTL in minutes before re-fetching 5h Session and 7d Weekly quota windows from OpenAI."
+  ui_language:
+    type: string
+    default: "auto"
+    choices:
+      - "auto"
+      - "vi"
+      - "en"
+    description: "Display language for the Codex Multi-Account Desktop UI ('auto' follows Hermes/system locale, 'vi' selects Vietnamese, 'en' selects English)."
