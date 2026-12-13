@@ -384,7 +384,6 @@ class CodexMultiAccountSuite(unittest.TestCase):
     def test_settings_update_and_park_unpark_preserve_virtual_provider_lifecycle(self) -> None:
         from hermes_cli.model_retirement import model_retirement
         from hermes_cli.runtime_provider import _is_other_provider_inference_host, resolve_runtime_provider
-        from hermes_cli.version_info import hermes_user_agent
 
         id1, id2 = self._seed_primary_and_secondary()
         upd = service.update_plugin_settings({"quota_refresh_minutes": 15, "auto_promote_least_used": True})
@@ -430,9 +429,16 @@ class CodexMultiAccountSuite(unittest.TestCase):
         self.assertEqual(seat_prof.get_model_context_length("gpt-6.2-sol"), 500_000)
         self.assertEqual(seat_prof.get_model_context_length("gpt-6-sol"), 272_000)
         self.assertEqual(seat_prof.get_model_context_length("gpt-6.2-sol-900k"), 872_000)
-        headers = seat_prof.client_headers(base_url="https://chatgpt.com/backend-api/codex") or {}
-        self.assertEqual(headers.get("User-Agent"), hermes_user_agent("HermesAgent"))
-        self.assertNotIn("0.21.4", str(headers.get("User-Agent") or ""))
+        with patch("hermes_cli.version_info.hermes_user_agent", return_value="HermesAgent/1.0.2"):
+            headers = seat_prof.client_headers(base_url="https://chatgpt.com/backend-api/codex") or {}
+            self.assertEqual(headers.get("User-Agent"), "HermesAgent/1.0.2")
+        with (
+            patch("hermes_cli.version_info.hermes_user_agent", return_value="HermesAgent/unknown"),
+            patch.object(jwt_meta, "pkg_version", side_effect=jwt_meta.PackageNotFoundError("hermes-agent")),
+        ):
+            fallback_headers = seat_prof.client_headers(base_url="https://chatgpt.com/backend-api/codex") or {}
+            self.assertEqual(fallback_headers.get("User-Agent"), "HermesAgent/0.23.0")
+            self.assertNotIn("0.21.4", str(fallback_headers.get("User-Agent") or ""))
 
         cache_path = Path(os.environ["CODEX_HOME"]) / "models_cache.json"
         live_cache_path = self.hermes_home / "provider_models_cache.json"
