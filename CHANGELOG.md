@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Changed
 - Recommend the top-ranked live Codex model in `codex_pool.service._recommended_codex_model()` instead of preferring `gpt-6-sol` when newer models lead the catalog.
 
+### Fixed
+- Install Hermes core runtime dependencies (`ruamel.yaml`, `python-dotenv`, `requests`, `rich`, `packaging`) in `.github/workflows/ci.yml` so the sandboxed acceptance suite runs cleanly against current `hermes-agent`.
+
 ## [1.3.0] - 2026-12-13
 
 ### Added
