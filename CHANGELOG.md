@@ -26,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Clear stale JSON selections, ignore out-of-order reads and reject non-string credentials.
 - Align CLI readiness with Desktop model eligibility and document the model argument for targeted cooldown resets.
 - Stage and verify Agent and Desktop files before installation and restore previous files on replacement errors.
+- Use the supported `fetch-depth` input for the Hermes checkout and run the CI actions on their native Node.js 24 runtime.
 - Preserve independent model and runtime cooldowns when parking accounts, resuming or clearing a quota pause.
 - Reject a different account or workspace during targeted sign-in and JSON import.
 - Merge overlapping quota refreshes by account, reject empty snapshots and use unrounded usage for eligibility.
