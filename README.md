@@ -18,11 +18,12 @@ Unified Hermes Agent + Desktop plugin to connect, monitor, rotate, redeem banked
 
 ## Installation & Sync
 
-1. Sync this repository into your local Hermes installation:
+1. Close Desktop and stop the Gateway before updating. From the repository root, run
    ```powershell
    python scripts/sync_live.py
    ```
-2. In **Hermes Desktop**, open **Settings -> Plugins -> Manage plugins ->**, locate **`codex-multi-account`**, and ensure both **`Agent`** and **`Desktop`** switches are turned **ON**.
+2. The installer stages and checks the runtime files before replacing them. It restores previous files if a replacement fails. For a locked file, close the process holding the file and rerun the command. If restoration also fails, the error lists the files and the recovery directory. After a forced shutdown, rerun the installer before starting Hermes.
+3. Start the Gateway and reopen Desktop. Under **Settings → Plugins → Manage plugins**, enable both **Agent** and **Desktop** for `codex-multi-account`.
 
 ## Priority and recovery
 

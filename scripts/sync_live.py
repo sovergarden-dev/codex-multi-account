@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import shutil
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -46,42 +47,96 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _stage_and_install(home: Path, agent: Path, desktop: Path) -> None:
+    files = {agent / rel: REPO_ROOT / rel for rel in RUNTIME_REL_PATHS}
+    files[desktop / "plugin.js"] = REPO_ROOT / "desktop" / "plugin.js"
+    marker = desktop / ".hermes-package.json"
+    if not marker.exists():
+        files[marker] = None
+    for dest, source in files.items():
+        if source and not source.is_file():
+            raise FileNotFoundError(source)
+        if not dest.resolve().is_relative_to(home) or dest.is_symlink():
+            raise ValueError(f"Invalid plugin destination: {dest}")
+        if dest.exists() and not dest.is_file():
+            raise IsADirectoryError(dest)
+
+    stage = Path(tempfile.mkdtemp(prefix=".codex-pool-sync-", dir=home))
+    installed = []
+    originals = {}
+    expected = {}
+    keep_recovery = False
+    try:
+        for dest, source in files.items():
+            rel = dest.relative_to(home)
+            ready = stage / "new" / rel
+            ready.parent.mkdir(parents=True, exist_ok=True)
+            if source is None:
+                ready.write_text(json.dumps({"package": PLUGIN_ID}, indent=2) + "\n", encoding="utf-8")
+                expected[dest] = _sha256(ready)
+            else:
+                expected[dest] = _sha256(source)
+                shutil.copy2(source, ready)
+                if _sha256(ready) != expected[dest]:
+                    raise OSError(f"Staged file differs from its source: {rel}")
+            if dest.exists():
+                old = stage / "previous" / rel
+                old.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dest, old)
+                originals[dest] = old
+
+        for dest in files:
+            if dest in originals and _sha256(originals[dest]) == expected[dest]:
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(stage / "new" / dest.relative_to(home), dest)
+            installed.append(dest)
+        for dest, digest in expected.items():
+            if _sha256(dest) != digest:
+                raise OSError(f"Installed file differs from its source: {dest.relative_to(home)}")
+    except BaseException as exc:
+        failures = []
+        for dest in reversed(installed):
+            try:
+                if dest in originals:
+                    os.replace(originals[dest], dest)
+                else:
+                    dest.unlink(missing_ok=True)
+            except OSError:
+                failures.append(str(dest.relative_to(home)))
+        if failures:
+            keep_recovery = True
+            raise OSError(f"Restore these files from {stage / 'previous'}: {failures}") from exc
+        raise
+    finally:
+        if not keep_recovery:
+            shutil.rmtree(stage)
+
+
 def sync_to_hermes(hermes_home: Path) -> dict[str, object]:
-    agent_target = hermes_home / "plugins" / PLUGIN_ID
-    desktop_target = hermes_home / "desktop-plugins" / PLUGIN_ID
-    agent_target.mkdir(parents=True, exist_ok=True)
-    desktop_target.mkdir(parents=True, exist_ok=True)
+    home = hermes_home.resolve()
+    home.mkdir(parents=True, exist_ok=True)
+    agent_target = home / "plugins" / PLUGIN_ID
+    desktop_target = home / "desktop-plugins" / PLUGIN_ID
+    lock_dir = home / "plugin-data" / PLUGIN_ID
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    with (lock_dir / "install.lock").open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
 
-    synced: list[str] = []
-    mismatches: list[str] = []
-    for rel in RUNTIME_REL_PATHS:
-        src = REPO_ROOT / rel
-        dst = agent_target / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-        if _sha256(src) != _sha256(dst):
-            mismatches.append(rel)
-        synced.append(rel)
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
 
-    desktop_src = REPO_ROOT / "desktop" / "plugin.js"
-    desktop_dst = desktop_target / "plugin.js"
-    shutil.copy2(desktop_src, desktop_dst)
-    if _sha256(desktop_src) != _sha256(desktop_dst):
-        mismatches.append("desktop-plugins/plugin.js")
-
-    marker_path = desktop_target / ".hermes-package.json"
-    if not marker_path.is_file():
-        marker_path.write_text(
-            json.dumps({"package": PLUGIN_ID}, indent=2) + "\n",
-            encoding="utf-8",
-        )
-
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        _stage_and_install(home, agent_target, desktop_target)
     return {
-        "hermes_home": str(hermes_home),
+        "hermes_home": str(home),
         "agent_target": str(agent_target),
         "desktop_target": str(desktop_target),
-        "files_synced": len(synced),
-        "mismatches": mismatches,
+        "files_synced": len(RUNTIME_REL_PATHS),
+        "mismatches": [],
     }
 
 

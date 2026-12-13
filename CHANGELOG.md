@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Recommend the top-ranked live Codex model in `codex_pool.service._recommended_codex_model()` instead of preferring `gpt-6-sol` when newer models lead the catalog.
 
 ### Fixed
+- Stage and verify Agent and Desktop files before installation and restore previous files on replacement errors.
 - Preserve independent model and runtime cooldowns when parking accounts, resuming or clearing a quota pause.
 - Reject a different account or workspace during targeted sign-in and JSON import.
 - Merge overlapping quota refreshes by account, reject empty snapshots and use unrounded usage for eligibility.

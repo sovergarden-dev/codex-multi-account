@@ -896,6 +896,34 @@ class CodexMultiAccountSuite(unittest.TestCase):
 
         self.assertEqual(len(load_pool("openai-codex").entries()), 5)
 
+    def test_sync_recovers_from_locked_destination_and_missing_source(self) -> None:
+        spec = importlib.util.spec_from_file_location("sync_live", REPO_ROOT / "scripts" / "sync_live.py")
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        home = self.case_dir / "install"
+        initial = installer.sync_to_hermes(home)
+        path = Path(initial["agent_target"])
+        target = Path(initial["desktop_target"]) / "plugin.js"
+        originals = {path / rel: f"previous {rel}".encode() for rel in installer.RUNTIME_REL_PATHS}
+        originals[target] = b"previous desktop"
+        for file, content in originals.items():
+            file.write_bytes(content)
+        real_replace = os.replace
+
+        def block_desktop(src, dst):
+            if Path(dst) == target:
+                raise PermissionError("locked")
+            return real_replace(src, dst)
+
+        with patch.object(os, "replace", side_effect=block_desktop), self.assertRaises(PermissionError):
+            installer.sync_to_hermes(home)
+        self.assertEqual({file: file.read_bytes() for file in originals}, originals)
+        with patch.object(installer, "RUNTIME_REL_PATHS", (*installer.RUNTIME_REL_PATHS, "missing.py")), self.assertRaises(FileNotFoundError):
+            installer.sync_to_hermes(home)
+        self.assertEqual({file: file.read_bytes() for file in originals}, originals)
+        self.assertEqual(installer.sync_to_hermes(home)["mismatches"], [])
+        self.assertEqual(target.read_bytes(), (REPO_ROOT / "desktop" / "plugin.js").read_bytes())
+
     def test_hermes_plugin_validator_passes_with_zero_errors_and_zero_warnings(self) -> None:
         from hermes_cli.plugin_validate import validate_plugin_dir
         from pm.plugin_declarations import read_python_declaration
