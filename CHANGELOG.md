@@ -6,10 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Added
+- Show the expected Fill First slot, model-specific restrictions, reset times, a bounded local history and plugin diagnostics in Desktop.
+- Check quota in the background on session open, after turns and when Desktop reaches a reset deadline. Automatic reset redemption is opt-in and requires a fresh check across the entire pool.
+- Clear a single model restriction from an account card or with `codex-pool reset <target> <model>`.
+
 ### Changed
+- Keep Fill First priority stable through quota exhaustion and recovery. Manual moves and explicit balancing still change priority.
+- Test a pinned Hermes revision and upstream main on Python 3.12 and 3.14 in CI.
 - Recommend the top-ranked live Codex model in `codex_pool.service._recommended_codex_model()` instead of preferring `gpt-6-sol` when newer models lead the catalog.
 
 ### Fixed
+- Preserve independent model and runtime cooldowns when parking accounts, resuming or clearing a quota pause.
+- Reject a different account or workspace during targeted sign-in and JSON import.
+- Merge overlapping quota refreshes by account, reject empty snapshots and use unrounded usage for eligibility.
+- Invalidate pre-redemption quota immediately and guard against repeated reset requests after an uncertain result.
 - Install Hermes core runtime dependencies (`ruamel.yaml`, `python-dotenv`, `requests`, `rich`, `packaging`) in `.github/workflows/ci.yml` so the sandboxed acceptance suite runs cleanly against current `hermes-agent`.
 
 ## [1.3.0] - 2026-12-13

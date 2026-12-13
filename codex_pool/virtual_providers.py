@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 from agent.account_usage import AccountUsageSnapshot, fetch_account_usage
-from agent.credential_pool import STATUS_DEAD, PooledCredential, load_pool
+from agent.credential_pool import PooledCredential, load_pool
 from hermes_constants import get_hermes_home
 from providers import get_provider_profile, register_provider
 from providers.base import ProviderProfile
@@ -20,11 +20,9 @@ from utils import read_json_or_empty
 
 from . import CODEX_DEFAULT_BASE_URL, CODEX_PROVIDER_ID, SHARED_RUNTIME
 from .jwt_meta import build_seat_env_var, codex_headers_for_token, extract_account_identity, resolve_display_label
+from .availability import account_status, locked_pool
 from .service import (
-    _STATE_LOCK,
     _ensure_seat_map,
-    _entry_effective_status,
-    is_entry_parked,
     load_plugin_state,
     read_plugin_settings,
     save_plugin_state,
@@ -36,7 +34,7 @@ POINTER_SOURCE = "manual:codex_pool_ref"
 POINTER_PREFIX = "codex-pool-ref:"
 CATALOG_TTL_SECONDS = 600.0
 _SYNC_LOCK = SHARED_RUNTIME.sync_lock
-_CATALOG_CACHE: dict[str, tuple[float, list[str]]] = SHARED_RUNTIME.catalog_cache
+_CATALOG_CACHE: dict[tuple[Path, str], tuple[float, list[str]]] = SHARED_RUNTIME.catalog_cache
 
 _DEFAULT_BASE_MODELS: tuple[str, ...] = (
     "gpt-6-sol",
@@ -142,15 +140,20 @@ def _curated_codex_tuple() -> tuple[str, ...]:
     return tuple(_finalize_model_list([*_read_local_codex_cache_slugs(), *_DEFAULT_BASE_MODELS]))
 
 
-def resolve_available_codex_models() -> list[str]:
-    """Return the freshest live Codex model list (Hermes live cache -> in-memory catalog -> curated offline)."""
+def model_catalog() -> tuple[list[str], str]:
     cached = _read_hermes_cached_codex_models()
     if cached:
-        return cached
-    for _ts, cached_live in _CATALOG_CACHE.values():
-        if cached_live:
-            return list(dict.fromkeys(cached_live))
-    return list(_curated_codex_tuple())
+        return cached, "hermes"
+    home = get_hermes_home()
+    now = time.time()
+    for (owner, _), (stamp, models) in list(_CATALOG_CACHE.items()):
+        if owner == home and now - stamp < CATALOG_TTL_SECONDS and models:
+            return list(dict.fromkeys(models)), "seat"
+    return list(_curated_codex_tuple()), "local"
+
+
+def resolve_available_codex_models() -> list[str]:
+    return model_catalog()[0]
 
 
 def _fetch_live_codex_models(token: str, base_url: str) -> list[str] | None:
@@ -190,7 +193,12 @@ class CodexSeatProfile(ProviderProfile):
         entry = next((e for e in pool.entries() if e.id == self.entry_id), None)
         if entry is None:
             return None
-        if entry.last_status == STATUS_DEAD or is_entry_parked(entry):
+        state = load_plugin_state()
+        status, _, _ = account_status(
+            entry, set(state["parked_ids"]), time.time(), cached_q=state["quota_cache"].get(entry.id),
+            sole_credential=len(pool.entries()) == 1,
+        )
+        if status != "ok":
             return None
         token = (entry.runtime_api_key or entry.access_token or "").strip()
         if not token:
@@ -294,7 +302,8 @@ class CodexSeatProfile(ProviderProfile):
         explicit_base: str | None = None,
     ) -> list[str]:
         now = time.time()
-        cached = _CATALOG_CACHE.get(self.entry_id)
+        cache_key = (get_hermes_home(), self.entry_id)
+        cached = _CATALOG_CACHE.get(cache_key)
         if not force_refresh and cached is not None and (now - cached[0]) < CATALOG_TTL_SECONDS:
             return list(cached[1])
         token = (explicit_token or "").strip()
@@ -304,13 +313,13 @@ class CodexSeatProfile(ProviderProfile):
         if token:
             live = _fetch_live_codex_models(token, explicit_base or self.base_url or CODEX_DEFAULT_BASE_URL)
             if live:
-                _CATALOG_CACHE[self.entry_id] = (now, live)
+                _CATALOG_CACHE[cache_key] = (now, live)
                 return list(live)
         hermes_cached = _read_hermes_cached_codex_models()
         return hermes_cached if hermes_cached else list(_curated_codex_tuple())
 
     def invalidate_catalog_cache(self) -> None:
-        _CATALOG_CACHE.pop(self.entry_id, None)
+        _CATALOG_CACHE.pop((get_hermes_home(), self.entry_id), None)
 
     def fetch_account_usage(
         self,
@@ -369,7 +378,7 @@ def sync_virtual_providers() -> list[str]:
             expose_enabled = bool(settings.get("expose_account_providers", True))
             pool = load_pool(CODEX_PROVIDER_ID)
             entries = pool.entries()
-            with _STATE_LOCK:
+            with locked_pool():
                 state = load_plugin_state()
                 seat_slugs, changed = _ensure_seat_map(entries, state)
                 if changed:
@@ -397,7 +406,7 @@ def sync_virtual_providers() -> list[str]:
             if not seat_id:
                 continue
             cached_q = quota_cache.get(entry.id) if isinstance(quota_cache.get(entry.id), dict) else None
-            eff_status, _rem, _detail = _entry_effective_status(
+            eff_status, _rem, _detail = account_status(
                 entry,
                 parked_ids,
                 now,

@@ -30,6 +30,7 @@ from agent.credential_pool import (
 )
 
 from . import CODEX_DEFAULT_BASE_URL, CODEX_PROVIDER_ID, SHARED_RUNTIME
+from .availability import locked_pool
 from .jwt_meta import (
     extract_account_identity,
     normalize_nfc,
@@ -121,6 +122,7 @@ class OAuthLoginSession:
         }
 
 
+@locked_pool()
 def commit_oauth_tokens(
     *,
     access_token: str,
@@ -157,6 +159,11 @@ def commit_oauth_tokens(
                 "ok": False,
                 "error": "The primary 'device_code' slot is managed by Settings > Providers > Accounts. Re-authenticate there, or add this login as a separate pool account.",
             }
+        previous = extract_account_identity(target.access_token)
+        if not previous.chatgpt_account_id or not previous.subject or previous.principal_key != identity.principal_key:
+            return {"ok": False, "error": "Sign in to the same account and workspace, or add the new account separately."}
+        if is_entry_parked(target):
+            return {"ok": False, "error": "Unpark this account before reconnecting."}
         updated_label = truncate_codepoints(explicit_label, 40) or resolve_display_label(
             target.label,
             overrides.get(target.id),
@@ -954,6 +961,8 @@ def import_oauth_json_payload(
             target_entry_id=clean_target,
         )
         if not committed.get("ok"):
+            if clean_target:
+                return committed
             counts["failed"] += 1
             results.append({"outcome": "error", "error": str(committed.get("error") or "Import failed.")})
             continue

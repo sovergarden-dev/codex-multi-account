@@ -9,6 +9,7 @@ requires_hermes: ">=0.23.0"
 provides_tools: []
 provides_hooks:
   - on_session_open
+  - post_llm_call
 emits:
   - updated
 config_keys:
@@ -28,7 +29,11 @@ config_schema:
   auto_promote_least_used:
     type: boolean
     default: false
-    description: "When a new chat session opens, promote the healthy account with the lowest quota usage to priority 0 while keeping prompt caching stable within active sessions."
+    description: "Promote the least-used healthy account on session open outside Fill First mode."
+  auto_redeem_reset:
+    type: boolean
+    default: false
+    description: "Redeem one banked reset for the shared Codex pool only after confirming exhaustion on every account."
   quota_refresh_minutes:
     type: integer
     default: 5

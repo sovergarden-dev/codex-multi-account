@@ -19,6 +19,7 @@ RUNTIME_REL_PATHS: tuple[str, ...] = (
     "CHANGELOG.md",
     "LICENSE",
     "codex_pool/__init__.py",
+    "codex_pool/availability.py",
     "codex_pool/commands.py",
     "codex_pool/jwt_meta.py",
     "codex_pool/oauth_flow.py",

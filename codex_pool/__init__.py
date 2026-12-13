@@ -20,3 +20,6 @@ SHARED_RUNTIME = sys.modules.setdefault(
         oauth_manager=None,
     ),
 )
+
+vars(SHARED_RUNTIME).setdefault("refreshing", set())
+vars(SHARED_RUNTIME).setdefault("workers", set())

@@ -3,33 +3,79 @@
 from __future__ import annotations
 
 import logging
+import threading
+from contextvars import copy_context
 from typing import Any
 
+from agent.credential_pool import STRATEGY_FILL_FIRST, get_pool_strategy
+from hermes_constants import get_hermes_home
+
+from .codex_pool import CODEX_PROVIDER_ID, SHARED_RUNTIME
 from .codex_pool.commands import handle_cli_command, handle_slash_command, setup_cli_subparser
 from .codex_pool.oauth_flow import OAUTH_MANAGER
-from .codex_pool.service import balance_least_used, read_plugin_settings
+from .codex_pool.service import balance_least_used, get_pool_overview, maybe_redeem_reset, read_plugin_settings, refresh_quotas
 from .codex_pool.virtual_providers import deactivate_virtual_providers_in_memory, sync_virtual_providers
 
 logger = logging.getLogger(__name__)
 
 
-def _on_session_open(**_kwargs: Any) -> None:
-    """Promote the least-used healthy Codex account before a new session's first turn when opted in."""
+_unloaded = threading.Event()
+
+
+def _schedule_refresh(*, opening=False, model=None):
+    home = get_hermes_home()
+    with SHARED_RUNTIME.state_lock:
+        if _unloaded.is_set() or home in SHARED_RUNTIME.workers:
+            return
+        SHARED_RUNTIME.workers.add(home)
+
+    def run():
+        try:
+            if get_hermes_home() != home or _unloaded.is_set():
+                return
+            settings = read_plugin_settings()
+            refresh_quotas()
+            if _unloaded.is_set():
+                return
+            strategy = get_pool_strategy(CODEX_PROVIDER_ID) or STRATEGY_FILL_FIRST
+            if opening and settings["auto_promote_least_used"] and strategy != STRATEGY_FILL_FIRST:
+                balance_least_used()
+            if settings["auto_redeem_reset"]:
+                maybe_redeem_reset(model)
+            get_pool_overview()
+        except Exception:
+            logger.warning("Codex background quota check failed", exc_info=True)
+        finally:
+            with SHARED_RUNTIME.state_lock:
+                SHARED_RUNTIME.workers.discard(home)
+
+    worker = threading.Thread(target=copy_context().run, args=(run,), daemon=True, name="codex-quota-refresh")
     try:
-        settings = read_plugin_settings()
-        if settings.get("auto_promote_least_used"):
-            balance_least_used(refresh_if_stale=True)
-    except Exception:
-        logger.debug("codex-multi-account on_session_open balance skipped", exc_info=True)
+        worker.start()
+    except RuntimeError:
+        with SHARED_RUNTIME.state_lock:
+            SHARED_RUNTIME.workers.discard(home)
+        raise
+
+
+def _on_session_open(**_kwargs: Any) -> None:
+    _schedule_refresh(opening=True)
+
+
+def _after_turn(model=None, **_kwargs: Any) -> None:
+    _schedule_refresh(model=model)
 
 
 def _on_plugin_unload() -> None:
+    _unloaded.set()
     OAUTH_MANAGER.cancel_all()
     deactivate_virtual_providers_in_memory()
 
 
 def register(ctx: Any) -> None:
+    _unloaded.clear()
     ctx.register_hook("on_session_open", _on_session_open)
+    ctx.register_hook("post_llm_call", _after_turn)
     ctx.register_command(
         "codex-pool",
         handle_slash_command,

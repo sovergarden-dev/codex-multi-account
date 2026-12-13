@@ -9,10 +9,10 @@ Unified Hermes Agent + Desktop plugin to connect, monitor, rotate, redeem banked
    - Appends independent `PooledCredential` entries into `credential_pool["openai-codex"]` without overwriting your primary connected account.
    - Humanizes generic `device_code` labels automatically using the decoded JWT email prefix (`alice` -> `codex-alice`) and blocks accidental duplicate principals.
 2. **Quota-Aware Failover, 5h/7d Bars & Banked Reset Redemption**
-   - Reads per-account usage windows via Hermes's `agent.account_usage` (`read_only=True` with identity caching) and auto-refreshes stale windows in the background when opening the settings page.
-   - Detects `100%` weekly or session exhaustion (`Quota 0%`), syncs proactive `reset_at` cooldowns into `CredentialPool` so all four strategies (`fill_first`, `least_used`, `round_robin`, `random`) skip `0%` accounts without wasting a `429` round-trip, promotes a healthy `<100%` account to `#1`, and pauses exhausted virtual seats until reset.
+   - Checks usage through the Hermes account-usage API in read-only mode. Session open, completed turns and Desktop trigger background checks when cached data expires or a window resets. Failed checks keep the last valid values marked as uncertain.
+   - Fill First keeps the saved priority and skips exhausted accounts on the next route resolution. If slots 1 and 2 run out and recover in reverse order, selection follows 1 → 2 → 3 → 2 → 1. Pinned seats stay bound to one account. Round Robin retains Hermes's native reordering behavior.
    - 1-click **Use for Main Chat** routing banner (switches `config.yaml`'s `model` directly to `openai-codex` or a pinned `codex-<seat>`), **Redeem Reset (`N` banked)** per account, **Use Next (`#1`)**, **`↑` / `↓` slot reordering**, **Park / Unpark**, **Reset Cooldown**, **Rename**, **Remove**, **Strategy Switcher**, **Balance Least-Used**, and **Vietnamese / English UI switcher**.
-   - Live remaining quota badges inside Hermes's Chat Model Picker (`MODEL_MENU_ROW_AREA`), bottom-right status-bar indicator (`Codex <ready>/<total> · <tightest_left>%` with `<=10%` amber early warning), exact local reset wall-clock tooltips, and Command Palette (`Ctrl+K`) actions.
+   - Model-aware quota badges, a status chip showing expected priority, separate model cooldowns, a 50-event history and Desktop/Gateway diagnostics. The arrow identifies the next eligible slot for the indicated model. Actual request attribution belongs to Hermes.
 3. **Toggleable Per-Account Virtual Model Providers (`expose_account_providers`)**
    - Exposes each healthy, non-exhausted account as its own selectable provider (`codex-<seat>`) across **Models**, **True-MoA** (Proposer / Aggregator), and **Subagent Delegation** while single-use refresh tokens stay lock-serialized in `credential_pool["openai-codex"]`.
 
@@ -23,6 +23,15 @@ Unified Hermes Agent + Desktop plugin to connect, monitor, rotate, redeem banked
    python scripts/sync_live.py
    ```
 2. In **Hermes Desktop**, open **Settings -> Plugins -> Manage plugins ->**, locate **`codex-multi-account`**, and ensure both **`Agent`** and **`Desktop`** switches are turned **ON**.
+
+## Priority and recovery
+
+- After an upgrade, select **Fill First** and use the arrows to restore the order you want, including exhausted accounts. Earlier releases could replace the saved first slot. **Balance** deliberately changes that order. Automatic promotion only applies to the other strategies.
+- Choose **Use for Main Chat** with `openai-codex` to route new chats through the shared pool. A session can have its own provider. Use an individual seat to pin a separate model or agent.
+- Reconnect the same workspace and member. To change identities, add the replacement as a separate account and move it to the desired position.
+- The shortest available allowance drives the percentage. When both windows are exhausted the later deadline controls eligibility. A full window without a deadline is rechecked and its last observation holds for up to one hour.
+- Automatic redemption defaults to off. When enabled for shared Codex chat, the owning profile checks all accounts before redeeming one credit in priority order. Parked, disconnected, unverified or cooling accounts suspend automation. An uncertain result blocks another redemption pending confirmation. Manual redemption also checks for attempts in progress.
+- The local history records timestamps, slot numbers and availability changes. Open **Plugin diagnostics** for the backend and Desktop versions, catalog source, default provider and last usage check. Restart Hermes Gateway and reopen Desktop after updating the runtime files.
 
 ## Usage
 
@@ -45,7 +54,7 @@ Unified Hermes Agent + Desktop plugin to connect, monitor, rotate, redeem banked
   - `/codex-pool move <id|label|#> <slot_number>`
   - `/codex-pool activate [openai-codex|codex-<seat>] [model]`
   - `/codex-pool park <id|label|#>` / `/codex-pool unpark <id|label|#>`
-  - `/codex-pool reset [id|label|#]`
+  - `/codex-pool reset [id|label|#] [model]` clears just the specified model when both arguments are given. A bare reset clears all cooldowns on eligible accounts.
   - `/codex-pool redeem-reset <id|label|#> [--force]`
   - `/codex-pool rename <id|label|#> <new-label>`
   - `/codex-pool strategy <fill_first|least_used|round_robin|random>`
@@ -53,7 +62,7 @@ Unified Hermes Agent + Desktop plugin to connect, monitor, rotate, redeem banked
 
 ## Verification
 
-Run the offline sandboxed test suite (touches zero live user files or network endpoints):
+CI exercises Python 3.12 and 3.14 on Windows and Linux against the reference Hermes 1.0.2 revision and upstream main. Run the offline sandboxed test suite (touches zero live user files or network endpoints):
 ```powershell
 python tests/test_codex_multi_account.py
 ```

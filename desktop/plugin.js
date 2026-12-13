@@ -43,6 +43,8 @@ import {
 } from '@hermes/plugin-sdk'
 
 const PLUGIN_ID = 'codex-multi-account'
+const PROTOCOL = 2
+const DESKTOP_VERSION = '1.3.0'
 const SETTINGS_PAGE_ID = 'accounts'
 const QUERY_ROOT = ['plugin', PLUGIN_ID, 'state']
 const REFRESH_INTERVAL_PRESETS = [1, 3, 5, 10, 15, 30, 60]
@@ -53,7 +55,7 @@ const lastPrefetchByProfile = new Map()
 const MESSAGES = {
   en: {
     pageTitle: 'ChatGPT / Codex Credential Pool',
-    pageSubtitle: 'Automatic 429 and 0%-quota failover across all connected ChatGPT Plus, Pro, and Team subscriptions with zero external proxy.',
+    pageSubtitle: 'Manage ChatGPT accounts, quota windows and fallback priority.',
     readyBadge: (ok, total) => `${ok}/${total} Ready`,
     quotaZeroBadge: n => `${n} Quota 0%`,
     cooldownBadge: n => `${n} Cooldown`,
@@ -67,7 +69,38 @@ const MESSAGES = {
     errorTitle: 'Could not load Codex Multi-Account pool',
     errorDesc: 'Ensure the Python plugin codex-multi-account is enabled and Hermes backend is running.',
     retryBtn: 'Retry',
-    activeTop: 'Active #1',
+    next: 'Next priority',
+    fallback: slot => `Next priority #${slot} · backup`,
+    unknown: 'Quota unknown',
+    uncertain: 'Quota pending verification',
+    restricted: 'Model restricted',
+    entitlement: 'Plan restriction',
+    clearModel: 'Clear this model limit',
+    history: 'Availability and priority history',
+    historyEmpty: 'No changes recorded yet.',
+    events: {
+      preferred: 'Next priority', ok: 'Available again', quota_exhausted: 'Quota exhausted',
+      exhausted: 'Runtime cooldown', parked: 'Parked', dead: 'Sign-in required',
+      reset: 'Reset redeemed', auto_reset: 'Auto reset redeemed', reset_unknown: 'Reset awaiting confirmation'
+    },
+    diagnostics: 'Plugin diagnostics',
+    restart: 'Plugin files changed. Restart Hermes Gateway and reopen Desktop.',
+    sources: { hermes: 'Hermes catalog', seat: 'Account catalog', local: 'Local model list' },
+    lastChecked: 'Last quota check',
+    defaultProvider: 'Default provider',
+    focusedModel: 'Selected model',
+    selection: model => `Pool priority for ${model}`,
+    resetDone: 'Reset redeemed. Confirming the new quota.',
+    resetPending: 'Reset pending. Refresh quota before redeeming again.',
+    autoReset: 'Automatically redeem one reset',
+    autoResetDesc: 'For shared Codex chat, verify all accounts are exhausted first. Parked, disconnected or unverified accounts pause automatic redemption.',
+    reviewOrder: 'Use the arrows to set priority, even while an account is out of quota.',
+    partial: count => `Could not update ${count} account(s). Last known values are shown.`,
+    expected: (slot, label) => `Next priority #${slot} · ${label}`,
+    resetTime: when => `Resets ${when}`,
+    emptyQuota: 'No eligible account',
+    clearLimit: 'Clear restriction',
+    resetSuggestion: slot => `Pool exhausted. A reset is available on #${slot}.`,
     standby: 'Standby',
     quotaZero: detail => (detail ? `Quota 0% (${detail})` : 'Quota 0%'),
     parked: 'Parked',
@@ -112,7 +145,7 @@ const MESSAGES = {
     switchingBtn: 'Switching...',
     switchedChatToast: (prov, model) => `Main Chat switched to ${prov} / ${model}.`,
     strategyTitle: 'Pool Selection Strategy',
-    strategyDesc: 'Fill First keeps requests on the top healthy account so OpenAI Prompt Caching stays warm (recommended). All 4 modes skip 0%-quota accounts automatically.',
+    strategyDesc: 'Fill First skips unavailable accounts and returns to the first eligible slot on the next turn. Balance changes priority.',
     strategyLabels: {
       fill_first: 'Fill First (Prompt Cache optimal)',
       least_used: 'Least Used (lowest requests)',
@@ -127,7 +160,7 @@ const MESSAGES = {
     autoPromoteTitle: 'Auto-Promote Least-Used Account on New Session',
     autoPromoteDesc: 'Before a new chat session sends its first message, promotes the healthy account with the most remaining 7d/5h quota to #1 without switching mid-conversation.',
     refreshIntervalTitle: 'Quota Cache Refresh Interval',
-    refreshIntervalDesc: 'Minimum cache duration before re-checking 5h Session and 7d Weekly usage windows from OpenAI when opening this page or starting a balanced session.',
+    refreshIntervalDesc: 'Check quota on session open, after a turn and in Desktop. A window reset triggers an earlier check.',
     intervalLabel: mins => (mins === 5 ? '5 minutes (Default)' : `${mins} minute${mins === 1 ? '' : 's'}`),
     languageTitle: 'Plugin Interface Language',
     languageDesc: 'Choose Vietnamese or English for this Codex Multi-Account management page and dialogs.',
@@ -200,29 +233,57 @@ const MESSAGES = {
     removeTitle: label => (label ? `Remove "${label}" from Codex Pool?` : 'Remove Account?'),
     removeDesc: 'This deletes the pooled OAuth token from Hermes credential_pool["openai-codex"]. Other connected ChatGPT accounts will not be affected.',
     removeConfirmBtn: 'Remove Account',
-    statusbarTipNormal: (ok, total, active) => `Codex Pool: ${ok}/${total} ready (Active: ${active}) - click to manage`,
-    statusbarTipLow: (ok, total, active, pct) => `Codex Pool: ${ok}/${total} ready (${active} low at ${pct}% left) - click to manage`,
-    statusbarTipEmpty: (ok, total) => `Codex Pool: ${ok}/${total} ready - click to manage`
   },
   vi: {
     pageTitle: 'Dàn Tài Khoản ChatGPT / Codex',
-    pageSubtitle: 'Tự động xoay vòng khi quá tải (429) hoặc hết 0% hạn mức giữa các gói ChatGPT Plus, Pro, Team mà không cần cài proxy ngoài.',
-    readyBadge: (ok, total) => `${ok}/${total} Sẵn sàng`,
-    quotaZeroBadge: n => `${n} Hết 0%`,
+    pageSubtitle: 'Quản lý tài khoản ChatGPT, hạn mức và thứ tự ưu tiên.',
+    readyBadge: (ok, total) => `${ok}/${total} khả dụng`,
+    quotaZeroBadge: n => `${n} hết hạn mức`,
     cooldownBadge: n => `${n} Đang nghỉ`,
     parkedBadge: n => `${n} Tạm cất`,
     checkingBtn: 'Đang kiểm tra...',
     refreshAllBtn: 'Làm mới hạn mức',
-    balanceBtn: 'Cân bằng tự động',
+    balanceBtn: 'Cân bằng',
     addAccountBtn: '+ Thêm tài khoản ChatGPT',
     emptyTitle: 'Chưa có tài khoản ChatGPT / Codex nào trong Pool',
     emptyDesc: 'Bấm "+ Thêm tài khoản ChatGPT" ở góc trên để kết nối tài khoản đầu tiên hoặc tài khoản thứ hai.',
     errorTitle: 'Không tải được trạng thái Codex Multi-Account',
     errorDesc: 'Hãy kiểm tra plugin Python codex-multi-account đã bật và dịch vụ nền Hermes đang chạy.',
     retryBtn: 'Thử lại',
-    activeTop: 'Đang dùng #1',
+    next: 'Ưu tiên tiếp theo',
+    fallback: slot => `Ưu tiên tiếp theo #${slot} · dự phòng`,
+    unknown: 'Chưa rõ hạn mức',
+    uncertain: 'Hạn mức chờ xác minh',
+    restricted: 'Model bị giới hạn',
+    entitlement: 'Gói chưa hỗ trợ',
+    clearModel: 'Gỡ giới hạn riêng của model này',
+    history: 'Lịch sử hạn mức và ưu tiên',
+    historyEmpty: 'Chưa có thay đổi.',
+    events: {
+      preferred: 'Ưu tiên tiếp theo', ok: 'Có thể dùng lại', quota_exhausted: 'Hết hạn mức',
+      exhausted: 'Hermes tạm ngưng', parked: 'Đã tạm cất', dead: 'Cần đăng nhập lại',
+      reset: 'Đã dùng vé Reset', auto_reset: 'Đã tự dùng vé Reset', reset_unknown: 'Đang xác minh vé Reset'
+    },
+    diagnostics: 'Chẩn đoán plugin',
+    restart: 'Các bản plugin đang lệch nhau. Hãy khởi động lại Hermes Gateway rồi mở lại Desktop.',
+    sources: { hermes: 'Danh sách từ Hermes', seat: 'Danh sách từ tài khoản', local: 'Danh sách cục bộ' },
+    lastChecked: 'Lần kiểm tra hạn mức gần nhất',
+    defaultProvider: 'Nhà cung cấp mặc định',
+    focusedModel: 'Model đang chọn',
+    selection: model => `Ưu tiên trong Pool cho ${model}`,
+    resetDone: 'Đã dùng vé Reset. Đang kiểm tra hạn mức mới.',
+    resetPending: 'Đang xác minh vé Reset. Hãy làm mới hạn mức trước khi dùng tiếp.',
+    autoReset: 'Tự động dùng một vé Reset',
+    autoResetDesc: 'Áp dụng cho chat mặc định qua Codex Pool khi mọi tài khoản đều đã xác nhận hết hạn mức. Tự dừng nếu có tài khoản tạm cất, mất kết nối hoặc thiếu dữ liệu.',
+    reviewOrder: 'Dùng mũi tên để đặt thứ tự ưu tiên, kể cả khi tài khoản đang hết hạn mức.',
+    partial: count => `Chưa cập nhật được ${count} tài khoản. Đang hiển thị số liệu gần nhất.`,
+    expected: (slot, label) => `Ưu tiên tiếp theo #${slot} · ${label}`,
+    resetTime: when => `Hồi lúc ${when}`,
+    emptyQuota: 'Chưa có tài khoản phù hợp',
+    clearLimit: 'Gỡ giới hạn',
+    resetSuggestion: slot => `Cả Pool đã hết hạn mức. Tài khoản #${slot} có vé Reset.`,
     standby: 'Dự phòng',
-    quotaZero: detail => (detail ? `Hết 0% (${detail})` : 'Hết 0%'),
+    quotaZero: detail => (detail ? `Hết hạn mức (${detail})` : 'Hết hạn mức'),
     parked: 'Đã tạm cất',
     reauthRequired: 'Cần đăng nhập lại',
     cooldown: wait => (wait ? `Tạm nghỉ (${wait})` : 'Tạm nghỉ'),
@@ -242,7 +303,7 @@ const MESSAGES = {
     parkBtn: 'Tạm cất',
     resetCooldownBtn: 'Xóa thời gian chờ',
     reauthBtn: 'Đăng nhập lại',
-    checkQuotaBtn: 'Kiểm tra pin',
+    checkQuotaBtn: 'Kiểm tra hạn mức',
     renameBtn: 'Đổi tên',
     removeBtn: 'Gỡ bỏ',
     sessionWindowLabel: 'Hạn mức phiên 5 giờ',
@@ -265,7 +326,7 @@ const MESSAGES = {
     switchingBtn: 'Đang chuyển...',
     switchedChatToast: (prov, model) => `Đã chuyển khung Chat chính sang ${prov} / ${model}.`,
     strategyTitle: 'Chế độ xoay vòng tài khoản',
-    strategyDesc: 'Fill First giữ cố định trên tài khoản khoẻ #1 để giữ bộ nhớ đệm tốc độ cao của OpenAI (khuyên dùng). Cả 4 chế độ đều tự động né tài khoản 0%.',
+    strategyDesc: 'Fill First giữ thứ tự đã đặt và quay về tài khoản ưu tiên khi dùng được ở lượt tiếp theo. Bấm Cân bằng để đổi thứ tự.',
     strategyLabels: {
       fill_first: 'Fill First (Ưu tiên #1, tối ưu bộ nhớ đệm)',
       least_used: 'Least Used (Chọn tài khoản ít lượt gọi nhất)',
@@ -280,7 +341,7 @@ const MESSAGES = {
     autoPromoteTitle: 'Tự đẩy tài khoản còn nhiều hạn mức nhất lên #1 khi mở cuộc trò chuyện mới',
     autoPromoteDesc: 'Trước tin nhắn đầu tiên của phiên chat mới, tự đưa tài khoản còn dư nhiều hạn mức 7d/5h nhất lên #1 mà không ngắt quãng giữa cuộc trò chuyện đang chạy.',
     refreshIntervalTitle: 'Chu kỳ tự cập nhật hạn mức',
-    refreshIntervalDesc: 'Thời gian lưu đệm tối thiểu trước khi tự kiểm tra lại hạn mức 5 giờ và 7 ngày từ OpenAI khi mở trang này hoặc bắt đầu phiên mới.',
+    refreshIntervalDesc: 'Kiểm tra khi mở phiên, sau mỗi lượt chat và trên Desktop. Kiểm tra sớm hơn khi đến giờ hồi.',
     intervalLabel: mins => (mins === 5 ? '5 phút (Mặc định)' : `${mins} phút`),
     languageTitle: 'Ngôn ngữ trang quản lý Plugin',
     languageDesc: 'Chọn Tiếng Việt hoặc Tiếng Anh cho toàn bộ nút bấm, giải thích và hộp thoại trong trang Codex Multi-Account.',
@@ -353,9 +414,6 @@ const MESSAGES = {
     removeTitle: label => (label ? `Gỡ "${label}" khỏi Codex Pool?` : 'Gỡ tài khoản?'),
     removeDesc: 'Thao tác này xóa khóa đăng nhập của tài khoản này khỏi kho credential_pool["openai-codex"]. Các tài khoản ChatGPT khác vẫn giữ nguyên.',
     removeConfirmBtn: 'Gỡ tài khoản',
-    statusbarTipNormal: (ok, total, active) => `Codex Pool: ${ok}/${total} sẵn sàng (Đang dùng: ${active}) - bấm để quản lý`,
-    statusbarTipLow: (ok, total, active, pct) => `Codex Pool: ${ok}/${total} sẵn sàng (Chú ý: ${active} chỉ còn ${pct}%) - bấm để quản lý`,
-    statusbarTipEmpty: (ok, total) => `Codex Pool: ${ok}/${total} sẵn sàng - bấm để quản lý`
   }
 }
 
@@ -393,13 +451,19 @@ function clampPct(val) {
   return Math.max(0, Math.min(100, val))
 }
 
+function displayPercent(value) {
+  if (value > 0 && value < 1) return '<1'
+  if (value > 99 && value < 100) return '>99'
+  return Math.round(value)
+}
+
 function tightestRemainingPct(quota) {
-  if (!quota || typeof quota !== 'object') return null
+  if (!quota || quota.uncertain || typeof quota !== 'object') return null
   const s = clampPct(quota.session_used_pct)
   const w = clampPct(quota.weekly_used_pct)
   const candidates = []
-  if (s !== null) candidates.push(Math.round(100 - s))
-  if (w !== null) candidates.push(Math.round(100 - w))
+  if (s !== null) candidates.push(100 - s)
+  if (w !== null) candidates.push(100 - w)
   if (candidates.length === 0) return null
   return Math.min(...candidates)
 }
@@ -449,10 +513,13 @@ function formatCooldownSeconds(seconds) {
   return `${mins}m`
 }
 
-function statusMeta(account, firstReadyId, copy) {
+function statusMeta(account, nextSlot, copy) {
   if (account.status === 'ok') {
-    const isTopActive = firstReadyId ? account.id === firstReadyId : account.index === 1
-    return { tone: 'good', badge: 'success', text: isTopActive ? copy.activeTop : copy.standby }
+    if (account.model_blocked) return { tone: 'warn', badge: 'warn', text: copy.restricted }
+    if (account.index === nextSlot) {
+      return { tone: 'good', badge: 'success', text: nextSlot === 1 ? copy.next : copy.fallback(nextSlot) }
+    }
+    return { tone: 'muted', badge: 'muted', text: copy.standby }
   }
   if (account.status === 'quota_exhausted') {
     const wait = formatCooldownSeconds(account.cooldown_remaining_seconds)
@@ -490,7 +557,7 @@ function QuotaBar({ label, usedPct, resetIso, fetchedAt, blockedByWeekly, copy, 
   const exactWall = formatExactResetWallClock(resetIso, lang)
   let summaryText = copy.notFetchedYet
   if (pct !== null) {
-    summaryText = copy.barSummary(Math.round(100 - pct), Math.round(pct), resetText)
+    summaryText = copy.barSummary(displayPercent(100 - pct), displayPercent(pct), resetText)
   } else if (blockedByWeekly) {
     summaryText = copy.pausedUntilWeekly
   } else if (fetchedAt) {
@@ -550,6 +617,10 @@ function ChatModelBanner({ chatModel, accounts, busy, copy, onActivate }) {
 
   if (!chatModel || accounts.length === 0) return null
 
+  const canServe = accounts.some(account =>
+    account.status === 'ok' && !modelBlocked(account, draftModel) &&
+    (draftTarget === 'openai-codex' || account.virtual_provider_id === draftTarget)
+  )
   const isHealthyCodex = Boolean(chatModel.using_any_codex)
   const hasDraftChange =
     !isHealthyCodex || draftTarget !== (chatModel.provider || '') || draftModel !== (chatModel.model || '')
@@ -614,13 +685,14 @@ function ChatModelBanner({ chatModel, accounts, busy, copy, onActivate }) {
           ...availableModels.map(mid => h(SelectItem, { key: mid, value: mid, className: 'font-mono text-xs' }, mid))
         )
       ),
+      !canServe && h('span', { className: 'text-xs text-muted-foreground' }, copy.emptyQuota),
       hasDraftChange &&
         h(
           Button,
           {
             size: 'sm',
             variant: isHealthyCodex ? 'secondary' : 'default',
-            disabled: busy,
+            disabled: !canServe || busy,
             onClick: () => onActivate(draftTarget, draftModel)
           },
           busy ? copy.switchingBtn : isHealthyCodex ? copy.applyChatModelBtn : copy.useForChatBtn
@@ -1199,7 +1271,7 @@ function RedeemResetDialog({ account, open, onClose, onRedeem, copy }) {
       setSubmitting(false)
       setErr('')
     }
-  }, [open, account])
+  }, [open, account?.id])
 
   async function handleConfirm() {
     if (!account) return
@@ -1271,7 +1343,8 @@ function RedeemResetDialog({ account, open, onClose, onRedeem, copy }) {
 function AccountCard({
   account,
   totalAccounts,
-  firstReadyId,
+  nextSlot,
+  resetPending,
   busy,
   copy,
   lang,
@@ -1285,7 +1358,7 @@ function AccountCard({
   onRemoveClick,
   onRefreshOne
 }) {
-  const meta = statusMeta(account, firstReadyId, copy)
+  const meta = statusMeta(account, nextSlot, copy)
   const q = account.quota || {}
   const bankedResets = typeof q.banked_resets === 'number' ? q.banked_resets : 0
   const details = Array.isArray(q.details) ? q.details : []
@@ -1351,6 +1424,8 @@ function AccountCard({
           account.email && h('span', null, account.email),
           h('span', { className: 'font-mono text-xs' }, `id:${account.id}`),
           h('span', { className: 'tabular-nums' }, copy.turnsServed(account.request_count || 0)),
+          exactExhaustedWall && h('span', null, copy.resetTime(exactExhaustedWall)),
+          q.uncertain && account.status !== 'parked' && h(Badge, { variant: 'warn' }, q.fetched_at ? copy.uncertain : copy.unknown),
           bankedResets > 0 &&
             h('span', { className: 'font-medium text-foreground/85 tabular-nums' }, copy.resetsBanked(bankedResets)),
           q.fetched_at &&
@@ -1360,7 +1435,7 @@ function AccountCard({
       h(
         'div',
         { className: 'flex flex-wrap items-center gap-1.5' },
-        totalAccounts >= 3 &&
+        totalAccounts >= 2 &&
           account.status !== 'dead' &&
           h(
             Fragment,
@@ -1398,7 +1473,7 @@ function AccountCard({
           ),
         account.index > 1 &&
           account.status !== 'dead' &&
-          account.status !== 'quota_exhausted' &&
+          account.status !== 'parked' &&
           h(
             Button,
             { size: 'sm', variant: 'secondary', disabled: busy, onClick: () => onMovePriority(account.id, 0) },
@@ -1411,8 +1486,8 @@ function AccountCard({
             {
               size: 'sm',
               variant: account.status === 'quota_exhausted' ? 'default' : 'outline',
-              disabled: busy,
-              onClick: () => onRedeemClick(account)
+              disabled: busy || resetPending || account.status === 'parked',
+              onClick: () => onRedeemClick(account.id)
             },
             copy.redeemBtn(bankedResets)
           ),
@@ -1486,6 +1561,14 @@ function AccountCard({
         lang
       })
     ),
+    ...(account.model_cooldowns || []).map(limit =>
+      h('div', { key: limit.model, className: 'flex flex-wrap items-center gap-2 text-xs' },
+        h(Badge, { variant: 'warn' }, limit.model),
+        h('span', null, limit.kind === 'entitlement' ? copy.entitlement : copy.resetTime(formatExactResetWallClock(limit.until * 1000, lang))),
+        account.status !== 'parked' && account.status !== 'dead' &&
+          h(Button, { variant: 'ghost', size: 'sm', disabled: busy, title: copy.clearModel, onClick: () => onReset(account.id, limit.model) }, copy.clearLimit)
+      )
+    ),
     (details.length > 0 || account.last_error_message || q.last_error) &&
       h(
         'div',
@@ -1498,8 +1581,79 @@ function AccountCard({
             h(StatusDot, { tone: 'warn' }),
             copy.lastPoolNote(account.last_error_message)
           ),
-        q.last_error && !q.session_used_pct && h('span', { className: 'text-muted-foreground/80' }, copy.quotaNote(q.last_error))
+        q.last_error && h('span', { className: 'text-muted-foreground/80' }, copy.quotaNote(q.last_error))
       )
+  )
+}
+
+function usePoolState(ctx, queryKey) {
+  const query = useQuery({
+    queryKey,
+    queryFn: () => ctx.rest('/state'),
+    staleTime: 15_000,
+    refetchInterval: current => {
+      const due = current.state.data?.next_check_at
+      return due ? Math.max(5_000, Math.min(60_000, due * 1000 - Date.now() + 500)) : 60_000
+    }
+  })
+  const due = query.data?.diagnostics?.protocol === PROTOCOL && query.data.quota_stale
+  useEffect(() => {
+    if (!due) return
+    void queryClient.fetchQuery({
+      queryKey: [...queryKey, 'refresh'],
+      staleTime: 10_000,
+      retry: false,
+      queryFn: async () => {
+        await ctx.rest('/refresh-quota', { method: 'POST', body: { force: false } })
+        await queryClient.invalidateQueries({ queryKey, exact: true })
+        return true
+      }
+    }).catch(() => queryClient.invalidateQueries({ queryKey, exact: true, refetchType: 'none' }))
+  }, [ctx, queryKey, due, query.dataUpdatedAt])
+  return query
+}
+
+function modelBlocked(account, model) {
+  return account.model_cooldowns?.some(limit => limit.model === model && limit.until * 1000 > Date.now())
+}
+
+function PoolDetails({ data, lang, copy }) {
+  const selected = useValue(host.state.model)
+  const info = data.diagnostics
+  const history = data.history || []
+  const incompatible = info?.protocol !== PROTOCOL || info?.backend_version !== DESKTOP_VERSION || info?.restart_required
+  const lastChecked = info?.last_quota_at ? formatExactResetWallClock(info.last_quota_at * 1000, lang) : copy.notFetchedYet
+  const rows = [
+    ['Desktop', DESKTOP_VERSION],
+    ['Backend', info?.backend_version || '–'],
+    [copy.defaultProvider, data.chat_model?.provider || '–'],
+    [copy.focusedModel, selected || '–'],
+    [copy.sources[data.chat_model?.catalog_source] || 'Models', data.chat_model?.available_models?.length ?? '–'],
+    [copy.lastChecked, lastChecked]
+  ]
+  return h('div', { className: 'grid gap-3 text-xs text-muted-foreground' },
+    incompatible && h('p', { className: 'text-destructive', role: 'alert' }, copy.restart),
+    h('details', null,
+      h('summary', { className: 'cursor-pointer text-sm text-foreground' }, copy.history),
+      h('div', { className: 'mt-2 grid max-h-60 gap-2 overflow-auto' },
+        history.length === 0 && copy.historyEmpty,
+        ...history.map((event, index) =>
+          h('div', { key: index, className: 'flex flex-wrap gap-3 tabular-nums' },
+            h('time', null, formatExactResetWallClock(event.at * 1000, lang)),
+            h('span', null, '#' + event.slot),
+            h('span', null, copy.events[event.kind])
+          )
+        )
+      )
+    ),
+    h('details', { open: incompatible || undefined },
+      h('summary', { className: 'cursor-pointer text-sm text-foreground' }, copy.diagnostics),
+      h('dl', { className: 'mt-2 grid gap-2 sm:grid-cols-2' },
+        ...rows.map(([label, value]) => h('div', { key: label, className: 'flex flex-wrap gap-2' },
+          h('dt', null, label), h('dd', { className: 'text-foreground' }, String(value))
+        ))
+      )
+    )
   )
 }
 
@@ -1509,7 +1663,6 @@ function CodexMultiAccountSettingsPage({ ctx }) {
   const appLocale = i18nCtx?.locale || 'en'
   const activeProfile = useValue(host.state.profile)
   const queryKey = useMemo(() => [...QUERY_ROOT, activeProfile || 'default'], [activeProfile])
-  const autoRefreshSigRef = useRef('')
 
   const [addModalOpen, setAddModalOpen] = useState(false)
   const [reauthTarget, setReauthTarget] = useState(null)
@@ -1517,10 +1670,7 @@ function CodexMultiAccountSettingsPage({ ctx }) {
   const [removeTarget, setRemoveTarget] = useState(null)
   const [redeemTarget, setRedeemTarget] = useState(null)
 
-  const stateQuery = useQuery({
-    queryKey,
-    queryFn: () => ctx.rest('/state')
-  })
+  const stateQuery = usePoolState(ctx, queryKey)
 
   const data = stateQuery.data || {}
   const settings = data.settings || {
@@ -1576,7 +1726,9 @@ function CodexMultiAccountSettingsPage({ ctx }) {
     onSuccess: ({ res, silent }) => {
       refreshPoolState(res, false)
       if (!silent) {
-        host.notify(copy.refreshedToast)
+        const failed = Object.keys(res?.refresh_result?.errors || {}).length
+        if (failed) host.notifyError(copy.partial(failed))
+        else host.notify(copy.refreshedToast)
       }
     },
     onError: (err, vars) => {
@@ -1599,14 +1751,6 @@ function CodexMultiAccountSettingsPage({ ctx }) {
   })
 
   const accounts = Array.isArray(data.accounts) ? data.accounts : []
-
-  useEffect(() => {
-    if (!data?.quota_stale || accounts.length === 0 || refreshQuotasMutation.isPending) return
-    const sig = `${activeProfile || 'default'}:${accounts.map(a => `${a.id}:${a.quota?.fetched_at || 0}`).join(',')}`
-    if (autoRefreshSigRef.current === sig) return
-    autoRefreshSigRef.current = sig
-    refreshQuotasMutation.mutate({ entryId: null, force: false, silent: true })
-  }, [activeProfile, accounts, data?.quota_stale, refreshQuotasMutation])
 
   if (stateQuery.isLoading) {
     return h(
@@ -1643,8 +1787,10 @@ function CodexMultiAccountSettingsPage({ ctx }) {
     balanceMutation.isPending ||
     activateModelMutation.isPending
   const activeSeatIds = accounts.map(a => a.virtual_provider_id).filter(Boolean)
-  const firstReadyAccount = accounts.find(a => a.status === 'ok')
-  const firstReadyId = firstReadyAccount ? firstReadyAccount.id : null
+  const resetOption = accounts.every(a => a.status === 'quota_exhausted' && !a.quota?.uncertain)
+    ? accounts.find(a => !a.model_blocked && a.quota?.banked_resets > 0)
+    : null
+  const redeemAccount = accounts.find(a => a.id === redeemTarget)
   const currentRefreshMin = Number(settings.quota_refresh_minutes) || 5
   const intervalChoices = REFRESH_INTERVAL_PRESETS.includes(currentRefreshMin)
     ? REFRESH_INTERVAL_PRESETS
@@ -1667,7 +1813,7 @@ function CodexMultiAccountSettingsPage({ ctx }) {
           h(
             Badge,
             { variant: summary.healthy > 0 ? 'success' : summary.total > 0 ? 'warn' : 'muted' },
-            copy.readyBadge(summary.healthy, summary.total)
+            copy.readyBadge(summary.eligible ?? summary.healthy, summary.total)
           ),
           (summary.quota_exhausted || 0) > 0 && h(Badge, { variant: 'warn' }, copy.quotaZeroBadge(summary.quota_exhausted)),
           summary.exhausted > 0 && h(Badge, { variant: 'warn' }, copy.cooldownBadge(summary.exhausted)),
@@ -1730,6 +1876,13 @@ function CodexMultiAccountSettingsPage({ ctx }) {
       copy,
       onActivate: (provider, model) => activateModelMutation.mutate({ provider, model })
     }),
+    accounts.length > 0 && h('div', { className: 'grid gap-1 text-xs text-muted-foreground' },
+      summary.model && h('span', null, copy.selection(summary.model)),
+      strategy === 'fill_first' && accounts.length > 1 && h('span', null, copy.reviewOrder),
+      data.reset_pending && data.reset_status !== 'reset' && h('span', { role: 'status' }, copy.resetPending),
+      data.reset_pending && data.reset_status === 'reset' && summary.unknown > 0 && h('span', { role: 'status' }, copy.resetDone),
+      !data.reset_pending && resetOption && h('span', { role: 'status' }, copy.resetSuggestion(resetOption.index))
+    ),
     accounts.length === 0
       ? h(
           'div',
@@ -1747,7 +1900,8 @@ function CodexMultiAccountSettingsPage({ ctx }) {
               key: acc.id,
               account: acc,
               totalAccounts: accounts.length,
-              firstReadyId,
+              nextSlot: summary.next_slot,
+              resetPending: data.reset_pending,
               busy: anyBusy,
               copy,
               lang,
@@ -1755,7 +1909,7 @@ function CodexMultiAccountSettingsPage({ ctx }) {
                 runAction.mutate({ path: `/accounts/${encodeURIComponent(id)}/promote`, body: { priority } }),
               onPark: id => runAction.mutate({ path: `/accounts/${encodeURIComponent(id)}/park`, body: {} }),
               onUnpark: id => runAction.mutate({ path: `/accounts/${encodeURIComponent(id)}/unpark`, body: {} }),
-              onReset: id => runAction.mutate({ path: `/accounts/${encodeURIComponent(id)}/reset`, body: {} }),
+              onReset: (id, model) => runAction.mutate({ path: `/accounts/${encodeURIComponent(id)}/reset`, body: { model } }),
               onRedeemClick: target => setRedeemTarget(target),
               onReauth: target => {
                 setReauthTarget(target)
@@ -1807,6 +1961,13 @@ function CodexMultiAccountSettingsPage({ ctx }) {
           })
       }),
       h(ToggleRow, {
+        label: copy.autoReset,
+        description: copy.autoResetDesc,
+        checked: Boolean(settings.auto_redeem_reset),
+        disabled: anyBusy || data.diagnostics?.protocol !== PROTOCOL,
+        onChange: on => runAction.mutate({ path: '/settings', body: { auto_redeem_reset: on } })
+      }),
+      strategy !== 'fill_first' && h(ToggleRow, {
         label: copy.autoPromoteTitle,
         description: copy.autoPromoteDesc,
         checked: Boolean(settings.auto_promote_least_used),
@@ -1864,6 +2025,7 @@ function CodexMultiAccountSettingsPage({ ctx }) {
         )
       })
     ),
+    h(PoolDetails, { data, copy, lang }),
     h(AddAccountDialog, {
       ctx,
       open: addModalOpen,
@@ -1889,8 +2051,8 @@ function CodexMultiAccountSettingsPage({ ctx }) {
       }
     }),
     h(RedeemResetDialog, {
-      account: redeemTarget,
-      open: Boolean(redeemTarget),
+      account: redeemAccount,
+      open: Boolean(redeemAccount),
       copy,
       onClose: () => setRedeemTarget(null),
       onRedeem: async (id, force) => {
@@ -1926,11 +2088,7 @@ function CodexPoolStatusbarChip({ ctx }) {
   const activeProfile = useValue(host.state.profile)
   const queryKey = useMemo(() => [...QUERY_ROOT, activeProfile || 'default'], [activeProfile])
 
-  const stateQuery = useQuery({
-    queryKey,
-    queryFn: () => ctx.rest('/state'),
-    staleTime: 60_000
-  })
+  const stateQuery = usePoolState(ctx, queryKey)
 
   const data = stateQuery.data
   const total = data?.summary?.total ?? 0
@@ -1938,20 +2096,24 @@ function CodexPoolStatusbarChip({ ctx }) {
 
   const lang = resolveUiLang(data?.settings?.ui_language, appLocale)
   const copy = MESSAGES[lang] || MESSAGES.en
-  const healthy = data?.summary?.healthy ?? 0
-  const accounts = Array.isArray(data?.accounts) ? data.accounts : []
-  const topActive = accounts.find(a => a.status === 'ok') || accounts[0]
-  const minLeft = healthy > 0 ? tightestRemainingPct(topActive?.quota) : 0
-  const leftText = minLeft !== null ? ` · ${minLeft}%` : ''
-  const isLowQuota = healthy > 0 && minLeft !== null && minLeft <= LOW_QUOTA_WARN_PCT
-  const tone = healthy === 0 ? 'bad' : isLowQuota ? 'warn' : 'good'
-
-  let tipText = copy.statusbarTipEmpty(healthy, total)
-  if (topActive && healthy > 0) {
-    tipText = isLowQuota
-      ? copy.statusbarTipLow(healthy, total, topActive.label, minLeft)
-      : copy.statusbarTipNormal(healthy, total, topActive.label)
-  }
+  const healthy = data.summary.eligible ?? data.summary.healthy
+  const accounts = data.accounts || []
+  const preferred = accounts.find(a => a.index === data.summary.next_slot)
+  const minLeft = tightestRemainingPct(preferred?.quota)
+  const next = preferred ? ' · → #' + preferred.index : ''
+  const leftText = next + (minLeft !== null ? ' · ' + displayPercent(minLeft) + '%' : '')
+  const low = minLeft !== null && minLeft <= LOW_QUOTA_WARN_PCT
+  const tone = healthy === 0 ? 'bad' : low || preferred?.quota?.uncertain ? 'warn' : 'good'
+  const primary = accounts[0]
+  const tipText = [
+    preferred ? copy.expected(preferred.index, preferred.label) : copy.readyBadge(healthy, total),
+    preferred?.index > 1 && '#1 ' + statusMeta(primary, data.summary.next_slot, copy).text,
+    data.summary.model,
+    data.chat_model?.provider && copy.defaultProvider + ' · ' + data.chat_model.provider,
+    primary?.status === 'quota_exhausted' && primary.cooldown_remaining_seconds &&
+      copy.resetTime(formatExactResetWallClock(Date.now() + primary.cooldown_remaining_seconds * 1000, lang)),
+    preferred?.quota?.uncertain && copy.unknown
+  ].filter(Boolean).join(' · ')
 
   return h(
     Tip,
@@ -1996,27 +2158,22 @@ function decorateCodexModelMenuRow(ctx, row) {
   if (accounts.length === 0) return null
 
   if (providerSlug === 'openai-codex') {
-    const healthy = cached.summary?.healthy ?? 0
-    const total = cached.summary?.total ?? accounts.length
-    if (healthy === 0) {
-      return { badge: '0%' }
-    }
-    const topActive = accounts.find(a => a.status === 'ok') || accounts[0]
-    const minLeft = tightestRemainingPct(topActive?.quota)
-    return {
-      badge: minLeft !== null ? `${minLeft}% · ${healthy}/${total}` : `${healthy}/${total}`
-    }
+    const eligible = accounts.filter(a => a.status === 'ok' && !modelBlocked(a, row.model))
+    const total = accounts.length
+    const first = cached.strategy === 'fill_first' ? eligible[0] : null
+    const left = tightestRemainingPct(first?.quota)
+    const prefix = left === null ? '' : displayPercent(left) + '% · '
+    return { badge: prefix + eligible.length + '/' + total }
   }
 
   const matchedSeat = accounts.find(
     a => a.virtual_provider_id === providerSlug || a.assigned_seat_id === providerSlug
   )
   if (!matchedSeat) return null
-  if (matchedSeat.status !== 'ok') {
-    return { badge: '0%' }
-  }
+  if (matchedSeat.status === 'quota_exhausted') return { badge: '0%' }
+  if (matchedSeat.status !== 'ok' || modelBlocked(matchedSeat, row.model)) return { badge: '—' }
   const seatLeft = tightestRemainingPct(matchedSeat.quota)
-  return seatLeft !== null ? { badge: `${seatLeft}%` } : null
+  return seatLeft !== null ? { badge: `${displayPercent(seatLeft)}%` } : null
 }
 
 export default {
@@ -2121,9 +2278,12 @@ export default {
           run: () => {
             ctx
               .rest('/refresh-quota', { method: 'POST', body: { entry_id: null, force: true } })
-              .then(() => {
+              .then(res => {
                 syncUiCaches()
-                host.notify('Refreshed ChatGPT 5h / 7d usage windows.')
+                const copy = MESSAGES[resolveUiLang(res.settings?.ui_language, 'en')] || MESSAGES.en
+                const failed = Object.keys(res.refresh_result?.errors || {}).length
+                if (failed) host.notifyError(copy.partial(failed))
+                else host.notify(copy.refreshedToast)
               })
               .catch(err => host.notifyError(err instanceof Error ? err.message : 'Quota refresh failed.'))
           }

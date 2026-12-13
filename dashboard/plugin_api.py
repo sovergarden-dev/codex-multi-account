@@ -99,6 +99,10 @@ class RedeemResetBody(BaseModel):
     force: bool = False
 
 
+class ResetBody(BaseModel):
+    model: str | None = Field(default=None, min_length=1)
+
+
 class StrategyBody(BaseModel):
     strategy: str
 
@@ -106,6 +110,7 @@ class StrategyBody(BaseModel):
 class SettingsBody(BaseModel):
     expose_account_providers: bool | None = None
     auto_promote_least_used: bool | None = None
+    auto_redeem_reset: bool | None = None
     quota_refresh_minutes: int | None = None
     ui_language: str | None = None
 
@@ -129,8 +134,10 @@ def api_get_state(refresh_quota: bool = False) -> dict[str, Any]:
 
 @router.post("/refresh-quota")
 def api_refresh_quota(body: RefreshQuotaBody) -> dict[str, Any]:
-    _unwrap_or_400(refresh_quotas(entry_id=body.entry_id, force=body.force))
-    return get_pool_overview(refresh_quota=False)
+    result = _unwrap_or_400(refresh_quotas(entry_id=body.entry_id, force=body.force))
+    state = get_pool_overview(refresh_quota=False)
+    state["refresh_result"] = result
+    return state
 
 
 @router.post("/oauth/start")
@@ -192,8 +199,8 @@ def api_unpark_account(entry_id: str) -> dict[str, Any]:
 
 
 @router.post("/accounts/{entry_id}/reset")
-def api_reset_account(entry_id: str) -> dict[str, Any]:
-    _unwrap_or_400(reset_account_cooldown(entry_id))
+def api_reset_account(entry_id: str, body: ResetBody | None = None) -> dict[str, Any]:
+    _unwrap_or_400(reset_account_cooldown(entry_id, model=body.model if body else None))
     return get_pool_overview(refresh_quota=False)
 
 

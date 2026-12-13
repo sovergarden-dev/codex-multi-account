@@ -10,6 +10,8 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 import unittest
 from pathlib import Path
@@ -162,7 +164,7 @@ class CodexMultiAccountSuite(unittest.TestCase):
         self.assertEqual(renamed["label"], "Nguyễn Công Việc")
         self.assertEqual(renamed["virtual_provider_id"], "codex-nguyen-cong-viec")
 
-    def test_detects_100_percent_weekly_exhaustion_demotes_leader_and_pauses_seat(self) -> None:
+    def test_weekly_exhaustion_preserves_priority_and_pauses_seat(self) -> None:
         id1, id2 = self._seed_primary_and_secondary()
         now_dt = datetime.now(UTC)
 
@@ -198,17 +200,18 @@ class CodexMultiAccountSuite(unittest.TestCase):
         with patch.object(service, "fetch_account_usage", side_effect=_fake_usage):
             ref_res = service.refresh_quotas(force=True)
         self.assertTrue(ref_res["ok"])
-        self.assertTrue(ref_res["data"]["leader_rotated"])
+        self.assertFalse(ref_res["data"]["leader_rotated"])
 
         overview = service.get_pool_overview(refresh_quota=False)
         self.assertEqual(overview["summary"]["healthy"], 1)
         self.assertEqual(overview["summary"]["quota_exhausted"], 1)
-        self.assertEqual(overview["accounts"][0]["id"], id2)
-        self.assertEqual(overview["accounts"][0]["status"], "ok")
-        self.assertEqual(overview["accounts"][0]["quota"]["banked_resets"], 2)
-        self.assertEqual(overview["accounts"][0]["quota"]["details"], ["Credits balance: $12.50"])
+        self.assertEqual(overview["summary"]["next_slot"], 2)
+        self.assertEqual(overview["accounts"][1]["id"], id2)
+        self.assertEqual(overview["accounts"][1]["status"], "ok")
+        self.assertEqual(overview["accounts"][1]["quota"]["banked_resets"], 2)
+        self.assertEqual(overview["accounts"][1]["quota"]["details"], ["Credits balance: $12.50"])
 
-        exhausted_acc = overview["accounts"][1]
+        exhausted_acc = overview["accounts"][0]
         self.assertEqual(exhausted_acc["id"], id1)
         self.assertEqual(exhausted_acc["status"], "quota_exhausted")
         self.assertEqual(exhausted_acc["status_detail"], "7d")
@@ -224,7 +227,8 @@ class CodexMultiAccountSuite(unittest.TestCase):
         for strat in ("least_used", "round_robin", "random"):
             self.assertTrue(service.set_pool_strategy(strat)["ok"])
             live_pool = load_pool("openai-codex")
-            picked = live_pool.select()
+            with patch("hermes_cli.auth._probe_codex_quota_restored", return_value=False):
+                picked = live_pool.select()
             self.assertIsNotNone(picked)
             self.assertEqual(picked.id, id2, f"Strategy {strat} must skip 100%-exhausted account {id1}")
 
@@ -239,17 +243,264 @@ class CodexMultiAccountSuite(unittest.TestCase):
         rearmed_entry = next(e for e in after_entries if e.id == id1)
         after_id2 = next(e for e in after_entries if e.id == id2)
         self.assertEqual(rearmed_entry.last_status, "exhausted")
-        self.assertEqual(rearmed_entry.last_error_reason, service.PROACTIVE_QUOTA_REASON)
+        self.assertEqual(rearmed_entry.last_error_reason, "proactive_window_pause")
         self.assertEqual(after_id2.request_count, before_id2.request_count)
         self.assertEqual(after_id2.priority, before_id2.priority)
 
+    def _usage(self, used, seconds=600, weekly=None, week_seconds=3600, banked=0):
+        now = datetime.now(UTC)
+        windows = []
+        if used is not None:
+            reset = now + timedelta(seconds=seconds) if seconds is not None else None
+            windows.append(AccountUsageWindow(label="Session", used_percent=used, reset_at=reset))
+        if weekly is not None:
+            windows.append(AccountUsageWindow(label="Weekly", used_percent=weekly, reset_at=now + timedelta(seconds=week_seconds)))
+        return AccountUsageSnapshot(
+            provider="openai-codex", source="usage_api", fetched_at=now, windows=tuple(windows),
+            raw={"rate_limit_reset_credits": {"available_count": banked}},
+        )
+
+    def _refresh(self, account, usage):
+        with patch.object(service, "fetch_account_usage", return_value=usage):
+            return service.refresh_quotas(entry_id=account, force=True)["data"]
+
+    def test_fill_first_reclaims_in_priority_order_without_reordering(self) -> None:
+        ids = list(self._seed_primary_and_secondary())
+        for number, plan in enumerate(("team", "free", "free", "free"), start=3):
+            token = _make_fake_jwt(email=f"seat{number}@example.com", account_id=f"work-{number}", sub=str(number), plan=plan)
+            added = oauth_flow.commit_oauth_tokens(access_token=token, refresh_token=f"rt-{number}", source_flow="device_code")
+            ids.append(added["data"]["id"])
+        self.assertTrue(service.set_pool_strategy("fill_first")["ok"])
+        self.assertTrue(service.update_plugin_settings({"auto_promote_least_used": True})["ok"])
+
+        def assert_next(slot):
+            pool = load_pool("openai-codex")
+            self.assertEqual([e.id for e in pool.entries()], ids)
+            self.assertEqual(pool.select(model="gpt-6-sol").id, ids[slot - 1])
+            self.assertEqual(service.get_pool_overview()["summary"]["next_slot"], slot)
+
+        with patch("hermes_cli.auth._probe_codex_quota_restored", return_value=False):
+            assert_next(1)
+            self._refresh(ids[0], self._usage(100, 360))
+            assert_next(2)
+            self._refresh(ids[1], self._usage(100, 120))
+            assert_next(3)
+            moment = time.time()
+            with patch("time.time", return_value=moment + 130):
+                assert_next(2)
+            with patch("time.time", return_value=moment + 370):
+                assert_next(1)
+                history = service.get_pool_overview()["history"]
+        self.assertEqual([item["slot"] for item in reversed(history) if item["kind"] == "preferred"], [1, 2, 3, 2, 1])
+        self.assertNotIn("@", json.dumps(history))
+
+    def test_unknown_windows_keep_last_valid_exhaustion_and_missing_deadline_has_bounded_pause(self) -> None:
+        first, second = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(99.96))
+        self.assertEqual(service.get_pool_overview()["accounts"][0]["quota"]["session_used_pct"], 99.96)
+        self._refresh(first, self._usage(100, None))
+        with patch("hermes_cli.auth._probe_codex_quota_restored", return_value=False):
+            self.assertEqual(load_pool("openai-codex").select().id, second)
+        for failure in (None, self._usage(None), self._usage(None, weekly=30)):
+            with patch("agent.credential_pool.CredentialPool.try_refresh_matching") as rotate:
+                self.assertIn(first, self._refresh(first, failure)["errors"])
+                rotate.assert_not_called()
+            row = service.get_pool_overview()["accounts"][0]
+            self.assertEqual(row["status"], "quota_exhausted")
+            self.assertTrue(row["quota"]["uncertain"])
+            self.assertIsNone(row["cooldown_remaining_seconds"])
+        with patch("time.time", return_value=time.time() + 3610):
+            self.assertTrue(service.get_pool_overview()["quota_stale"])
+            self.assertEqual(service.get_pool_overview()["summary"]["next_slot"], 1)
+
+    def test_longer_window_and_native_cooldown_win(self) -> None:
+        first, _ = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(100, 300, 100, 60))
+        view = service.get_pool_overview()["accounts"][0]
+        self.assertEqual(view["status_detail"], "5h")
+        with patch("time.time", return_value=time.time() + 65):
+            self.assertEqual(service.get_pool_overview()["summary"]["next_slot"], 2)
+        self.assertEqual(self._refresh(first, self._usage(0, weekly=0))["updated"], 1)
+        deadline = time.time() + 1800
+        pool = load_pool("openai-codex")
+        pool.mark_exhausted_and_rotate(
+            status_code=429, credential_id=first, failure_reason="rate_limit",
+            error_context={"message": "rate limit", "reset_at": deadline},
+        )
+        self._refresh(first, self._usage(100, 120))
+        self.assertAlmostEqual(load_pool("openai-codex").entries()[0].last_error_reset_at, deadline, delta=1)
+        self._refresh(first, self._usage(100, 3000))
+        self.assertGreater(load_pool("openai-codex").entries()[0].last_error_reset_at, deadline)
+        self._refresh(first, self._usage(0))
+        self.assertAlmostEqual(load_pool("openai-codex").entries()[0].last_error_reset_at, deadline, delta=1)
+        service.park_account(first)
+        service.unpark_account(first)
+        with patch("time.time", return_value=time.time() + 130):
+            self.assertEqual(service.get_pool_overview()["accounts"][0]["status"], "exhausted")
+
+    def test_model_limits_survive_quota_recovery_and_park(self) -> None:
+        first, second = self._seed_primary_and_secondary()
+        model = "gpt-6-sol"
+        other = "gpt-6-luna"
+        service.activate_chat_model(model=model)
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        rows[0]["model_cooldowns"] = {model: time.time() + 7200, other: time.time() + 5400}
+        rows[0]["model_cooldown_kinds"] = {model: "entitlement", other: "window"}
+        persist_pool_entries("openai-codex", rows)
+        self._refresh(first, self._usage(100))
+        self._refresh(first, self._usage(10))
+        service.park_account(first)
+        service.unpark_account(first)
+        view = service.get_pool_overview()
+        self.assertEqual(view["summary"]["next_slot"], 2)
+        self.assertIsNone(view["summary"]["active_account_label"])
+        self.assertEqual(load_pool("openai-codex").select(model=model).id, second)
+        self.assertEqual(load_pool("openai-codex").select(model="another").id, first)
+        self.assertTrue(service.reset_account_cooldown(first, model=model)["ok"])
+        self.assertEqual(load_pool("openai-codex").select(model=other).id, second)
+        self.assertEqual(load_pool("openai-codex").select(model=model).id, first)
+
+    def test_overlapping_refreshes_merge_only_their_own_accounts(self) -> None:
+        first, second = self._seed_primary_and_secondary()
+        self._refresh(second, self._usage(15))
+        started, resume = threading.Event(), threading.Event()
+        first_token = load_pool("openai-codex").entries()[0].access_token
+
+        def usage(provider, *, api_key, **kwargs):
+            if api_key == first_token:
+                started.set()
+                if not resume.wait(10):
+                    raise TimeoutError
+                return self._usage(20)
+            return self._usage(100)
+
+        with patch.object(service, "fetch_account_usage", side_effect=usage) as fetch, ThreadPoolExecutor(1) as workers:
+            future = workers.submit(service.refresh_quotas, entry_id=first, force=True)
+            try:
+                self.assertTrue(started.wait(10))
+                service.refresh_quotas(entry_id=second, force=True)
+                service.refresh_quotas(entry_id=first, force=True)
+            finally:
+                resume.set()
+            self.assertEqual(future.result(10)["data"]["updated"], 1)
+            self.assertEqual(fetch.call_count, 2)
+        view = service.get_pool_overview()
+        self.assertEqual([a["quota"]["session_used_pct"] for a in view["accounts"]], [20, 100])
+
+    def test_targeted_reauthentication_rejects_account_switch(self) -> None:
+        _, second = self._seed_primary_and_secondary()
+        previous = load_pool("openai-codex").entries()[1]
+        wrong = _make_fake_jwt(email="bob@example.com", account_id="different", sub="user-2")
+        with patch.object(service, "refresh_quotas") as refresh:
+            result = service.import_accounts_from_json(
+                {"tokens": {"access_token": wrong, "refresh_token": "dummy"}}, target_entry_id=second,
+            )
+            self.assertFalse(result["ok"])
+            refresh.assert_not_called()
+        self.assertEqual(load_pool("openai-codex").entries()[1], previous)
+
+    def test_confirmed_reset_survives_failed_followup_and_blocks_duplicate(self) -> None:
+        first, _ = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(100, banked=2))
+        receipt = CodexResetRedeemResult(status="reset", message="Done", available_count=1, windows_reset=2)
+        with patch.object(service, "redeem_codex_reset_credit", return_value=receipt) as redeem, patch.object(service, "fetch_account_usage", return_value=None):
+            self.assertTrue(service.redeem_account_reset(first)["ok"])
+            self.assertFalse(service.redeem_account_reset(first)["ok"])
+            redeem.assert_called_once()
+        view = service.get_pool_overview()
+        self.assertEqual(view["summary"]["next_slot"], 1)
+        self.assertTrue(view["accounts"][0]["quota"]["uncertain"])
+        self.assertIsNone(view["accounts"][0]["quota"]["session_used_pct"])
+
+    def test_auto_reset_requires_opt_in_and_fresh_exhaustion_on_every_account(self) -> None:
+        first, second = self._seed_primary_and_secondary()
+        self.assertTrue(service.activate_chat_model(model="gpt-6-sol")["ok"])
+        self._refresh(first, self._usage(100, banked=2))
+        self._refresh(second, self._usage(100))
+        with patch.object(service, "redeem_codex_reset_credit", side_effect=TimeoutError) as redeem:
+            service.maybe_redeem_reset()
+            redeem.assert_not_called()
+            service.update_plugin_settings({"auto_redeem_reset": True})
+            with patch.object(service, "fetch_account_usage", side_effect=[self._usage(100, banked=1), self._usage(40)]):
+                service.maybe_redeem_reset()
+            redeem.assert_not_called()
+            self._refresh(second, self._usage(100))
+            with patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._usage(100, banked=2)):
+                service.maybe_redeem_reset()
+                service.maybe_redeem_reset()
+            redeem.assert_called_once()
+            self.assertFalse(redeem.call_args.kwargs["force"])
+            self.assertTrue(service.get_pool_overview()["reset_pending"])
+
+    def test_background_hooks_share_one_refresh_and_keep_fill_first_order(self) -> None:
+        first, second = self._seed_primary_and_secondary()
+        self.assertTrue(service.update_plugin_settings({"auto_promote_least_used": True})["ok"])
+        self.assertTrue(service.set_pool_strategy("fill_first")["ok"])
+        started, release = threading.Event(), threading.Event()
+        hooks = {}
+        ctx = unittest.mock.Mock(plugin_id="hermes_validate_probe_plugin")
+        ctx.register_hook.side_effect = lambda name, callback: hooks.update({name: callback})
+        _ROOT_MOD.register(ctx)
+        workers = []
+        first_token = load_pool("openai-codex").entries()[0].access_token
+
+        def usage(provider, *, api_key, **kwargs):
+            workers.append(threading.current_thread())
+            started.set()
+            if not release.wait(8):
+                raise TimeoutError
+            return self._usage(100 if api_key == first_token else 10)
+
+        with patch.object(service, "fetch_account_usage", side_effect=usage):
+            hooks["on_session_open"]()
+            try:
+                self.assertTrue(started.wait(8))
+                hooks["post_llm_call"](model="gpt-6-sol")
+            finally:
+                release.set()
+                for worker in set(workers):
+                    worker.join(12)
+        self.assertEqual(len(workers), 2)
+        self.assertIs(workers[0], workers[1])
+        self.assertFalse(workers[0].is_alive())
+        self.assertEqual([e.id for e in load_pool("openai-codex").entries()], [first, second])
+        self.assertEqual(service.get_pool_overview()["summary"]["next_slot"], 2)
+
+    def test_auto_reset_serializes_a_manual_attempt_against_another_account(self) -> None:
+        first, second = self._seed_primary_and_secondary()
+        self.assertTrue(service.activate_chat_model(model="gpt-6-sol")["ok"])
+        self.assertTrue(service.update_plugin_settings({"auto_redeem_reset": True})["ok"])
+        for account in (first, second):
+            self._refresh(account, self._usage(100, banked=1))
+        started, release = threading.Event(), threading.Event()
+
+        def redeem(**kwargs):
+            started.set()
+            if not release.wait(10):
+                raise TimeoutError
+            return CodexResetRedeemResult(status="reset", message="Redeemed", available_count=0, windows_reset=1)
+
+        def usage(*args, **kwargs):
+            return self._usage(0 if started.is_set() else 100, banked=1)
+
+        with (
+            patch.object(service, "fetch_account_usage", side_effect=usage),
+            patch.object(service, "redeem_codex_reset_credit", side_effect=redeem) as spend,
+            ThreadPoolExecutor(1) as workers,
+        ):
+            future = workers.submit(service.maybe_redeem_reset, "gpt-6-sol")
+            try:
+                self.assertTrue(started.wait(10))
+                self.assertFalse(service.redeem_account_reset(second)["ok"])
+            finally:
+                release.set()
+            self.assertTrue(future.result(10)["ok"])
+            spend.assert_called_once()
+        self.assertEqual(service.get_pool_overview()["summary"]["next_slot"], 1)
+
     def test_expired_quota_reset_window_clears_exhausted_state_automatically(self) -> None:
         id1, _id2 = self._seed_primary_and_secondary()
-        self.assertTrue(
-            service._persist_benched_entries({
-                id1: (service.PROACTIVE_QUOTA_REASON, f"{service.PROACTIVE_QUOTA_MSG_PREFIX}7d)", time.time() - 30),
-            })
-        )
+        self._refresh(id1, self._usage(100))
         past_iso = (datetime.now(UTC) - timedelta(minutes=2)).isoformat()
         service.save_plugin_state({
             "parked_ids": [],

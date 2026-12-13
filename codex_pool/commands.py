@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import shlex
 import webbrowser
 from typing import Any
@@ -30,6 +31,8 @@ from .service import (
 
 def _format_pct(value: Any) -> str:
     if isinstance(value, (int, float)):
+        if 99 < value < 100:
+            return ">99%"
         return f"{round(float(value))}%"
     return "n/a"
 
@@ -46,6 +49,11 @@ def format_pool_status_text(overview: dict[str, Any]) -> str:
     lines = [
         f"Codex Multi-Account Pool ({summary['healthy']}/{summary['total']} ready · strategy={overview['strategy']} · virtual_seats={'on' if settings['expose_account_providers'] else 'off'}{chat_part})"
     ]
+    expected = summary.get("next_slot")
+    if expected:
+        lines.append(f"  Next priority for {summary['model']}: #{expected} {summary['next_account_label']}")
+    if overview.get("reset_pending"):
+        lines.append("  Reset pending. Check quota before redeeming again.")
     accounts = overview["accounts"]
     if not accounts:
         lines.append("  No ChatGPT/Codex accounts connected yet. Run `hermes codex-pool login` or open Settings > Plugins > Codex Multi-Account.")
@@ -57,6 +65,10 @@ def format_pool_status_text(overview: dict[str, Any]) -> str:
         email_part = f" <{acc['email']}>" if acc["email"] else ""
         seat_part = f" -> provider:{acc['virtual_provider_id']}" if acc["virtual_provider_id"] else ""
         status_label = acc["status"].upper()
+        if acc.get("model_blocked"):
+            status_label = f"RESTRICTED ({summary['model']})"
+        elif q.get("uncertain") and acc["status"] == "ok":
+            status_label = "QUOTA UNKNOWN"
         if acc["status"] == "quota_exhausted":
             win = f"{acc['status_detail']} " if acc.get("status_detail") else ""
             if acc["cooldown_remaining_seconds"]:
@@ -74,6 +86,10 @@ def format_pool_status_text(overview: dict[str, Any]) -> str:
             f"5h:{_format_pct(q.get('session_used_pct'))} 7d:{_format_pct(q.get('weekly_used_pct'))}{banked_part} · "
             f"reqs:{acc['request_count']} (id:{acc['id']}){seat_part}"
         )
+        for limit in acc.get("model_cooldowns", []):
+            until = datetime.fromtimestamp(limit["until"]).astimezone().isoformat(timespec="minutes")
+            detail = "plan restriction" if limit["kind"] == "entitlement" else f"until {until}"
+            lines.append(f"    {limit['model']} · {detail}")
     return "\n".join(lines)
 
 
@@ -285,7 +301,7 @@ def execute_pool_command_tokens(tokens: list[str], *, interactive_cli: bool = Fa
 
     if action == "reset":
         target = rest[0] if rest else None
-        res = reset_account_cooldown(target)
+        res = reset_account_cooldown(target, model=rest[1] if len(rest) > 1 else None)
         return f"Cleared cooldown on {res['data']['cleared']} account(s)." if res["ok"] else f"Error: {res['error']}"
 
     if action in {"redeem-reset", "redeem"}:
