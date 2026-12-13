@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import importlib
 import json
@@ -140,7 +141,7 @@ class CodexMultiAccountSuite(unittest.TestCase):
         self.assertTrue(res2["ok"])
         return e1.id, res2["data"]["id"]
 
-    def test_humanizes_generic_device_code_label_and_upgrades_stale_seat_slug(self) -> None:
+    def test_humanizes_generic_device_code_label_and_keeps_existing_provider_id(self) -> None:
         id1, id2 = self._seed_primary_and_secondary()
         service.save_plugin_state({
             "parked_ids": [],
@@ -153,7 +154,7 @@ class CodexMultiAccountSuite(unittest.TestCase):
         acc1 = next(a for a in overview["accounts"] if a["id"] == id1)
         acc2 = next(a for a in overview["accounts"] if a["id"] == id2)
         self.assertEqual(acc1["label"], "alice")
-        self.assertEqual(acc1["virtual_provider_id"], "codex-alice")
+        self.assertEqual(acc1["virtual_provider_id"], "codex-device-code")
         self.assertEqual(acc2["label"], "bob")
         self.assertEqual(acc2["virtual_provider_id"], "codex-bob")
 
@@ -162,7 +163,133 @@ class CodexMultiAccountSuite(unittest.TestCase):
         after_rename = service.get_pool_overview(refresh_quota=False)
         renamed = next(a for a in after_rename["accounts"] if a["id"] == id1)
         self.assertEqual(renamed["label"], "Nguyễn Công Việc")
-        self.assertEqual(renamed["virtual_provider_id"], "codex-nguyen-cong-viec")
+        self.assertEqual(renamed["virtual_provider_id"], "codex-device-code")
+
+    def test_profile_scoped_sign_in_and_cancellation_during_exchange(self) -> None:
+        from types import SimpleNamespace
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+        manager = oauth_flow.OAUTH_MANAGER
+        other = self.case_dir / "secondary"
+        other.mkdir()
+        entered = threading.Event()
+        resume = threading.Event()
+        issued = {"ok": True, "data": {"user_code": "demo", "device_auth_id": "sandbox", "interval": 2}}
+        response = SimpleNamespace(status_code=200, content=True, json=lambda: {"authorization_code": "demo", "code_verifier": "demo"})
+        account = _make_fake_jwt(email="member@example.com", account_id="sandbox", sub="member")
+
+        def exchange(*args, **kwargs):
+            entered.set()
+            if not resume.wait(10):
+                raise TimeoutError
+            return {"ok": True, "data": {"access_token": account, "refresh_token": "dummy"}}
+
+        with (
+            patch.object(oauth_flow, "_request_device_code", return_value=issued),
+            patch.object(oauth_flow.httpx.Client, "post", return_value=response),
+            patch.object(oauth_flow, "_exchange_code_for_tokens", side_effect=exchange),
+        ):
+            scope = set_hermes_home_override(other)
+            try:
+                first = manager.start_session()["data"]["session_id"]
+            finally:
+                reset_hermes_home_override(scope)
+            try:
+                self.assertTrue(entered.wait(8))
+                self.assertEqual(manager.active_sessions(), [])
+                self.assertIsNone(manager.get_session(first))
+                self.assertFalse(manager.cancel_session(first))
+                second = manager.start_session()["data"]["session_id"]
+                self.assertEqual([s["session_id"] for s in manager.active_sessions()], [second])
+                self.assertTrue(manager.cancel_session(second))
+            finally:
+                resume.set()
+            scope = set_hermes_home_override(other)
+            try:
+                self.assertEqual(manager.wait_for_session(first, 8)["status"], "approved")
+                self.assertFalse(manager.cancel_session(first))
+                self.assertEqual(len(load_pool("openai-codex").entries()), 1)
+            finally:
+                reset_hermes_home_override(scope)
+            self.assertEqual(load_pool("openai-codex").entries(), [])
+            entered.clear()
+            resume.clear()
+            pending = manager.start_session()["data"]["session_id"]
+            try:
+                self.assertTrue(entered.wait(8))
+                worker = next(t for t in threading.enumerate() if t.name == "codex-pool-device-" + pending)
+                self.assertTrue(manager.cancel_session(pending))
+            finally:
+                resume.set()
+            worker.join(8)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(manager.get_session(pending)["status"], "cancelled")
+            self.assertEqual(load_pool("openai-codex").entries(), [])
+
+    def test_rename_collision_and_reimport_never_reassign_pinned_seat(self) -> None:
+        first, second = self._seed_primary_and_secondary()
+        self.assertTrue(service.activate_chat_model(provider="codex-bob", model="gpt-6-sol")["ok"])
+        self.assertTrue(service.rename_account(first, "bob")["ok"])
+        self.assertEqual(get_provider_profile("codex-bob").entry_id, second)
+        self.assertFalse(service.park_account("bob")["ok"])
+        self.assertTrue(service.rename_account(second, "New label")["ok"])
+        self.assertTrue(service.promote_account(second)["ok"])
+        self.assertEqual(service.get_pool_overview()["chat_model"]["pinned_account_label"], "New label")
+        self.assertEqual(get_provider_profile("codex-bob").entry_id, second)
+        self.assertTrue(service.remove_account(second)["ok"])
+        self.assertTrue(service.rename_account(first, "alice")["ok"])
+        token = _make_fake_jwt(email="bob@example.com", account_id="bbbb2222-2222", sub="user-2")
+        result = oauth_flow.commit_oauth_tokens(access_token=token, refresh_token="new", source_flow="device_code")
+        self.assertTrue(result["ok"])
+        service.get_pool_overview()
+        virtual_providers.sync_virtual_providers()
+        self.assertFalse(get_provider_profile("codex-bob").listed())
+        self.assertTrue(service.get_pool_overview()["chat_model"]["seat_paused"])
+        self.assertNotIn("codex-bob", [a["assigned_seat_id"] for a in service.get_pool_overview()["accounts"]])
+
+    def test_quota_commit_preserves_external_move_and_removal(self) -> None:
+        first, second = self._seed_primary_and_secondary()
+        from codex_multi_account_pkg.codex_pool import availability
+
+        def concurrent_move(*args, **kwargs):
+            self.assertEqual(load_pool("openai-codex").move_entry(second, 0).id, second)
+            return persist_pool_entries(*args, **kwargs)
+
+        def concurrent_remove(*args, **kwargs):
+            self.assertEqual(load_pool("openai-codex").remove_index(1).id, second)
+            return persist_pool_entries(*args, **kwargs)
+
+        with patch.object(availability, "persist_pool_entries", side_effect=concurrent_move):
+            self._refresh(first, self._usage(100))
+        self.assertEqual([e.id for e in load_pool("openai-codex").entries()], [second, first])
+        with patch.object(availability, "persist_pool_entries", side_effect=concurrent_remove):
+            self._refresh(first, self._usage(10))
+        remaining = load_pool("openai-codex").entries()
+        self.assertEqual([e.id for e in remaining], [first])
+        self.assertNotEqual(remaining[0].last_status, "exhausted")
+
+    def test_native_removal_during_park_retires_the_missing_account(self) -> None:
+        from codex_multi_account_pkg.codex_pool import availability
+
+        first, second = self._seed_primary_and_secondary()
+        self._refresh(second, self._usage(35))
+        self.assertTrue(service.rename_account(second, "work")["ok"])
+        seat = service.get_pool_overview()["accounts"][1]["assigned_seat_id"]
+
+        def remove_target(*args, **kwargs):
+            self.assertEqual(load_pool("openai-codex").remove_index(2).id, second)
+            return persist_pool_entries(*args, **kwargs)
+
+        with patch.object(availability, "persist_pool_entries", side_effect=remove_target):
+            result = service.park_account(second)
+        self.assertFalse(result["ok"])
+        self.assertIn("removed", result["error"])
+        self.assertEqual([e.id for e in load_pool("openai-codex").entries()], [first])
+        state = service.load_plugin_state()
+        for key in ("parked_ids", "runtime_until", "quota_cache", "label_overrides", "seat_slugs"):
+            self.assertNotIn(second, state[key])
+        self.assertIn(seat, state["retired_seat_ids"])
+        self.assertFalse(get_provider_profile(seat).listed())
 
     def test_weekly_exhaustion_preserves_priority_and_pauses_seat(self) -> None:
         id1, id2 = self._seed_primary_and_secondary()
@@ -391,7 +518,7 @@ class CodexMultiAccountSuite(unittest.TestCase):
         _, second = self._seed_primary_and_secondary()
         previous = load_pool("openai-codex").entries()[1]
         wrong = _make_fake_jwt(email="bob@example.com", account_id="different", sub="user-2")
-        with patch.object(service, "refresh_quotas") as refresh:
+        with patch.object(service, "fetch_account_usage") as refresh:
             result = service.import_accounts_from_json(
                 {"tokens": {"access_token": wrong, "refresh_token": "dummy"}}, target_entry_id=second,
             )
@@ -412,22 +539,140 @@ class CodexMultiAccountSuite(unittest.TestCase):
         self.assertTrue(view["accounts"][0]["quota"]["uncertain"])
         self.assertIsNone(view["accounts"][0]["quota"]["session_used_pct"])
 
+    def test_auto_reset_only_runs_for_confirmed_shared_codex_demand(self) -> None:
+        self._seed_primary_and_secondary()
+        self.assertTrue(service.activate_chat_model(model="gpt-6-sol")["ok"])
+        self.assertTrue(service.update_plugin_settings({"auto_redeem_reset": True})["ok"])
+        hooks = {}
+        ctx = unittest.mock.Mock(plugin_id="hermes_validate_probe_plugin")
+        ctx.register_hook.side_effect = lambda name, callback: hooks.update({name: callback})
+        _ROOT_MOD.register(ctx)
+
+        def fire(name, **kwargs):
+            hooks[name](**kwargs)
+            for worker in threading.enumerate():
+                if worker.name == "codex-quota-refresh":
+                    worker.join(15)
+                    self.assertFalse(worker.is_alive())
+
+        request = {"model": "gpt-6-sol", "session_id": "session", "api_request_id": "request"}
+        receipt = CodexResetRedeemResult(status="reset", message="Done", available_count=0)
+        with (
+            patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._usage(100, banked=1)),
+            patch.object(service, "redeem_codex_reset_credit", return_value=receipt) as spend,
+        ):
+            fire("on_session_open", reason="resume", session_id="session")
+            fire("post_llm_call", **request)
+            spend.assert_not_called()
+            fire("api_request_error", provider="other", status_code=429, **request)
+            fire("api_request_error", provider="openai-codex", status_code=500, **request)
+            fire("api_request_error", provider="openai-codex", model="gpt-6-sol", status_code=429)
+            spend.assert_not_called()
+            entered, release = threading.Event(), threading.Event()
+
+            def refresh():
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError
+
+            with patch.object(_ROOT_MOD, "refresh_quotas", side_effect=refresh):
+                hooks["on_session_open"]()
+                try:
+                    self.assertTrue(entered.wait(8))
+                    hooks["api_request_error"](provider="openai-codex", status_code=429, **request)
+                finally:
+                    release.set()
+                for worker in threading.enumerate():
+                    if worker.name == "codex-quota-refresh":
+                        worker.join(15)
+                        self.assertFalse(worker.is_alive())
+            spend.assert_called_once()
+            fire("api_request_error", provider="openai-codex", status_code=429, **request)
+            spend.assert_called_once()
+
+    def test_reset_rejects_old_observations_past_retry_interval(self) -> None:
+        first, _ = self._seed_primary_and_secondary()
+        old = self._usage(100, 5400, banked=2)
+        self._refresh(first, old)
+        receipt = CodexResetRedeemResult(status="reset", message="Done", available_count=1)
+        with patch.object(service, "redeem_codex_reset_credit", return_value=receipt), patch.object(service, "fetch_account_usage", return_value=None):
+            self.assertTrue(service.redeem_account_reset(first)["ok"])
+        with patch("time.time", return_value=time.time() + 65):
+            self.assertEqual(self._refresh(first, old)["updated"], 0)
+            repeated = self._usage(100, banked=1)
+            repeated = replace(repeated, windows=old.windows)
+            self.assertEqual(self._refresh(first, repeated)["updated"], 0)
+            view = service.get_pool_overview()
+            self.assertEqual(view["summary"]["next_slot"], 1)
+            self.assertEqual(view["accounts"][0]["quota"]["banked_resets"], 1)
+            self.assertEqual(self._refresh(first, self._usage(5, 18000, banked=1))["updated"], 1)
+            self.assertEqual(service.get_pool_overview()["accounts"][0]["quota"]["session_used_pct"], 5)
+            replay = replace(self._usage(100, banked=2), windows=old.windows)
+            self.assertEqual(self._refresh(first, replay)["updated"], 0)
+            account = service.get_pool_overview()["accounts"][0]
+            self.assertEqual(account["status"], "ok")
+            self.assertEqual(account["quota"]["banked_resets"], 1)
+            self.assertEqual(self._refresh(first, self._usage(100, 18000, banked=1))["updated"], 1)
+            self.assertEqual(service.get_pool_overview()["summary"]["next_slot"], 2)
+
+    def test_unverified_quota_cannot_win_balance_or_break_overview(self) -> None:
+        first, second = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(80, weekly=80))
+        self._refresh(second, None)
+        result = service.balance_least_used()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["data"]["id"], first)
+        state = service.load_plugin_state()
+        state["quota_cache"][second] = {"banked_resets": "bad", "session_used_pct": 100, "fetched_at": time.time()}
+        service.save_plugin_state(state)
+        data = service.get_pool_overview()["accounts"]
+        self.assertEqual(data[0]["quota"]["session_used_pct"], 80)
+        self.assertTrue(data[1]["quota"]["uncertain"])
+        self.assertEqual(data[1]["quota"]["banked_resets"], 0)
+        self._refresh(first, None)
+        self.assertFalse(service.balance_least_used()["ok"])
+        self.assertEqual([r.id for r in load_pool("openai-codex").entries()], [first, second])
+
+    def test_corrupt_quota_fields_stay_isolated_and_can_be_refreshed(self) -> None:
+        first, second = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(12))
+        state = service.load_plugin_state()
+        for bad in ({"fetched_at": 10**370}, {"last_attempt_at": 10**25}, {"extra_windows": [float("inf")]}, {"reset_windows": "broken"}):
+            with self.subTest(field=next(iter(bad))):
+                state["quota_cache"][second] = {"fetched_at": time.time(), "session_used_pct": 42, **bad}
+                service.save_plugin_state(state)
+                view = service.get_pool_overview()
+                json.dumps(view, allow_nan=False)
+                self.assertEqual(view["accounts"][0]["quota"]["session_used_pct"], 12)
+                self.assertTrue(view["accounts"][1]["quota"]["uncertain"])
+                self.assertEqual(self._refresh(second, self._usage(40))["updated"], 1)
+                self.assertFalse(service.get_pool_overview()["accounts"][1]["quota"]["uncertain"])
+
+    def test_batch_import_refuses_non_string_credentials(self) -> None:
+        with patch.object(service, "fetch_account_usage", return_value=None) as fetch:
+            for value in (123, ["wrong"], {"wrong": True}, True):
+                for key in ("access_token", "refresh_token"):
+                    record = {"access_token": "dummy", "refresh_token": "dummy", key: value}
+                    self.assertFalse(service.import_accounts_from_json(record)["ok"])
+            fetch.assert_not_called()
+        self.assertEqual(load_pool("openai-codex").entries(), [])
+
     def test_auto_reset_requires_opt_in_and_fresh_exhaustion_on_every_account(self) -> None:
         first, second = self._seed_primary_and_secondary()
         self.assertTrue(service.activate_chat_model(model="gpt-6-sol")["ok"])
         self._refresh(first, self._usage(100, banked=2))
         self._refresh(second, self._usage(100))
         with patch.object(service, "redeem_codex_reset_credit", side_effect=TimeoutError) as redeem:
-            service.maybe_redeem_reset()
+            service.maybe_redeem_reset("gpt-6-sol")
             redeem.assert_not_called()
             service.update_plugin_settings({"auto_redeem_reset": True})
             with patch.object(service, "fetch_account_usage", side_effect=[self._usage(100, banked=1), self._usage(40)]):
-                service.maybe_redeem_reset()
+                service.maybe_redeem_reset("gpt-6-sol")
             redeem.assert_not_called()
             self._refresh(second, self._usage(100))
             with patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._usage(100, banked=2)):
-                service.maybe_redeem_reset()
-                service.maybe_redeem_reset()
+                service.maybe_redeem_reset("gpt-6-sol")
+                service.maybe_redeem_reset("gpt-6-sol")
             redeem.assert_called_once()
             self.assertFalse(redeem.call_args.kwargs["force"])
             self.assertTrue(service.get_pool_overview()["reset_pending"])
@@ -546,7 +791,7 @@ class CodexMultiAccountSuite(unittest.TestCase):
             return AccountUsageSnapshot(
                 provider=provider,
                 source="usage_api",
-                fetched_at=now_dt,
+                fetched_at=datetime.now(UTC),
                 plan="Plus",
                 windows=(
                     AccountUsageWindow(label="Session", used_percent=0.0, reset_at=now_dt + timedelta(hours=5)),
@@ -600,9 +845,9 @@ class CodexMultiAccountSuite(unittest.TestCase):
         oauth_flow.OAUTH_MANAGER.cancel_all()
         self.assertEqual(len(oauth_flow.OAUTH_MANAGER.active_sessions()), 0)
 
-        with patch.object(service, "refresh_quotas", return_value={"ok": True, "data": {}}) as mock_ref:
+        with patch.object(service, "_refresh_accounts", return_value={"ok": True, "data": {}}) as mock_ref:
             service.complete_oauth_login({"id": _id2, "outcome": "added"})
-        mock_ref.assert_called_once_with(entry_id=_id2, force=True)
+        mock_ref.assert_called_once_with({_id2}, force=True, reason="oauth_completed")
 
         idp_tok1 = _make_fake_jwt(email="idp-user@gmail.com", account_id="d1122334-4444", sub="google-oauth2|111", user_id="user-idp-same", plan="plus")
         added_res = oauth_flow.commit_oauth_tokens(access_token=idp_tok1, refresh_token="rt-idp-1", source_flow="device_code")
@@ -834,7 +1079,7 @@ class CodexMultiAccountSuite(unittest.TestCase):
         tok_api = _make_fake_jwt(email="api-seat@gmail.com", account_id="d4040404-4444", sub="sub-api", user_id="u-api")
         tok_file = _make_fake_jwt(email="file-seat@gmail.com", account_id="e5050505-5555", sub="sub-file", user_id="u-file")
 
-        with patch.object(service, "refresh_quotas", return_value={"ok": True, "data": {}}) as mock_refresh:
+        with patch.object(service, "_refresh_accounts", return_value={"ok": True, "data": {}}) as mock_refresh:
             cli_res = service.import_accounts_from_json({
                 "tokens": {"access_token": tok_cli, "refresh_token": "rt-secret-cli-1"},
             })
@@ -892,9 +1137,40 @@ class CodexMultiAccountSuite(unittest.TestCase):
             finally:
                 import_file.unlink(missing_ok=True)
 
-            self.assertEqual(mock_refresh.call_count, 5)
+            self.assertEqual(mock_refresh.call_count, 4)
+            self.assertEqual(len(mock_refresh.call_args_list[1].args[0]), 2)
 
         self.assertEqual(len(load_pool("openai-codex").entries()), 5)
+
+    def test_cli_status_matches_model_eligibility_and_documents_targeted_reset(self) -> None:
+        self._seed_primary_and_secondary()
+        self.assertTrue(service.activate_chat_model(model="gpt-6-sol")["ok"])
+        rows = [entry.to_dict() for entry in load_pool("openai-codex").entries()]
+        rows[0]["model_cooldowns"] = {"gpt-6-sol": time.time() + 60}
+        persist_pool_entries("openai-codex", rows)
+        self.assertEqual(service.get_pool_overview()["summary"]["eligible"], 1)
+        self.assertIn("1/2 ready", commands.handle_slash_command("status"))
+        self.assertIn("reset [id|label|#] [model]", commands.handle_slash_command("help"))
+
+    def test_import_coalesces_updates_and_rename_keeps_registry_bounded(self) -> None:
+        accounts = [
+            {"access_token": _make_fake_jwt(email=f"member{i}@example.com", account_id=f"group-{i}", sub=str(i)),
+             "refresh_token": f"dummy-{i}"}
+            for i in range(4)
+        ]
+        with (
+            patch.object(virtual_providers, "sync_virtual_providers", wraps=virtual_providers.sync_virtual_providers) as sync,
+            patch.object(service, "notify_state_updated") as notify,
+            patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._usage(30)) as fetch,
+        ):
+            self.assertEqual(service.import_accounts_from_json(accounts)["data"]["added"], 4)
+            self.assertEqual(fetch.call_count, 4)
+            sync.assert_called_once()
+            notify.assert_called_once()
+        for i in range(6):
+            self.assertTrue(service.rename_account("2", f"renamed-{i}")["ok"])
+        self.assertEqual(len(service.load_plugin_state()["registered_seat_ids"]), 4)
+        self.assertEqual(len(virtual_providers.sync_virtual_providers()), 4)
 
     def test_sync_recovers_from_locked_destination_and_missing_source(self) -> None:
         spec = importlib.util.spec_from_file_location("sync_live", REPO_ROOT / "scripts" / "sync_live.py")

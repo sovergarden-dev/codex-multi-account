@@ -13,10 +13,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Changed
 - Keep Fill First priority stable through quota exhaustion and recovery. Manual moves and explicit balancing still change priority.
+- Require Hermes 1.0.1 for order-preserving credential updates.
 - Test a pinned Hermes revision and upstream main on Python 3.12 and 3.14 in CI.
+- Limit automatic redemption to an identified HTTP 429 request for the default shared Codex provider and model. Show a manual option when all accounts are exhausted.
+- Synchronize virtual providers and notify Desktop once per login or JSON batch. Localize command palette actions, quota errors and sign-in feedback.
 - Recommend the top-ranked live Codex model in `codex_pool.service._recommended_codex_model()` instead of preferring `gpt-6-sol` when newer models lead the catalog.
 
 ### Fixed
+- Scope Device Code and browser sign-in to the initiating profile and serialize cancellation with the final save.
+- Keep existing provider IDs across label collisions and priority changes. Retire removed seats so old pins cannot silently select another account.
+- Apply credential changes by ID so quota updates respect concurrent moves and removals in Hermes.
+- Reject late pre-reset observations and stale exhausted windows across restarts. Isolate damaged quota records and only balance accounts with verified usage.
+- Clear stale JSON selections, ignore out-of-order reads and reject non-string credentials.
+- Align CLI readiness with Desktop model eligibility and document the model argument for targeted cooldown resets.
 - Stage and verify Agent and Desktop files before installation and restore previous files on replacement errors.
 - Preserve independent model and runtime cooldowns when parking accounts, resuming or clearing a quota pause.
 - Reject a different account or workspace during targeted sign-in and JSON import.

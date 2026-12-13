@@ -14,7 +14,7 @@ from agent.credential_pool import (
     EXHAUSTED_TTL_401_SECONDS, EXHAUSTED_TTL_429_SECONDS,
     EXHAUSTED_TTL_DEFAULT_SECONDS, EXHAUSTED_TTL_SOLE_CREDENTIAL_SECONDS,
     FAILURE_REASON_BILLING, FAILURE_REASON_BILLING_UNVERIFIED, STATUS_DEAD, STATUS_EXHAUSTED,
-    PooledCredential, load_pool, persist_pool_entries,
+    PooledCredential, borrowed_pool_root, load_pool, persist_pool_entries, read_credential_pool,
 )
 from plugins.plugin_storage import plugin_data_dir
 
@@ -45,16 +45,18 @@ def locked_pool():
 
 
 def timestamp(raw: Any) -> float | None:
+    if isinstance(raw, bool):
+        return None
     try:
         value = float(raw)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         if not isinstance(raw, str):
             return None
         try:
             value = datetime.fromisoformat(raw.strip()).timestamp()
         except (ValueError, OverflowError, OSError):
             return None
-    return value if math.isfinite(value) and value > 0 else None
+    return value if 0 < value < 253402300800 else None  # ISO timestamps end at year 9999.
 
 
 def valid_percent(value: Any) -> bool:
@@ -215,6 +217,53 @@ def _reconcile(entry, state, now, sole, unpark_id):
     return entry
 
 
+def save_pool_changes(before: list[PooledCredential], changed: list[PooledCredential], *, clear_ids=()) -> set[str]:
+    """Apply field changes by ID, leaving membership, order and unrelated fields to the owner store."""
+    originals = {entry.id: entry for entry in before}
+    updates = {}
+    for entry in changed:
+        old = originals[entry.id].to_dict()
+        new = entry.to_dict()
+        if old != new:
+            updates[entry.id] = (old, new)
+    if not updates:
+        return set()
+    applied = set()
+    bases = {entry.id: (entry.access_token, entry.refresh_token) for entry in before}
+    owner = borrowed_pool_root(CODEX_PROVIDER_ID)
+
+    def latest_rows():
+        # Hermes consumes the iterable under its store lock. Eager materialization here would race a native remove or move.
+        if borrowed_pool_root(CODEX_PROVIDER_ID) != owner:
+            raise RuntimeError("The Codex pool owner changed. Refresh and retry.")
+        for row in read_credential_pool(CODEX_PROVIDER_ID):
+            entry_id = row.get("id")
+            if entry_id not in updates:
+                yield row
+                continue
+            old, new = updates[entry_id]
+            current = PooledCredential.from_dict(CODEX_PROVIDER_ID, row).to_dict()
+            fields = {k for k in old.keys() | new.keys() if old.get(k) != new.get(k)}
+            watched = fields | {"access_token", "refresh_token", "last_status_at", "status_cleared_at"}
+            if any(current.get(k) != old.get(k) for k in watched):
+                raise RuntimeError("The Codex account changed. Refresh and retry.")
+            merged = dict(row)
+            for field in fields:
+                if field in new:
+                    merged[field] = new[field]
+                else:
+                    merged.pop(field, None)
+            applied.add(entry_id)
+            yield merged
+
+    written = persist_pool_entries(
+        CODEX_PROVIDER_ID, latest_rows(), status_cleared_ids=clear_ids, token_bases=bases, preserve_disk_order=True,
+    )
+    if written is None:
+        raise OSError("Could not save the Codex account changes.")
+    return applied
+
+
 def reconcile_pauses(state: dict, entries: list[PooledCredential] | None = None, *, unpark_id: str | None = None) -> bool:
     """Apply only plugin-owned pauses under locked_pool(), preserving every model restriction."""
     if entries is None:
@@ -225,10 +274,4 @@ def reconcile_pauses(state: dict, entries: list[PooledCredential] | None = None,
     if updated == entries:
         return False
     cleared = [e.id for old, e in zip(entries, updated, strict=True) if old != e and not e.last_status]
-    written = persist_pool_entries(
-        CODEX_PROVIDER_ID, [e.to_dict() for e in updated], status_cleared_ids=cleared,
-        token_bases={e.id: (e.access_token, e.refresh_token) for e in entries}, preserve_disk_order=True,
-    )
-    if written is None:
-        raise OSError("Could not save Codex cooldowns.")
-    return True
+    return bool(save_pool_changes(entries, updated, clear_ids=cleared))

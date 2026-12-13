@@ -19,7 +19,6 @@ from agent.credential_pool import (
     get_pool_strategy,
     model_cooldown_until,
     load_pool,
-    persist_pool_entries,
 )
 from hermes_cli.config import load_config, save_config
 from hermes_cli.plugin_events import broadcast_plugin_event
@@ -29,13 +28,11 @@ from utils import atomic_json_write, read_json_or_empty
 from . import CODEX_DEFAULT_BASE_URL, CODEX_PROVIDER_ID, PLUGIN_ID, PLUGIN_VERSION, SHARED_RUNTIME
 from .availability import (
     PARKED_REASON, account_status, inspect_quota, is_quota_pause, locked_pool,
-    model_limits, reconcile_pauses, runtime_deadline, valid_percent,
+    model_limits, reconcile_pauses, runtime_deadline, save_pool_changes, timestamp, valid_percent,
 )
 from .jwt_meta import (
-    GENERIC_SEAT_IDS,
     build_seat_provider_id,
     extract_account_identity,
-    is_generic_auth_label,
     normalize_nfc,
     resolve_display_label,
     truncate_codepoints,
@@ -63,10 +60,112 @@ def _state_file_path():
     return plugin_data_dir(PLUGIN_ID) / "state.json"
 
 
+def _clean_cached_quota(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {"last_error": "Invalid quota record"}
+    data = dict(raw)
+    invalid = False
+    now = time.time()
+    for key in ("fetched_at", "started_at", "last_attempt_at", "invalidated_at"):
+        if key in data:
+            value = timestamp(data[key])
+            if value is None or value > now:
+                data.pop(key)
+                invalid = True
+            else:
+                data[key] = value
+    for window in ("session", "weekly"):
+        percent = f"{window}_used_pct"
+        reset = f"{window}_reset_at"
+        if data.get(percent) is not None and not valid_percent(data[percent]):
+            data.pop(percent)
+            invalid = True
+        if data.get(reset) is not None and timestamp(data[reset]) is None:
+            data.pop(reset)
+            invalid = True
+    credits = data.get("banked_resets", 0)
+    if type(credits) is not int or credits < 0:
+        data["banked_resets"] = 0
+        invalid = True
+    details = data.get("details", [])
+    if not isinstance(details, list) or not all(isinstance(line, str) for line in details):
+        data.pop("details")
+        invalid = True
+    extras = data.get("extra_windows", [])
+    if not isinstance(extras, list) or not all(
+        isinstance(item, dict)
+        and item.keys() <= {"label", "scope", "used_percent", "reset_at"}
+        and isinstance(item.get("label"), str)
+        and isinstance(item.get("scope", ""), str)
+        and valid_percent(item.get("used_percent"))
+        and (item.get("reset_at") is None or timestamp(item["reset_at"]))
+        for item in extras
+    ):
+        data.pop("extra_windows")
+        invalid = True
+    windows = data.get("reset_windows", {})
+    if not isinstance(windows, dict) or not all(
+        name in ("session", "weekly") and (deadline is None or timestamp(deadline))
+        for name, deadline in windows.items()
+    ):
+        data.pop("reset_windows")
+        invalid = True
+    if not isinstance(data.get("plan", ""), str):
+        data.pop("plan")
+        invalid = True
+    if invalid or (data.get("last_error") is not None and not isinstance(data["last_error"], str)):
+        data["last_error"] = "Invalid quota record"
+    return data
+
+
+def _read_receipt(raw: Any) -> dict:
+    if not raw:
+        return {}
+    if isinstance(raw, dict) and isinstance(raw.get("id"), str) and raw.get("status") in ("pending", "reset", "unknown"):
+        at = timestamp(raw.get("at"))
+        until = timestamp(raw.get("until"))
+        if at and until:
+            return {**raw, "at": at, "until": until}
+    return {"status": "invalid"}
+
+
+def _pre_reset_observation(current: dict, data: dict) -> bool:
+    cutoff = current.get("invalidated_at")
+    if not cutoff:
+        return False
+    if data["fetched_at"] <= cutoff:
+        return True
+    previous = current.get("reset_windows") or {}
+    for name in ("session", "weekly"):
+        if data.get(f"{name}_used_pct") != 100:
+            continue
+        old_deadline = timestamp(previous.get(name))
+        if not old_deadline:
+            if not current.get("fetched_at") and time.time() < cutoff + 60:
+                return True
+            continue
+        new_deadline = timestamp(data.get(f"{name}_reset_at"))
+        if new_deadline and new_deadline > old_deadline + 1:
+            continue
+        # A replenished window can fill again without its deadline changing.
+        confirmed = timestamp(current.get(f"{name}_reset_at"))
+        if not confirmed or not new_deadline or abs(confirmed - new_deadline) > 1:
+            return True
+        if data["banked_resets"] > current.get("banked_resets", 0):
+            return True
+    return False
+
+
 def load_plugin_state() -> dict[str, Any]:
     with _STATE_LOCK:
         raw = read_json_or_empty(_state_file_path())
         data = dict(raw) if isinstance(raw, dict) else {}
+        for key in ("quota_cache", "runtime_until", "observed", "label_overrides", "seat_slugs"):
+            if not isinstance(data.get(key), dict):
+                data[key] = {}
+        for key in ("registered_seat_ids", "retired_seat_ids", "parked_ids", "history"):
+            if not isinstance(data.get(key), list):
+                data[key] = []
         return {
             "parked_ids": [str(x) for x in (data.get("parked_ids") or []) if x],
             "label_overrides": {
@@ -75,13 +174,18 @@ def load_plugin_state() -> dict[str, Any]:
             "seat_slugs": {
                 str(k): str(v) for k, v in (data.get("seat_slugs") or {}).items() if k and v
             },
+            "retired_seat_ids": [s for s in (data.get("retired_seat_ids") or []) if isinstance(s, str) and s],
             "registered_seat_ids": [str(x) for x in (data.get("registered_seat_ids") or []) if x],
-            "quota_cache": {k: v for k, v in (data.get("quota_cache") or {}).items() if isinstance(v, dict)},
-            "runtime_until": dict(data.get("runtime_until") or {}),
-            "history": list(data.get("history") or [])[:50],
+            "quota_cache": {k: _clean_cached_quota(v) for k, v in data["quota_cache"].items()},
+            "runtime_until": {k: when for k, raw in data["runtime_until"].items() if (when := timestamp(raw))},
+            "history": [
+                {"at": when, "slot": e["slot"], "kind": e["kind"]}
+                for e in data["history"]
+                if isinstance(e, dict) and (when := timestamp(e.get("at"))) and type(e.get("slot")) is int and isinstance(e.get("kind"), str)
+            ][:50],
             "observed": dict(data.get("observed") or {}),
             "preferred": data.get("preferred"),
-            "redemption": dict(data.get("redemption") or {}),
+            "redemption": _read_receipt(data.get("redemption")),
         }
 
 
@@ -189,40 +293,39 @@ def is_entry_parked(entry: PooledCredential, parked_ids: set[str] | None = None)
 
 
 def _ensure_seat_map(entries: list[PooledCredential], state: dict[str, Any]) -> tuple[dict[str, str], bool]:
-    seat_slugs: dict[str, str] = dict(state.get("seat_slugs") or {})
-    overrides: dict[str, str] = state.get("label_overrides") or {}
-    entry_ids = {e.id for e in entries}
-    changed = False
-
-    for stale_id in [eid for eid in seat_slugs if eid not in entry_ids]:
-        seat_slugs.pop(stale_id, None)
-        changed = True
-
-    used_ids: set[str] = set()
+    previous = state["seat_slugs"]
+    retired = set(state["retired_seat_ids"])
+    retired.update(set(state["registered_seat_ids"]) - set(previous.values()))
+    active = {entry.id for entry in entries}
+    removed = set(previous) | set(state["parked_ids"])
+    account_fields = ("label_overrides", "quota_cache", "runtime_until", "observed")
+    for field in account_fields:
+        removed.update(state[field])
+    removed.difference_update(active)
+    if removed:
+        retired.update(previous[key] for key in removed if key in previous)
+        state["parked_ids"] = sorted(set(state["parked_ids"]) - removed)
+        for key in removed:
+            for field in account_fields:
+                state[field].pop(key, None)
+    assigned = {}
+    reserved = set(retired)
+    for key, slug in previous.items():
+        if key in active and slug not in reserved:
+            assigned[key] = slug
+            reserved.add(slug)
     for idx, entry in enumerate(entries, start=1):
-        identity = extract_account_identity(entry.access_token)
-        override_val = overrides.get(entry.id)
-        display_label = resolve_display_label(entry.label, override_val, identity, fallback_index=idx)
-        existing_slug = seat_slugs.get(entry.id)
-        should_upgrade_generic_slug = (
-            existing_slug in GENERIC_SEAT_IDS
-            and not is_generic_auth_label(display_label)
-            and normalize_nfc(override_val).lower() not in {"device_code", "loopback_pkce", "oauth"}
-        )
-        if existing_slug and existing_slug not in used_ids and not should_upgrade_generic_slug:
-            used_ids.add(existing_slug)
+        if entry.id in assigned:
             continue
-        seat_slugs[entry.id] = build_seat_provider_id(display_label, entry.id, used_ids)
-        changed = True
-
-    registered = set(state.get("registered_seat_ids") or [])
-    new_registered = sorted(registered | set(seat_slugs.values()))
-    if new_registered != state.get("registered_seat_ids"):
-        state["registered_seat_ids"] = new_registered
-        changed = True
-    if changed:
-        state["seat_slugs"] = seat_slugs
-    return seat_slugs, changed
+        label = resolve_display_label(
+            entry.label, state["label_overrides"].get(entry.id), extract_account_identity(entry.access_token), fallback_index=idx,
+        )
+        assigned[entry.id] = build_seat_provider_id(label, entry.id, reserved)
+    registered = sorted(assigned.values())
+    obsolete = sorted(retired)
+    changed = bool(removed) or previous != assigned or state["registered_seat_ids"] != registered or state["retired_seat_ids"] != obsolete
+    state.update(seat_slugs=assigned, registered_seat_ids=registered, retired_seat_ids=obsolete)
+    return assigned, changed
 
 
 def _extract_banked_resets(raw_payload: Any) -> int:
@@ -232,7 +335,11 @@ def _extract_banked_resets(raw_payload: Any) -> int:
     if not isinstance(credits_block, dict):
         return 0
     count = credits_block.get("available_count")
-    return max(0, int(count)) if isinstance(count, (int, float)) else 0
+    if count is None:
+        return 0
+    if type(count) is not int or count < 0:
+        raise ValueError("Invalid reset count")
+    return count
 
 
 def _clean_usage_details(details: Any) -> list[str]:
@@ -340,7 +447,7 @@ def _recommended_codex_model(candidate_models: list[str]) -> str:
     return candidate_models[0] if candidate_models else DEFAULT_CODEX_FALLBACK_MODEL
 
 
-def _build_chat_model_status(accounts: list[dict[str, Any]]) -> dict[str, Any]:
+def _build_chat_model_status(accounts: list[dict[str, Any]], retired: list[str]) -> dict[str, Any]:
     from .virtual_providers import model_catalog
 
     try:
@@ -359,7 +466,7 @@ def _build_chat_model_status(accounts: list[dict[str, Any]]) -> dict[str, Any]:
         if acc.get("assigned_seat_id")
     }
     using_pool = cur_provider == CODEX_PROVIDER_ID
-    using_seat = cur_provider in all_seat_to_label
+    using_seat = cur_provider in all_seat_to_label or cur_provider in retired
     seat_paused = bool(using_seat and cur_provider not in active_seat_to_label)
     candidate_models, source = model_catalog()
     recommended = _recommended_codex_model(candidate_models)
@@ -416,13 +523,14 @@ def _refresh_one(entry: PooledCredential, ttl: int, force: bool) -> tuple[bool, 
                         info = inspect_quota(current, time.time())
                         if not info[f"{name}_reset_passed"]:
                             error = "Waiting for a complete quota update"
-                receipt = latest.get("redemption") or {}
-                if receipt.get("id") == entry.id and receipt.get("status") == "reset":
-                    if inspect_quota(data, time.time())["quota_exhausted"] and time.time() < receipt["at"] + 60:
-                        error = "Waiting for reset confirmation"
+                if _pre_reset_observation(current, data):
+                    error = "Waiting for reset confirmation"
             if error:
                 cache[entry.id] = {**current, "last_error": error, "last_attempt_at": time.time(), "started_at": started}
             else:
+                if "invalidated_at" in current:
+                    data["invalidated_at"] = current["invalidated_at"]
+                    data["reset_windows"] = current.get("reset_windows", {})
                 cache[entry.id] = {**data, "started_at": started}
             save_plugin_state(latest)
             return not error, error
@@ -432,12 +540,17 @@ def _refresh_one(entry: PooledCredential, ttl: int, force: bool) -> tuple[bool, 
 
 
 def refresh_quotas(*, entry_id: str | None = None, force: bool = False) -> dict[str, Any]:
+    targets = {entry_id} if entry_id else None
+    return _refresh_accounts(targets, force=force, reason="quota")
+
+
+def _refresh_accounts(targets: set[str] | None, *, force: bool, reason: str) -> dict[str, Any]:
     ttl = read_plugin_settings()["quota_refresh_minutes"] * 60
     updated = []
     errors = {}
     parked = set(load_plugin_state()["parked_ids"])
     for entry in load_pool(CODEX_PROVIDER_ID).entries():
-        if entry.last_status == STATUS_DEAD or (entry_id and entry.id != entry_id):
+        if entry.last_status == STATUS_DEAD or (targets is not None and entry.id not in targets):
             continue
         if not force and is_entry_parked(entry, parked):
             continue
@@ -455,7 +568,7 @@ def refresh_quotas(*, entry_id: str | None = None, force: bool = False) -> dict[
         from .virtual_providers import sync_virtual_providers
 
         sync_virtual_providers()
-        notify_state_updated("quota")
+        notify_state_updated(reason)
     return {
         "ok": True,
         "data": {
@@ -588,7 +701,7 @@ def _pool_snapshot() -> dict[str, Any]:
 
     from .oauth_flow import OAUTH_MANAGER
 
-    chat = _build_chat_model_status(accounts)
+    chat = _build_chat_model_status(accounts, state["retired_seat_ids"])
     model = chat["model"] if chat["using_any_codex"] else chat["recommended_model"]
     for acc in accounts:
         acc["model_blocked"] = any(limit["model"] == model for limit in acc["model_cooldowns"])
@@ -606,7 +719,7 @@ def _pool_snapshot() -> dict[str, Any]:
         "reset_pending": _redemption_pending(state, now),
         "reset_status": state["redemption"].get("status"),
         "diagnostics": {
-            "backend_version": PLUGIN_VERSION, "protocol": 2,
+            "backend_version": PLUGIN_VERSION, "protocol": 3,
             "restart_required": any(not p.exists() or p.stat().st_mtime_ns != stamp for p, stamp in _LOADED_STAMPS.items()),
             "last_quota_at": max((a["quota"]["fetched_at"] or 0 for a in accounts), default=0),
         },
@@ -637,18 +750,23 @@ def _pool_snapshot() -> dict[str, Any]:
 
 def _resolve_pool_target(target: str) -> tuple[Any, int | None, PooledCredential | None, str | None]:
     pool = load_pool(CODEX_PROVIDER_ID)
-    idx, entry, err = pool.resolve_target(target)
-    if entry is not None:
-        return pool, idx, entry, None
-    with _STATE_LOCK:
-        overrides = load_plugin_state().get("label_overrides") or {}
-    clean = str(target or "").strip().lower()
-    for i, candidate in enumerate(pool.entries(), start=1):
+    clean = str(target or "").strip().casefold()
+    entries = pool.entries()
+    if clean.isdecimal() or any(e.id == target for e in entries):
+        idx, entry, err = pool.resolve_target(target)
+        return pool, idx, entry, err
+    overrides = load_plugin_state()["label_overrides"]
+    matches = []
+    for i, candidate in enumerate(entries, start=1):
         identity = extract_account_identity(candidate.access_token)
-        resolved = resolve_display_label(candidate.label, overrides.get(candidate.id), identity, fallback_index=i)
-        if resolved.strip().lower() == clean or (identity.email and identity.email.lower() == clean):
-            return pool, i, candidate, None
-    return pool, None, None, err or f"No Codex account matching '{target}'."
+        label = resolve_display_label(candidate.label, overrides.get(candidate.id), identity, fallback_index=i)
+        if clean and clean in {label.casefold(), identity.email.casefold(), candidate.label.casefold()}:
+            matches.append((i, candidate))
+    if len(matches) == 1:
+        return pool, *matches[0], None
+    if matches:
+        return pool, None, None, "Ambiguous account. Use its slot number or ID."
+    return pool, None, None, f"No Codex account matching '{target}'."
 
 
 def promote_account(target: str, priority: int = 0) -> dict[str, Any]:
@@ -691,15 +809,19 @@ def _set_parked(target: str, parked: bool) -> dict[str, Any]:
             deadline = runtime_deadline(entry, len(pool.entries()) == 1)
             if deadline and deadline > time.time():
                 state["runtime_until"][entry.id] = deadline
-        save_plugin_state(state)
         reconcile_pauses(state, pool.entries(), unpark_id=None if parked else entry.id)
+        entries = load_pool(CODEX_PROVIDER_ID).entries()
+        live = next((e for e in entries if e.id == entry.id), None)
+        _ensure_seat_map(entries, state)
         save_plugin_state(state)
-        live = next(e for e in load_pool(CODEX_PROVIDER_ID).entries() if e.id == entry.id)
-        status, _, _ = account_status(live, parked_ids, time.time(), cached_q=state["quota_cache"].get(entry.id))
     from .virtual_providers import sync_virtual_providers
 
     sync_virtual_providers()
+    if live is None:
+        notify_state_updated("remove")
+        return {"ok": False, "error": "The account was removed during the update. Refresh the account list."}
     notify_state_updated("park" if parked else "unpark")
+    status, _, _ = account_status(live, parked_ids, time.time(), cached_q=state["quota_cache"].get(entry.id))
     return {"ok": True, "data": {"id": entry.id, "status": status}}
 
 
@@ -728,13 +850,13 @@ def reset_account_cooldown(target: str | None = None, *, model: str | None = Non
         if model:
             if not target or model not in (entry.model_cooldowns or {}):
                 return {"ok": False, "error": "The model restriction is no longer present."}
-            rows = [e.to_dict() for e in pool.entries()]
-            row = next(r for r in rows if r["id"] == entry.id)
-            for field in ("model_cooldowns", "model_cooldown_kinds"):
-                row[field] = {k: v for k, v in (row.get(field) or {}).items() if k != model} or None
-            row["status_cleared_at"] = time.time()
-            if persist_pool_entries(CODEX_PROVIDER_ID, rows, status_cleared_ids=[entry.id], preserve_disk_order=True) is None:
-                return {"ok": False, "error": "Failed to clear the model restriction."}
+            updated = replace(
+                entry, model_cooldowns={k: v for k, v in entry.model_cooldowns.items() if k != model} or None,
+                model_cooldown_kinds={k: v for k, v in (entry.model_cooldown_kinds or {}).items() if k != model} or None,
+                status_cleared_at=time.time(),
+            )
+            if entry.id not in save_pool_changes(pool.entries(), [updated], clear_ids=[entry.id]):
+                return {"ok": False, "error": "The account was removed during reset."}
             cleared = 1
         else:
             cleared = sum(pool.reset_status(e.id) is not None for e in targets if e.last_status == STATUS_EXHAUSTED or e.model_cooldowns)
@@ -773,19 +895,23 @@ def _redemption_pending(state, now):
     receipt = state.get("redemption") or {}
     if not receipt:
         return False
+    if receipt["status"] == "invalid":
+        return True
     latest = state["quota_cache"].get(receipt["id"], {})
     if now < receipt["at"] + 120:
         return True
+    if not latest and receipt["id"] not in state["seat_slugs"]:
+        return now < receipt["until"]
     if latest.get("last_error") or (latest.get("fetched_at") or 0) <= receipt["at"]:
         return True
     return inspect_quota(latest, now)["quota_exhausted"] and now < receipt["until"]
 
 
 def maybe_redeem_reset(model: str | None = None):
-    if not read_plugin_settings()["auto_redeem_reset"]:
+    if not model or not read_plugin_settings()["auto_redeem_reset"]:
         return
     provider, default = _read_current_main_model(load_config())
-    if provider != CODEX_PROVIDER_ID or (model and model != default):
+    if provider != CODEX_PROVIDER_ID or model != default:
         return
     entries = load_pool(CODEX_PROVIDER_ID).entries()
     state = load_plugin_state()
@@ -849,7 +975,14 @@ def redeem_account_reset(target: str, *, force: bool = False, automatic_model: s
         if state["redemption"] == receipt:
             if success:
                 state["redemption"]["status"] = "reset"
-                state["quota_cache"][entry.id] = {"invalidated_at": time.time(), "banked_resets": result.available_count}
+                previous = state["quota_cache"].get(entry.id, {})
+                windows = {
+                    name: previous.get(f"{name}_reset_at") for name in ("session", "weekly")
+                    if previous.get(f"{name}_used_pct") == 100
+                }
+                state["quota_cache"][entry.id] = {
+                    "invalidated_at": time.time(), "banked_resets": result.available_count, "reset_windows": windows,
+                }
                 _record_event(state, "auto_reset" if automatic_model else "reset", idx)
             elif status == "unavailable":
                 state["redemption"]["status"] = "unknown"
@@ -890,26 +1023,12 @@ def rename_account(target: str, new_label: str) -> dict[str, Any]:
             return {"ok": False, "error": err or "Account not found."}
 
         entries = pool.entries()
-        token_bases = {e.id: (e.access_token, e.refresh_token) for e in entries}
-        updated_entries = [
-            replace(e, label=clean_label) if (e.id == entry.id and e.source != "device_code") else e for e in entries
-        ]
-        if entry.source != "device_code":
-            persist_pool_entries(
-                CODEX_PROVIDER_ID,
-                [e.to_dict() for e in updated_entries],
-                token_bases=token_bases,
-                preserve_disk_order=True,
-            )
-
         state = load_plugin_state()
-        overrides = dict(state.get("label_overrides") or {})
-        overrides[entry.id] = clean_label
-        state["label_overrides"] = overrides
-        seat_slugs = dict(state.get("seat_slugs") or {})
-        seat_slugs.pop(entry.id, None)
-        state["seat_slugs"] = seat_slugs
-        _ensure_seat_map(updated_entries, state)
+        _ensure_seat_map(entries, state)
+        if entry.source != "device_code" and clean_label != entry.label:
+            if entry.id not in save_pool_changes(entries, [replace(entry, label=clean_label)]):
+                return {"ok": False, "error": "The account was removed during rename."}
+        state["label_overrides"][entry.id] = clean_label
         save_plugin_state(state)
 
     from .virtual_providers import sync_virtual_providers
@@ -938,15 +1057,8 @@ def remove_account(target: str) -> dict[str, Any]:
             return {"ok": False, "error": "Could not remove account from credential pool."}
 
         state = load_plugin_state()
-        parked = set(state.get("parked_ids") or [])
-        parked.discard(removed.id)
-        state["parked_ids"] = sorted(parked)
-        removed_override = (state.get("label_overrides") or {}).pop(removed.id, None)
-        (state.get("seat_slugs") or {}).pop(removed.id, None)
-        state["quota_cache"].pop(removed.id, None)
-        state["runtime_until"].pop(removed.id, None)
-        if state["redemption"].get("id") == removed.id:
-            state["redemption"] = {}
+        removed_override = state["label_overrides"].get(removed.id)
+        _ensure_seat_map(pool.entries(), state)
         save_plugin_state(state)
 
     from .virtual_providers import sync_virtual_providers
@@ -974,6 +1086,7 @@ def balance_least_used(*, refresh_if_stale: bool = False) -> dict[str, Any]:
     provider, model = _read_current_main_model(load_config())
     now = time.time()
 
+    ttl = read_plugin_settings()["quota_refresh_minutes"] * 60
     healthy: list[PooledCredential] = [
         e
         for e in entries
@@ -985,12 +1098,13 @@ def balance_least_used(*, refresh_if_stale: bool = False) -> dict[str, Any]:
             sole_credential=False,
         )[0]
         == "ok"
+        and not inspect_quota(quota_cache.get(e.id), now, ttl)["uncertain"]
         and (provider != CODEX_PROVIDER_ID or not model_cooldown_until(e, model))
     ]
     if not healthy:
         return {
             "ok": False,
-            "error": "No healthy unparked Codex accounts with remaining quota are currently available.",
+            "error": "No eligible account has verified quota. Refresh quota and retry.",
         }
 
     winner = min(healthy, key=lambda c: _usage_score(c, quota_cache))
@@ -1095,11 +1209,7 @@ def complete_oauth_login(info: dict[str, Any]) -> None:
     """Refresh quota, sync virtual seats, and broadcast state update after an OAuth sign-in settles."""
     account_id = info.get("id")
     if account_id and info.get("outcome") in {"added", "reauthenticated"}:
-        refresh_quotas(entry_id=str(account_id), force=True)
-    from .virtual_providers import sync_virtual_providers
-
-    sync_virtual_providers()
-    notify_state_updated("oauth_completed")
+        _refresh_accounts({str(account_id)}, force=True, reason="oauth_completed")
 
 
 def import_accounts_from_json(
@@ -1110,16 +1220,10 @@ def import_accounts_from_json(
 ) -> dict[str, Any]:
     """Import 1 or more Codex OAuth accounts from JSON, then refresh their quotas and sync virtual seats once."""
     from .oauth_flow import import_oauth_json_payload
-    from .virtual_providers import sync_virtual_providers
 
     res = import_oauth_json_payload(raw_payload, default_label=label, target_entry_id=target_entry_id)
-    if not res.get("ok"):
-        return res
-    info = res["data"]
-    for eid in info.get("committed_ids") or ():
-        refresh_quotas(entry_id=str(eid), force=True)
-    sync_virtual_providers()
-    notify_state_updated("json_import")
+    if res.get("ok") and res["data"]["committed_ids"]:
+        _refresh_accounts(set(res["data"]["committed_ids"]), force=True, reason="json_import")
     return res
 
 

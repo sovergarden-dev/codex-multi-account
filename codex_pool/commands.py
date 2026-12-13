@@ -47,7 +47,7 @@ def format_pool_status_text(overview: dict[str, Any]) -> str:
         else ""
     )
     lines = [
-        f"Codex Multi-Account Pool ({summary['healthy']}/{summary['total']} ready · strategy={overview['strategy']} · virtual_seats={'on' if settings['expose_account_providers'] else 'off'}{chat_part})"
+        f"Codex Multi-Account Pool ({summary['eligible']}/{summary['total']} ready · strategy={overview['strategy']} · virtual_seats={'on' if settings['expose_account_providers'] else 'off'}{chat_part})"
     ]
     expected = summary.get("next_slot")
     if expected:
@@ -350,7 +350,7 @@ def execute_pool_command_tokens(tokens: list[str], *, interactive_cli: bool = Fa
         "  /codex-pool move <id|label|#> <slot_number>\n"
         "  /codex-pool activate [openai-codex|codex-<seat>] [model]\n"
         "  /codex-pool park <id|label|#> | unpark <id|label|#>\n"
-        "  /codex-pool reset [id|label|#]\n"
+        "  /codex-pool reset [id|label|#] [model]\n"
         "  /codex-pool redeem-reset <id|label|#> [--force]\n"
         "  /codex-pool rename <id|label|#> <new-label>\n"
         "  /codex-pool remove <id|label|#>\n"
@@ -374,7 +374,7 @@ def setup_cli_subparser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "tokens",
         nargs=argparse.REMAINDER,
-        help="Subcommand: status [--refresh] | login [--browser] [--label <name>] | import-json <file.json> [--label <name>] | refresh [target] | balance | use <target> | move <target> <slot> | activate [provider] [model] | park <target> | unpark <target> | reset [target] | redeem-reset <target> [--force] | rename <target> <label> | remove <target> | strategy <name> | providers <on|off>",
+        help="Subcommand: status [--refresh] | login [--browser] [--label <name>] | import-json <file.json> [--label <name>] | refresh [target] | balance | use <target> | move <target> <slot> | activate [provider] [model] | park <target> | unpark <target> | reset [target] [model] | redeem-reset <target> [--force] | rename <target> <label> | remove <target> | strategy <name> | providers <on|off>",
     )
 
 

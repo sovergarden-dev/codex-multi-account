@@ -12,6 +12,8 @@ import secrets
 import threading
 import time
 import uuid
+from contextvars import copy_context
+from pathlib import Path
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -19,6 +21,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
+from hermes_constants import get_hermes_home
 from agent.credential_pool import (
     AUTH_TYPE_OAUTH,
     STATUS_DEAD,
@@ -26,11 +29,10 @@ from agent.credential_pool import (
     STATUS_OK,
     PooledCredential,
     load_pool,
-    persist_pool_entries,
 )
 
 from . import CODEX_DEFAULT_BASE_URL, CODEX_PROVIDER_ID, SHARED_RUNTIME
-from .availability import locked_pool
+from .availability import locked_pool, save_pool_changes
 from .jwt_meta import (
     extract_account_identity,
     normalize_nfc,
@@ -93,9 +95,11 @@ class OAuthLoginSession:
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     done_event: threading.Event = field(default_factory=threading.Event, repr=False)
     loopback_server: HTTPServer | None = field(default=None, repr=False)
+    home: Path = field(default_factory=get_hermes_home, repr=False)
+    commit_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def to_public_dict(self) -> dict[str, Any]:
-        """Serialize safe UI fields only (never tokens, codes, or PKCE verifiers)."""
+        """Return the sign-in details to the initiating profile."""
         return {
             "session_id": self.session_id,
             "flow": self.flow,
@@ -132,8 +136,8 @@ def commit_oauth_tokens(
     target_entry_id: str = "",
 ) -> dict[str, Any]:
     """Persist fresh Codex OAuth tokens into `credential_pool['openai-codex']` without touching singleton state."""
-    clean_access = str(access_token or "").strip()
-    clean_refresh = str(refresh_token or "").strip()
+    clean_access = access_token.strip() if isinstance(access_token, str) else ""
+    clean_refresh = refresh_token.strip() if isinstance(refresh_token, str) else ""
     if not clean_access:
         return {"ok": False, "error": "OpenAI token response did not include an access_token."}
     if not clean_refresh:
@@ -164,116 +168,44 @@ def commit_oauth_tokens(
             return {"ok": False, "error": "Sign in to the same account and workspace, or add the new account separately."}
         if is_entry_parked(target):
             return {"ok": False, "error": "Unpark this account before reconnecting."}
-        updated_label = truncate_codepoints(explicit_label, 40) or resolve_display_label(
-            target.label,
-            overrides.get(target.id),
-            identity,
-            fallback_index=1,
-        )
-        updated_entry = replace(
-            target,
-            label=updated_label,
-            access_token=clean_access,
-            refresh_token=clean_refresh,
-            last_refresh=now_iso,
-            last_status=STATUS_OK,
-            last_status_at=None,
-            last_error_code=None,
-            last_error_reason=None,
-            last_error_message=None,
-            last_error_reset_at=None,
-            model_cooldowns=None,
-            model_cooldown_kinds=None,
-            extra={k: v for k, v in (target.extra or {}).items() if k != "failure_reason"},
-        )
-        token_bases = {e.id: (e.access_token, e.refresh_token) for e in entries}
-        payloads = [(updated_entry if e.id == target.id else e).to_dict() for e in entries]
-        persist_pool_entries(
-            CODEX_PROVIDER_ID,
-            payloads,
-            status_cleared_ids=[target.id],
-            token_bases=token_bases,
-            preserve_disk_order=True,
-        )
-        return {
-            "ok": True,
-            "data": {
-                "outcome": "reauthenticated",
-                "id": updated_entry.id,
-                "label": updated_entry.label,
-                "email": identity.email,
-                "plan": identity.plan_display,
-                "message": f"Re-authenticated '{updated_entry.label}'.",
-            },
-        }
-
-    if identity.principal_key:
+        matching = target
+    else:
         matching = next(
-            (e for e in entries if extract_account_identity(e.access_token).principal_key == identity.principal_key),
+            (e for e in entries if identity.principal_key and extract_account_identity(e.access_token).principal_key == identity.principal_key),
             None,
         )
-        if matching is not None:
-            parked_ids = set(state.get("parked_ids") or [])
-            is_parked = is_entry_parked(matching, parked_ids)
-            matching_label = resolve_display_label(
-                matching.label,
-                overrides.get(matching.id),
-                identity,
-                fallback_index=1,
-            )
-            if matching.source.startswith("manual:") and matching.last_status in {STATUS_DEAD, STATUS_EXHAUSTED} and not is_parked:
-                updated_entry = replace(
-                    matching,
-                    label=truncate_codepoints(explicit_label, 40) or matching_label,
-                    access_token=clean_access,
-                    refresh_token=clean_refresh,
-                    last_refresh=now_iso,
-                    last_status=STATUS_OK,
-                    last_status_at=None,
-                    last_error_code=None,
-                    last_error_reason=None,
-                    last_error_message=None,
-                    last_error_reset_at=None,
-                    model_cooldowns=None,
-                    model_cooldown_kinds=None,
-                    extra={k: v for k, v in (matching.extra or {}).items() if k != "failure_reason"},
-                )
-                token_bases = {e.id: (e.access_token, e.refresh_token) for e in entries}
-                payloads = [(updated_entry if e.id == matching.id else e).to_dict() for e in entries]
-                persist_pool_entries(
-                    CODEX_PROVIDER_ID,
-                    payloads,
-                    status_cleared_ids=[matching.id],
-                    token_bases=token_bases,
-                    preserve_disk_order=True,
-                )
-                return {
-                    "ok": True,
-                    "data": {
-                        "outcome": "reauthenticated",
-                        "id": updated_entry.id,
-                        "label": updated_entry.label,
-                        "email": identity.email,
-                        "plan": identity.plan_display,
-                        "message": f"Updated tokens and cleared cooldown for existing account '{updated_entry.label}'.",
-                    },
-                }
-
-            who = identity.email or matching_label or matching.id
+    if matching is not None:
+        display_label = resolve_display_label(matching.label, overrides.get(matching.id), identity, fallback_index=1)
+        may_reconnect = (
+            matching.source.startswith("manual:") and matching.last_status in {STATUS_DEAD, STATUS_EXHAUSTED}
+            and not is_entry_parked(matching, set(state["parked_ids"]))
+        )
+        if not target_entry_id and not may_reconnect:
             return {
                 "ok": True,
                 "data": {
-                    "outcome": "already_exists",
-                    "id": matching.id,
-                    "label": matching_label,
-                    "email": identity.email,
-                    "plan": identity.plan_display,
-                    "message": (
-                        f"Account {who} is already in the pool as '{matching_label}'. "
-                        "Open the verification link in an Incognito/Private window (or sign out on chatgpt.com first) to add a different ChatGPT subscription."
-                    ),
+                    "outcome": "already_exists", "id": matching.id, "label": display_label,
+                    "email": identity.email, "plan": identity.plan_display,
+                    "message": f"Account {identity.email or display_label} is already in the pool as '{display_label}'.",
                 },
             }
+        updated = replace(
+            matching, label=truncate_codepoints(explicit_label, 40) or display_label,
+            access_token=clean_access, refresh_token=clean_refresh, last_refresh=now_iso,
+            last_status=STATUS_OK, last_status_at=None, last_error_code=None, last_error_reason=None,
+            last_error_message=None, last_error_reset_at=None, model_cooldowns=None, model_cooldown_kinds=None,
+            status_cleared_at=time.time(), extra={k: v for k, v in matching.extra.items() if k != "failure_reason"},
+        )
+        if matching.id not in save_pool_changes(entries, [updated], clear_ids=[matching.id]):
+            return {"ok": False, "error": "The account was removed during sign-in."}
+        return {
+            "ok": True,
+            "data": {
+                "outcome": "reauthenticated", "id": updated.id, "label": updated.label,
+                "email": identity.email, "plan": identity.plan_display,
+                "message": f"Re-authenticated '{updated.label}'.",
+            },
+        }
 
     chosen_label = suggest_account_label(identity, existing_labels, explicit_label=explicit_label)
     source_tag = {
@@ -422,7 +354,8 @@ class OAuthSessionManager:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._sessions: dict[str, OAuthLoginSession] = {}
+        self._sessions: dict[tuple[Path, str], OAuthLoginSession] = {}
+        self._start_lock = threading.Lock()
 
     def _prune_unlocked(self) -> None:
         now = time.time()
@@ -437,12 +370,12 @@ class OAuthSessionManager:
     def get_session(self, session_id: str) -> dict[str, Any] | None:
         with self._lock:
             self._prune_unlocked()
-            sess = self._sessions.get(session_id)
+            sess = self._sessions.get((get_hermes_home(), session_id))
             return sess.to_public_dict() if sess is not None else None
 
     def wait_for_session(self, session_id: str, timeout: float = 1.0) -> dict[str, Any] | None:
         with self._lock:
-            sess = self._sessions.get(session_id)
+            sess = self._sessions.get((get_hermes_home(), session_id))
         if sess is None:
             return None
         sess.done_event.wait(timeout=max(0.05, float(timeout)))
@@ -451,18 +384,21 @@ class OAuthSessionManager:
     def active_sessions(self) -> list[dict[str, Any]]:
         with self._lock:
             self._prune_unlocked()
-            return [s.to_public_dict() for s in self._sessions.values() if s.status == "pending"]
+            home = get_hermes_home()
+            return [s.to_public_dict() for s in self._sessions.values() if s.home == home and s.status == "pending"]
 
     def cancel_session(self, session_id: str) -> bool:
         with self._lock:
-            sess = self._sessions.get(session_id)
-            if sess is None:
+            sess = self._sessions.get((get_hermes_home(), session_id))
+        if sess is None:
+            return False
+        with sess.commit_lock, self._lock:
+            if sess.status != "pending":
                 return False
             sess.cancel_event.set()
-            if sess.status == "pending":
-                sess.status = "cancelled"
-                sess.message = "Sign-in cancelled."
-                sess.updated_at = time.time()
+            sess.status = "cancelled"
+            sess.message = "Sign-in cancelled."
+            sess.updated_at = time.time()
             sess.done_event.set()
             server = sess.loopback_server
             sess.loopback_server = None
@@ -475,7 +411,8 @@ class OAuthSessionManager:
 
     def cancel_all(self) -> None:
         with self._lock:
-            ids = list(self._sessions.keys())
+            home = get_hermes_home()
+            ids = [sid for owner, sid in self._sessions if owner == home]
         for sid in ids:
             self.cancel_session(sid)
 
@@ -494,100 +431,71 @@ class OAuthSessionManager:
         clean_label = truncate_codepoints(normalize_nfc(label), 40)
         clean_target = str(target_entry_id or "").strip()
 
-        with self._lock:
-            pending_ids = [sid for sid, existing in self._sessions.items() if existing.status == "pending"]
-        for sid in pending_ids:
-            self.cancel_session(sid)
+        with self._start_lock:
+            self.cancel_all()
+            session = OAuthLoginSession(
+                session_id=uuid.uuid4().hex, flow=requested_flow, requested_flow=requested_flow,
+                label=clean_label, target_entry_id=clean_target,
+            )
+            with self._lock:
+                self._prune_unlocked()
+                self._sessions[(session.home, session.session_id)] = session
 
         if requested_flow == "browser":
             callback_box: dict[str, Any] = {}
             callback_event = threading.Event()
             server = _bind_loopback_server(callback_box, callback_event)
             if server is not None:
-                return self._launch_browser_session(
-                    server=server,
-                    callback_box=callback_box,
-                    callback_event=callback_event,
-                    label=clean_label,
-                    target_entry_id=clean_target,
-                    on_complete=on_complete,
-                )
-            return self._launch_device_session(
-                requested_flow="browser",
-                port_busy_fallback=True,
-                label=clean_label,
-                target_entry_id=clean_target,
-                on_complete=on_complete,
+                return self._launch_browser_session(session, server, callback_box, callback_event, on_complete)
+        return self._launch_device_session(session, on_complete)
+
+    def _launch_worker(self, session, name, target, *args):
+        with self._lock:
+            if session.cancel_event.is_set():
+                if session.loopback_server is not None:
+                    session.loopback_server.server_close()
+                    session.loopback_server = None
+                return {"ok": False, "error": "Sign-in cancelled."}
+            worker = threading.Thread(
+                target=copy_context().run, args=(target, session, *args),
+                name=f"codex-pool-{name}-{session.session_id}", daemon=True,
             )
+            try:
+                worker.start()
+            except RuntimeError:
+                if session.loopback_server is not None:
+                    session.loopback_server.server_close()
+                    session.loopback_server = None
+                self._mark_error(session, "Could not start sign-in.")
+                return {"ok": False, "error": session.error}
+            return {"ok": True, "data": session.to_public_dict()}
 
-        return self._launch_device_session(
-            requested_flow="device_code",
-            port_busy_fallback=False,
-            label=clean_label,
-            target_entry_id=clean_target,
-            on_complete=on_complete,
-        )
-
-    def _launch_device_session(
-        self,
-        *,
-        requested_flow: str,
-        port_busy_fallback: bool,
-        label: str,
-        target_entry_id: str,
-        on_complete: Callable[[dict[str, Any]], None] | None,
-    ) -> dict[str, Any]:
+    def _launch_device_session(self, session, on_complete):
         try:
             with httpx.Client(timeout=15.0) as client:
                 code_res = _request_device_code(client)
-        except Exception as exc:
-            return {"ok": False, "error": f"Could not reach OpenAI authentication service: {exc}"}
+        except Exception:
+            code_res = {"ok": False, "error": "Could not reach OpenAI authentication service."}
         if not code_res["ok"]:
+            self._mark_error(session, code_res["error"])
             return code_res
 
         device_info = code_res["data"]
-        now = time.time()
-        session = OAuthLoginSession(
-            session_id=uuid.uuid4().hex[:12],
-            flow="device_code",
-            requested_flow=requested_flow,
-            label=label,
-            target_entry_id=target_entry_id,
-            status="pending",
-            message=(
-                "Port 1455 was busy, so switched automatically to Device Code sign-in."
-                if port_busy_fallback
-                else "Enter the verification code on OpenAI's device page to connect your ChatGPT account."
-            ),
-            user_code=device_info["user_code"],
-            verification_url=CODEX_DEVICE_VERIFY_URL,
-            port_busy_fallback=port_busy_fallback,
-            created_at=now,
-            updated_at=now,
-            expires_at=now + SESSION_TTL_SECONDS,
-        )
         with self._lock:
-            self._sessions[session.session_id] = session
-
-        worker = threading.Thread(
-            target=self._poll_device_worker,
-            args=(session, device_info["device_auth_id"], device_info["interval"], on_complete),
-            name=f"codex-pool-device-{session.session_id}",
-            daemon=True,
+            session.flow = "device_code"
+            session.port_busy_fallback = session.requested_flow == "browser"
+            session.message = (
+                "Port 1455 was busy, so switched automatically to Device Code sign-in."
+                if session.port_busy_fallback else "Enter the verification code on OpenAI's device page to connect your ChatGPT account."
+            )
+            session.user_code = device_info["user_code"]
+            session.verification_url = CODEX_DEVICE_VERIFY_URL
+            session.expires_at = time.time() + SESSION_TTL_SECONDS
+        return self._launch_worker(
+            session, "device", self._poll_device_worker, device_info["device_auth_id"], device_info["interval"], on_complete,
         )
-        worker.start()
-        return {"ok": True, "data": session.to_public_dict()}
 
-    def _launch_browser_session(
-        self,
-        *,
-        server: HTTPServer,
-        callback_box: dict[str, Any],
-        callback_event: threading.Event,
-        label: str,
-        target_entry_id: str,
-        on_complete: Callable[[dict[str, Any]], None] | None,
-    ) -> dict[str, Any]:
+    def _launch_browser_session(self, session, server, callback_box, callback_event, on_complete):
         verifier, challenge = _pkce_pair()
         oauth_state = secrets.token_urlsafe(32)
         redirect_uri = f"http://localhost:{CODEX_LOOPBACK_PORT}{CODEX_LOOPBACK_PATH}"
@@ -601,32 +509,15 @@ class OAuthSessionManager:
             "id_token_add_organizations": "true",
             "state": oauth_state,
         })
-        now = time.time()
-        session = OAuthLoginSession(
-            session_id=uuid.uuid4().hex[:12],
-            flow="browser",
-            requested_flow="browser",
-            label=label,
-            target_entry_id=target_entry_id,
-            status="pending",
-            message="Complete sign-in in your browser (tip: open the link in an Incognito window for a second account).",
-            authorize_url=authorize_url,
-            created_at=now,
-            updated_at=now,
-            expires_at=now + BROWSER_TIMEOUT_SECONDS,
-            loopback_server=server,
-        )
         with self._lock:
-            self._sessions[session.session_id] = session
-
-        worker = threading.Thread(
-            target=self._serve_browser_worker,
-            args=(session, server, callback_box, callback_event, redirect_uri, verifier, oauth_state, on_complete),
-            name=f"codex-pool-pkce-{session.session_id}",
-            daemon=True,
+            session.message = "Complete sign-in in your browser (tip: open the link in an Incognito window for a second account)."
+            session.authorize_url = authorize_url
+            session.loopback_server = server
+            session.expires_at = time.time() + BROWSER_TIMEOUT_SECONDS
+        return self._launch_worker(
+            session, "pkce", self._serve_browser_worker, server, callback_box, callback_event,
+            redirect_uri, verifier, oauth_state, on_complete,
         )
-        worker.start()
-        return {"ok": True, "data": session.to_public_dict()}
 
     def _finalize_tokens(
         self,
@@ -635,38 +526,37 @@ class OAuthSessionManager:
         refresh_token: str,
         on_complete: Callable[[dict[str, Any]], None] | None,
     ) -> None:
-        committed = commit_oauth_tokens(
-            access_token=access_token,
-            refresh_token=refresh_token,
-            source_flow=session.flow,
-            explicit_label=session.label,
-            target_entry_id=session.target_entry_id,
-        )
-        with self._lock:
-            if session.cancel_event.is_set():
+        with session.commit_lock:
+            if session.status != "pending" or session.cancel_event.is_set():
                 return
-            session.updated_at = time.time()
+            if session.home != get_hermes_home() or time.time() >= session.expires_at:
+                self._mark_error(session, "Sign-in expired or the active profile changed.")
+                return
+            committed = commit_oauth_tokens(
+                access_token=access_token, refresh_token=refresh_token, source_flow=session.flow,
+                explicit_label=session.label, target_entry_id=session.target_entry_id,
+            )
             if not committed["ok"]:
-                session.status = "error"
-                session.error = committed["error"]
-                session.message = committed["error"]
-                session.done_event.set()
+                self._mark_error(session, committed["error"])
                 return
             info = committed["data"]
-            session.outcome = info["outcome"]
-            session.status = "already_exists" if info["outcome"] == "already_exists" else "approved"
-            session.account_id = info["id"]
-            session.account_label = info["label"]
-            session.account_email = info.get("email") or ""
-            session.account_plan = info.get("plan") or ""
-            session.message = info["message"]
-
+            with self._lock:
+                session.updated_at = time.time()
+                session.outcome = info["outcome"]
+                session.status = "already_exists" if info["outcome"] == "already_exists" else "approved"
+                session.account_id = info["id"]
+                session.account_label = info["label"]
+                session.account_email = info.get("email") or ""
+                session.account_plan = info.get("plan") or ""
+                session.message = info["message"]
+                session.user_code = ""
+                session.authorize_url = ""
+                session.done_event.set()
         if on_complete is not None:
             try:
-                on_complete(committed["data"])
+                on_complete(info)
             except Exception:
                 logger.debug("OAuth on_complete callback failed", exc_info=True)
-        session.done_event.set()
 
     def _poll_device_worker(
         self,
@@ -847,9 +737,9 @@ def _extract_single_token_record(
             nested_data = None
     src = nested_tokens or (nested_data if isinstance(nested_data, dict) else None) or item
 
-    access_token = str(src.get("access_token") or src.get("accessToken") or "").strip()
-    refresh_token = str(src.get("refresh_token") or src.get("refreshToken") or "").strip()
-    if not access_token or not refresh_token:
+    access_token = src.get("access_token", src.get("accessToken"))
+    refresh_token = src.get("refresh_token", src.get("refreshToken"))
+    if not all(isinstance(value, str) and value.strip() for value in (access_token, refresh_token)):
         return None, "JSON entry is missing a non-empty access_token and refresh_token.", False
 
     item_email = str(item.get("email") or src.get("email") or "").strip()
@@ -944,7 +834,7 @@ def import_oauth_json_payload(
     if not records:
         first_err = parse_errors[0] if parse_errors else "No ChatGPT/Codex OAuth accounts (access_token + refresh_token) found in JSON."
         return {"ok": False, "error": first_err}
-    if clean_target and len(records) != 1:
+    if clean_target and (len(records) != 1 or parse_errors or skipped):
         return {"ok": False, "error": "Re-authenticating a specific account requires a JSON payload with exactly 1 account."}
 
     counts = {"added": 0, "reauthenticated": 0, "already_exists": 0, "failed": len(parse_errors), "skipped": skipped}

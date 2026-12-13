@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 from agent.account_usage import AccountUsageSnapshot, fetch_account_usage
-from agent.credential_pool import PooledCredential, load_pool
+from agent.credential_pool import STATUS_DEAD, PooledCredential, load_pool
 from hermes_constants import get_hermes_home
 from providers import get_provider_profile, register_provider
 from providers.base import ProviderProfile
@@ -194,9 +194,11 @@ class CodexSeatProfile(ProviderProfile):
         if entry is None:
             return None
         state = load_plugin_state()
+        if state["seat_slugs"].get(entry.id) != self.name:
+            return None
         status, _, _ = account_status(
             entry, set(state["parked_ids"]), time.time(), cached_q=state["quota_cache"].get(entry.id),
-            sole_credential=len(pool.entries()) == 1,
+            sole_credential=sum(e.last_status != STATUS_DEAD for e in pool.entries()) <= 1,
         )
         if status != "ok":
             return None
@@ -376,9 +378,9 @@ def sync_virtual_providers() -> list[str]:
         try:
             settings = read_plugin_settings()
             expose_enabled = bool(settings.get("expose_account_providers", True))
-            pool = load_pool(CODEX_PROVIDER_ID)
-            entries = pool.entries()
             with locked_pool():
+                pool = load_pool(CODEX_PROVIDER_ID)
+                entries = pool.entries()
                 state = load_plugin_state()
                 seat_slugs, changed = _ensure_seat_map(entries, state)
                 if changed:
@@ -390,16 +392,18 @@ def sync_virtual_providers() -> list[str]:
         parked_ids = set(state.get("parked_ids") or [])
         overrides = state.get("label_overrides") or {}
         quota_cache = state.get("quota_cache") or {}
-        known_seats = set(state.get("registered_seat_ids") or []) | set(seat_slugs.values())
+        home = get_hermes_home()
+        known_seats = SHARED_RUNTIME.active_seats.get(home, set(state["registered_seat_ids"]) | set(state["retired_seat_ids"]))
         now = time.time()
 
         if not expose_enabled or not entries:
             for seat_id in known_seats:
                 _disable_seat_profile(seat_id)
+            SHARED_RUNTIME.active_seats[home] = set()
             return []
 
         curated_models = tuple(resolve_available_codex_models())
-        sole_cred = len(entries) == 1
+        sole_cred = sum(e.last_status != STATUS_DEAD for e in entries) <= 1
         active_seats: list[str] = []
         for idx, entry in enumerate(entries):
             seat_id = seat_slugs.get(entry.id)
@@ -414,7 +418,6 @@ def sync_virtual_providers() -> list[str]:
                 sole_credential=sole_cred,
             )
             if eff_status != "ok":
-                _disable_seat_profile(seat_id)
                 continue
 
             identity = extract_account_identity(entry.access_token)
@@ -458,6 +461,7 @@ def sync_virtual_providers() -> list[str]:
 
         for stale_seat in known_seats - set(active_seats):
             _disable_seat_profile(stale_seat)
+        SHARED_RUNTIME.active_seats[home] = set(active_seats)
         return active_seats
 
 
@@ -466,7 +470,7 @@ def deactivate_virtual_providers_in_memory() -> None:
     with _SYNC_LOCK:
         try:
             state = load_plugin_state()
-            known_seats = set(state.get("registered_seat_ids") or []) | set((state.get("seat_slugs") or {}).values())
+            known_seats = SHARED_RUNTIME.active_seats.pop(get_hermes_home(), set()) | set(state["registered_seat_ids"])
         except Exception:
             known_seats = set()
         for seat_id in known_seats:

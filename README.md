@@ -6,6 +6,8 @@ Unified Hermes Agent + Desktop plugin to connect, monitor, rotate, redeem banked
 
 1. **Multi-Account OAuth Sign-In (`Settings > Plugins > Codex Multi-Account` & `hermes codex-pool login`)**
    - Connect additional ChatGPT accounts via **Device Code** (paste into an Incognito window), **Browser PKCE (`localhost:1455` with automatic fallback to Device Code)**, or **JSON File / Paste JSON** (single or bulk import supporting Codex CLI `tokens`, flat snake/camelCase, 9Router `providerConnections`/`data`, and `accounts` payloads).
+   - Sign-in belongs to the Hermes profile that started it. Cancelling a pending sign-in prevents it from saving. If the save already completed, Desktop reports the result.
+   - Select a new file to replace the previous import. A read or syntax error clears the selection. Both token fields must be non-empty strings. Successful accounts in a batch share one provider sync and one update notification.
    - Appends independent `PooledCredential` entries into `credential_pool["openai-codex"]` without overwriting your primary connected account.
    - Humanizes generic `device_code` labels automatically using the decoded JWT email prefix (`alice` -> `codex-alice`) and blocks accidental duplicate principals.
 2. **Quota-Aware Failover, 5h/7d Bars & Banked Reset Redemption**
@@ -18,6 +20,8 @@ Unified Hermes Agent + Desktop plugin to connect, monitor, rotate, redeem banked
 
 ## Installation & Sync
 
+Requires Hermes Agent **1.0.1 or later** for credential updates that preserve the owner's order.
+
 1. Close Desktop and stop the Gateway before updating. From the repository root, run
    ```powershell
    python scripts/sync_live.py
@@ -27,12 +31,15 @@ Unified Hermes Agent + Desktop plugin to connect, monitor, rotate, redeem banked
 
 ## Priority and recovery
 
-- After an upgrade, select **Fill First** and use the arrows to restore the order you want, including exhausted accounts. Earlier releases could replace the saved first slot. **Balance** deliberately changes that order. Automatic promotion only applies to the other strategies.
+- After an upgrade, select **Fill First** and use the arrows to restore the order you want, including exhausted accounts. Earlier releases could replace the saved first slot. **Balance** can move a verified, eligible account to the front. If none qualifies, refresh quota and try again. Automatic promotion only applies to the other strategies.
 - Choose **Use for Main Chat** with `openai-codex` to route new chats through the shared pool. A session can have its own provider. Use an individual seat to pin a separate model or agent.
+- Renaming or moving an account keeps its provider ID for main chat, True-MoA and subagents. For duplicate labels, select a slot number or ID. Removing an account retires that ID. After importing it again, explicitly pin the new seat where needed.
 - Reconnect the same workspace and member. To change identities, add the replacement as a separate account and move it to the desired position.
 - The shortest available allowance drives the percentage. When both windows are exhausted the later deadline controls eligibility. A full window without a deadline is rechecked and its last observation holds for up to one hour.
-- Automatic redemption defaults to off. When enabled for shared Codex chat, the owning profile checks all accounts before redeeming one credit in priority order. Parked, disconnected, unverified or cooling accounts suspend automation. An uncertain result blocks another redemption pending confirmation. Manual redemption also checks for attempts in progress.
-- The local history records timestamps, slot numbers and availability changes. Open **Plugin diagnostics** for the backend and Desktop versions, catalog source, default provider and last usage check. Restart Hermes Gateway and reopen Desktop after updating the runtime files.
+- Automatic redemption defaults to off. When enabled, the plugin requires a Hermes HTTP 429 event identifying the session, request, shared `openai-codex` provider and default model. The shared pool must be the default provider. Opening a session, viewing settings and checking quota only refresh data.
+- Before spending one credit in priority order, the owning profile checks every account again. Parked, disconnected, unverified or cooling accounts suspend automation. If all accounts are exhausted and a credit is available, Desktop can suggest **Redeem Reset** for manual confirmation.
+- An uncertain result blocks another redemption pending verification. The plugin checks later quota observations against the reset time and exhausted windows. Refresh quota to retry a failed check or replace a damaged cache record.
+- The local history records timestamps, slot numbers and availability changes. Open **Plugin diagnostics** for the backend and Desktop versions, catalog source, default provider and last usage check.
 
 ## Usage
 
@@ -44,6 +51,7 @@ Unified Hermes Agent + Desktop plugin to connect, monitor, rotate, redeem banked
   hermes codex-pool login --browser --label work-pro
   hermes codex-pool import-json <path.json> [--label <name>]
   hermes codex-pool balance
+  hermes codex-pool reset 1 <model>
   hermes codex-pool redeem-reset 1
   ```
 - **Chat Slash Command:**
@@ -67,3 +75,5 @@ CI exercises Python 3.12 and 3.14 on Windows and Linux against the reference Her
 ```powershell
 python tests/test_codex_multi_account.py
 ```
+
+The concurrent move and removal tests cover a Hermes integration detail. The plugin supplies ID-based updates to `persist_pool_entries`, which reads the iterable under the credential store lock in the tested versions. A public Hermes operation to update a row by ID under that lock would remove this dependency.

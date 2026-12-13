@@ -161,8 +161,11 @@ def api_get_oauth_session(session_id: str) -> dict[str, Any]:
 
 @router.delete("/oauth/{session_id}")
 def api_cancel_oauth_session(session_id: str) -> dict[str, Any]:
-    OAUTH_MANAGER.cancel_session(session_id)
-    return {"cancelled": True}
+    cancelled = OAUTH_MANAGER.cancel_session(session_id)
+    session = OAUTH_MANAGER.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="OAuth session not found or expired.")
+    return {"cancelled": cancelled or session["status"] == "cancelled", "status": session["status"]}
 
 
 @router.post("/accounts/import-json")

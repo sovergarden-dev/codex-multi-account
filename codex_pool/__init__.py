@@ -23,3 +23,5 @@ SHARED_RUNTIME = sys.modules.setdefault(
 
 vars(SHARED_RUNTIME).setdefault("refreshing", set())
 vars(SHARED_RUNTIME).setdefault("workers", set())
+vars(SHARED_RUNTIME).setdefault("pending_limits", {})
+vars(SHARED_RUNTIME).setdefault("active_seats", {})

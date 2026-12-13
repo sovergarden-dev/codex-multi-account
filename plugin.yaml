@@ -5,11 +5,12 @@ kind: standalone
 description: "Manage multiple ChatGPT/Codex OAuth subscriptions in Hermes Credential Pool, monitor 5h/7d quotas, redeem banked resets, and expose toggleable per-account model providers for Models, True-MoA, and subagents."
 author: "sovergarden-dev"
 license: "MIT"
-requires_hermes: ">=0.23.0"
+requires_hermes: ">=1.0.1"
 provides_tools: []
 provides_hooks:
   - on_session_open
   - post_llm_call
+  - api_request_error
 emits:
   - updated
 config_keys:
@@ -33,7 +34,7 @@ config_schema:
   auto_redeem_reset:
     type: boolean
     default: false
-    description: "Redeem one banked reset for the shared Codex pool only after confirming exhaustion on every account."
+    description: "After a shared Codex request returns HTTP 429, recheck all accounts before redeeming a single credit. Requires the shared pool as the default provider."
   quota_refresh_minutes:
     type: integer
     default: 5

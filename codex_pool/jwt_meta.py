@@ -40,11 +40,6 @@ GENERIC_AUTH_LABELS = frozenset({
     "manual:loopback_pkce",
     "manual:json_import",
 })
-GENERIC_SEAT_IDS = frozenset({
-    "codex-device-code",
-    "codex-loopback-pkce",
-    "codex-oauth",
-})
 
 
 @dataclass(frozen=True)
