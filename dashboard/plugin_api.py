@@ -45,6 +45,7 @@ _PKG = _resolve_codex_pool_package()
 OAUTH_MANAGER = importlib.import_module(f"{_PKG}.oauth_flow").OAUTH_MANAGER
 _service = importlib.import_module(f"{_PKG}.service")
 _ping = importlib.import_module(f"{_PKG}.auto_ping")
+AccountId = _service.AccountId
 activate_chat_model = _service.activate_chat_model
 balance_least_used = _service.balance_least_used
 complete_oauth_login = _service.complete_oauth_login
@@ -91,7 +92,8 @@ class PingBody(BaseModel, extra="forbid"):
     mode: Literal["off", "reset", "schedule"]
     schedule: PingSchedule | None = None
     model: str = Field(default="", max_length=128)
-    consent: bool = Field(default=False, strict=True)
+    expected_model: str | None = Field(default=None, max_length=128)
+    consent: bool | None = Field(default=None, strict=True)
 
 
 class RefreshQuotaBody(BaseModel):
@@ -211,7 +213,7 @@ def api_import_json(body: ImportJsonBody) -> dict[str, Any]:
 @router.post("/accounts/{entry_id}/promote")
 def api_promote_account(entry_id: str, body: MovePriorityBody | None = None) -> dict[str, Any]:
     target_prio = body.priority if body is not None else 0
-    _unwrap_or_400(promote_account(entry_id, target_prio))
+    _unwrap_or_400(promote_account(AccountId(entry_id), target_prio))
     return get_pool_overview(refresh_quota=False)
 
 
@@ -239,26 +241,26 @@ def api_configure_ping(entry_id: str, body: PingBody) -> dict[str, Any]:
 
 @router.post("/accounts/{entry_id}/park")
 def api_park_account(entry_id: str) -> dict[str, Any]:
-    _unwrap_or_400(park_account(entry_id))
+    _unwrap_or_400(park_account(AccountId(entry_id)))
     return get_pool_overview(refresh_quota=False)
 
 
 @router.post("/accounts/{entry_id}/unpark")
 def api_unpark_account(entry_id: str) -> dict[str, Any]:
-    _unwrap_or_400(unpark_account(entry_id))
+    _unwrap_or_400(unpark_account(AccountId(entry_id)))
     return get_pool_overview(refresh_quota=False)
 
 
 @router.post("/accounts/{entry_id}/reset")
 def api_reset_account(entry_id: str, body: ResetBody | None = None) -> dict[str, Any]:
-    _unwrap_or_400(reset_account_cooldown(entry_id, model=body.model if body else None))
+    _unwrap_or_400(reset_account_cooldown(AccountId(entry_id), model=body.model if body else None))
     return get_pool_overview(refresh_quota=False)
 
 
 @router.post("/accounts/{entry_id}/redeem-reset")
 def api_redeem_account_reset(entry_id: str, body: RedeemResetBody | None = None) -> dict[str, Any]:
     force = bool(body.force) if body is not None else False
-    redeem_info = _unwrap_or_400(redeem_account_reset(entry_id, force=force))
+    redeem_info = _unwrap_or_400(redeem_account_reset(AccountId(entry_id), force=force))
     state = get_pool_overview(refresh_quota=False)
     state["redeem_result"] = redeem_info
     return state
@@ -266,13 +268,13 @@ def api_redeem_account_reset(entry_id: str, body: RedeemResetBody | None = None)
 
 @router.post("/accounts/{entry_id}/label")
 def api_rename_account(entry_id: str, body: RenameLabelBody) -> dict[str, Any]:
-    _unwrap_or_400(rename_account(entry_id, body.label))
+    _unwrap_or_400(rename_account(AccountId(entry_id), body.label))
     return get_pool_overview(refresh_quota=False)
 
 
 @router.delete("/accounts/{entry_id}")
 def api_remove_account(entry_id: str) -> dict[str, Any]:
-    _unwrap_or_400(remove_account(entry_id))
+    _unwrap_or_400(remove_account(AccountId(entry_id)))
     return get_pool_overview(refresh_quota=False)
 
 

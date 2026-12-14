@@ -28,6 +28,7 @@ from .ping_schedule import WINDOW
 from .availability import account_status, inspect_quota, locked_pool, timestamp
 from .jwt_meta import codex_headers_for_token, extract_account_identity
 
+AUTO_PREFERENCES = ("gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna")
 SAMPLE = 60
 RETRY = 15 * 60
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -54,7 +55,9 @@ def read_configs(raw):
         if not all(isinstance(cfg.get(k), str) and cfg[k] for k in ("owner", "revision")):
             continue
         model = cfg.get("model", "")
-        if not isinstance(model, str) or (cfg["mode"] != "off" and (cfg.get("consent") is not True or not _MODEL.fullmatch(model))):
+        if not isinstance(model, str) or model.lower() == "auto":
+            continue
+        if cfg["mode"] != "off" and (cfg.get("consent") is not True or not _MODEL.fullmatch(model)):
             continue
         times = ("armed", "last", "next", "sample", "deadline", "last_slot", "slot")
         if any(type(cfg[k]) not in (int, float) or not timestamp(cfg[k]) for k in times if k in cfg):
@@ -138,7 +141,7 @@ def _today(cfg, now):
 def describe(state, entry, now):
     cfg = state["auto_ping"].get(entry.id, {})
     public = {k: cfg[k] for k in ("model", "last", "next", "reason", "result", "confirmed", "schedule", "slot") if k in cfg}
-    public.update(mode=cfg.get("mode", "off"), today=_today(cfg, now))
+    public.update(mode=cfg.get("mode", "off"), today=_today(cfg, now), auto_selected=cfg.get("auto_selected") is True)
     if public["mode"] != "off":
         reason = "paused" if state["pings_paused"] else _blocked(entry, state, now, cfg["model"])
         if reason:
@@ -198,31 +201,44 @@ def catalog(key):
     reason = _blocked(current, service.load_plugin_state(), time.time())
     if reason or not token or current.runtime_api_key != token:
         return {"ok": False, "error": reason or "reconnect"}
-    models = [m for m in live_models(token) if _MODEL.fullmatch(m) and not model_cooldown_until(entry, m)]
+    models = [
+        m for m in live_models(token)
+        if _MODEL.fullmatch(m) and m.lower() != "auto" and not model_cooldown_until(current, m)
+    ]
     if not models:
         return {"ok": False, "error": "catalog"}
-    return {"ok": True, "data": {"models": models}}
+    suggested = next((m for m in AUTO_PREFERENCES if m in models), models[0])
+    return {"ok": True, "data": {"models": models, "suggested_model": suggested}}
 
 
-def configure(key, *, mode, model="", consent=False, schedule=None):
+def configure(key, *, mode, model="", expected_model=None, consent=None, schedule=None):
     if mode == "schedule":
         if not ping_schedule.valid(schedule):
             return {"ok": False, "error": "schedule"}
     elif mode not in ("off", "reset") or schedule is not None:
         return {"ok": False, "error": "mode"}
     expected = _owner(_entry(load_pool(CODEX_PROVIDER_ID), key))
+    automatic = mode != "off" and model == "auto"
     if mode != "off":
-        if consent is not True or not _MODEL.fullmatch(model):
+        if consent is not None and consent is not True:
             return {"ok": False, "error": "consent"}
-        catalog_result = catalog(key)
-        if not catalog_result["ok"]:
-            return catalog_result
-        if model not in catalog_result["data"]["models"]:
+        if not isinstance(model, str) or not _MODEL.fullmatch(model):
             return {"ok": False, "error": "catalog"}
+        verified = catalog(key)
+        if not verified["ok"]:
+            return verified
+        if automatic:
+            model = verified["data"]["suggested_model"]
+            if expected_model is not None and model != expected_model:
+                return {"ok": False, "error": "catalog_changed"}
+        if model not in verified["data"]["models"]:
+            return {"ok": False, "error": "catalog"}
+    else:
+        model = ""
     with locked_pool():
         state = service.load_plugin_state()
         entries = load_pool(CODEX_PROVIDER_ID).entries()
-        prune(entries, state)
+        pruned = prune(entries, state)
         entry = next((e for e in entries if e.id == key), None)
         if not expected or _owner(entry) != expected:
             return {"ok": False, "error": "reconnect"}
@@ -230,13 +246,25 @@ def configure(key, *, mode, model="", consent=False, schedule=None):
             reason = _blocked(entry, state, time.time(), model)
             if reason:
                 return {"ok": False, "error": reason}
-        cfg = state["auto_ping"].setdefault(key, {"owner": expected})
-        cfg.update(mode=mode, model=model if mode != "off" else "", consent=mode != "off")
+        cfg = state["auto_ping"].get(key, {})
+        if (
+            cfg.get("mode", "off") == mode
+            and cfg.get("model", "") == model
+            and cfg.get("auto_selected", False) is automatic
+            and cfg.get("schedule") == schedule
+        ):
+            if pruned:
+                service.save_plugin_state(state)
+            return {"ok": True}
+
+        # Persist the verified slug so a background tick cannot switch models after Save.
+        cfg.update(owner=expected, mode=mode, model=model, auto_selected=automatic, consent=mode != "off")
         if schedule:
             cfg["schedule"] = schedule
         else:
             cfg.pop("schedule", None)
         rearm(cfg)
+        state["auto_ping"][key] = cfg
         service.save_plugin_state(state)
     service.notify_state_updated("auto_ping")
     return {"ok": True}

@@ -35,7 +35,7 @@ function fixture() {
     summary: { healthy: 2, eligible: 2, total: 2, next_slot: 1, model: 'model-a' },
     chat_model: { provider: 'openai-codex', model: 'model-a', using_any_codex: true, using_codex_pool: true,
       recommended_model: 'model-a', available_models: ['model-a', 'model-b'] },
-    diagnostics: { backend_version: version, protocol: 5 }
+    diagnostics: { backend_version: version, protocol: 6 }
   }
 }
 
@@ -71,7 +71,18 @@ async function mount(t, state = fixture(), respond = () => state) {
   const box = ({ children }) => h('div', null, children)
   const sdk = {
     Badge: box, Button: ({ onClick, disabled, children }) => h('button', { onClick, disabled }, children),
-    ConfirmDialog: ({ open, onConfirm, confirmLabel, description }) => open ? h('div', null, description, h('button', { onClick: onConfirm }, confirmLabel)) : null, CopyButton: box, Dialog: ({ open, children }) => open ? h('div', null, children) : null,
+    ConfirmDialog: ({ open, onConfirm, confirmLabel, description }) => {
+      const [error, setError] = React.useState('')
+      const confirm = async () => {
+        try {
+          await onConfirm()
+        } catch (err) {
+          setError(err.message)
+        }
+      }
+      return open ? h('div', null, description, error, h('button', { onClick: confirm }, confirmLabel)) : null
+    },
+    CopyButton: box, Dialog: ({ open, children }) => open ? h('div', null, children) : null,
     DialogContent: box, DialogDescription: box, DialogFooter: box, DialogHeader: box, DialogTitle: box,
     EmptyState: box, ErrorState: ({ title }) => h('div', null, title), Input: box, ListRow: box, Loader: box,
     MODEL_MENU_ROW_AREA: 'model-menu', PALETTE_AREA: 'palette', STATUSBAR_AREAS: { right: 'right' },
@@ -281,6 +292,18 @@ for (const [quota, expected] of [
   })
 }
 
+for (const [locale, label, card] of [['vi', 'Đã tắt', 'Đã tắt · giữ vị trí #2'], ['en', 'Off', 'Off · slot #2']]) {
+  test('disabled account history and card agree in ' + locale, async t => {
+    const data = fixture()
+    data.settings.ui_language = locale
+    data.accounts[1].status = 'parked'
+    data.history = [{ at: Date.now() / 1000, kind: 'parked', slot: 2 }]
+    const { text } = await mount(t, data)
+    assert.ok(text().includes(card))
+    assert.equal(document.querySelector('details time').parentElement.lastElementChild.textContent, label)
+  })
+}
+
 test('turning off the last ready account asks once and uses its ID', async t => {
   const data = fixture()
   data.accounts[1].status = 'parked'
@@ -295,27 +318,92 @@ test('turning off the last ready account asks once and uses its ID', async t => 
   assert.deepEqual(calls.filter(c => c.method === 'POST').map(c => c.url), ['/accounts/alice/park'])
 })
 
-test('auto-ping requires explicit consent and a verified model for this account', async t => {
+test('a stale removal refreshes the list and closes the outdated confirmation', async t => {
   const data = fixture()
-  const { calls, click } = await mount(t, data, url => url.endsWith('/ping-models') ? { models: ['small'] } : data)
-  assert.equal(calls.filter(c => c.url.includes('ping')).length, 0)
-  await act(async () => document.querySelector('button[aria-label="Auto-ping · alice"]').click())
-  const choose = async (name, value) => act(async () => {
+  data.accounts[1].can_remove = true
+  const current = fixture()
+  current.accounts = [{ ...current.accounts[0], label: 'bob' }]
+  current.summary = { ...current.summary, total: 1, eligible: 1 }
+  const { click, calls, notices } = await mount(t, data, (url, method) => {
+    if (method === 'DELETE') throw new Error('400: account_not_found')
+    return current
+  })
+  await click('Remove')
+  await click('Remove Account')
+  assert.deepEqual(calls.map(c => c.url), ['/accounts/bob', '/state'])
+  assert.equal(document.querySelectorAll('[role=switch]').length, 1)
+  assert.equal([...document.querySelectorAll('button')].some(b => b.textContent === 'Remove Account'), false)
+  assert.deepEqual(notices, ['This account is no longer in the list. Check the updated accounts.'])
+})
+
+async function selectPing(name, value) {
+  await act(async () => {
     const el = document.querySelector('select[name=' + name + ']')
     el.value = value
     el.dispatchEvent(new window.Event('change', { bubbles: true }))
   })
-  await choose('ping-mode', 'reset')
-  await choose('ping-model', 'small')
-  const consent = document.querySelector('input[name=ping-consent]')
-  assert.equal(consent.checked, false)
-  await click('Save')
-  assert.equal(calls.filter(c => c.url.endsWith('/auto-ping')).length, 0)
-  await act(async () => consent.click())
+}
+
+test('auto-ping previews Auto and only enables on save without an extra checkbox', async t => {
+  const data = fixture()
+  const catalog = { models: ['large', 'small'], suggested_model: 'small' }
+  const { calls, click, text } = await mount(t, data, url => url.endsWith('/ping-models') ? catalog : data)
+  assert.equal(calls.filter(c => c.url.includes('ping')).length, 0)
+  await act(async () => document.querySelector('button[aria-label="Auto-ping · alice"]').click())
+  await selectPing('ping-mode', 'reset')
+  const select = document.querySelector('select[name=ping-model]')
+  assert.equal(select.value, 'auto')
+  assert.equal(select.selectedOptions[0].textContent, 'Auto · small')
+  assert.equal(document.querySelector('input[name=ping-consent]'), null)
+  assert.match(text(), /may use quota/)
+  assert.equal(calls.filter(c => c.method === 'POST').length, 0)
   await click('Save')
   assert.deepEqual(calls.filter(c => c.url.endsWith('/auto-ping')), [
-    { url: '/accounts/alice/auto-ping', method: 'POST', body: { mode: 'reset', model: 'small', consent: true } }
+    { url: '/accounts/alice/auto-ping', method: 'POST', body: { mode: 'reset', model: 'auto', expected_model: 'small' } }
   ])
+})
+
+test('a saved manual model stays selected and can be changed explicitly', async t => {
+  const data = fixture()
+  data.accounts[0].auto_ping = { mode: 'reset', model: 'chosen', today: 0 }
+  const { calls, click } = await mount(t, data, url => url.endsWith('/ping-models') ? { models: ['small', 'chosen'], suggested_model: 'small' } : data)
+  const ping = document.querySelector('button[aria-label="Auto-ping · alice"]')
+  assert.equal(ping.getAttribute('aria-pressed'), 'true')
+  await act(async () => ping.click())
+  assert.equal(document.querySelector('select[name=ping-model]').value, 'chosen')
+  await selectPing('ping-model', 'small')
+  await click('Save')
+  assert.deepEqual(calls.find(c => c.url.endsWith('/auto-ping')).body, { mode: 'reset', model: 'small' })
+})
+
+test('an unavailable catalog blocks activation but still allows turning ping off', async t => {
+  const data = fixture()
+  data.accounts[0].auto_ping = { mode: 'reset', model: 'small', today: 0 }
+  const { calls, click } = await mount(t, data, url => {
+    if (url.endsWith('/ping-models')) throw new Error('offline')
+    return data
+  })
+  await act(async () => document.querySelector('button[aria-label="Auto-ping · alice"]').click())
+  await click('Save')
+  assert.equal(calls.filter(c => c.method === 'POST').length, 0)
+  await selectPing('ping-mode', 'off')
+  await click('Save')
+  assert.deepEqual(calls.find(c => c.url.endsWith('/auto-ping')).body, { mode: 'off' })
+})
+
+test('Vietnamese quota times follow the plugin locale and expose remaining percentages', async t => {
+  const data = fixture()
+  data.settings.ui_language = 'vi'
+  const now = Date.now()
+  data.accounts[0].quota = { session_used_pct: 75, weekly_used_pct: 16, fetched_at: now / 1000 - 135,
+    session_reset_at: new Date(now + 3600_000).toISOString(), weekly_reset_at: new Date(now + 6 * 86400_000).toISOString() }
+  const { text } = await mount(t, data)
+  assert.match(text(), /2 phút trước/)
+  assert.match(text(), /sau 1 giờ/)
+  assert.match(text(), /sau 6 ngày/)
+  const bars = [...document.querySelectorAll('[role=meter]')]
+  assert.deepEqual(bars.slice(0, 2).map(el => el.getAttribute('aria-valuenow')), ['25', '84'])
+  assert.match(text(), /GPT 2\/2 · → #1 · 25%\/84%/)
 })
 
 for (const [locale, count] of [['vi', 1], ['en', 3], ['vi', 6]]) {
@@ -330,7 +418,7 @@ for (const [locale, count] of [['vi', 1], ['en', 3], ['vi', 6]]) {
     data.ping_pool = { configured: count, paused: false, daily_max: count * 3 }
     const { calls, text } = await mount(t, data, url => {
       if (url === '/ping-preview') return { times: [1700010000, 1700028000, 1700046000], daily_max: 3 * count }
-      return url.endsWith('/ping-models') ? { models: ['gpt-5.6-terra', 'large'] } : data
+      return url.endsWith('/ping-models') ? { models: ['gpt-5.6-terra', 'large'], suggested_model: 'gpt-5.6-terra' } : data
     })
     const toggles = document.querySelectorAll('button[role=switch]')
     assert.equal(toggles.length, count)
@@ -344,7 +432,7 @@ for (const [locale, count] of [['vi', 1], ['en', 3], ['vi', 6]]) {
       mode.value = 'schedule'
       mode.dispatchEvent(new Event('change', { bubbles: true }))
     })
-    assert.equal(document.querySelector('select[name=ping-model]').value, 'gpt-5.6-terra')
+    assert.equal(document.querySelector('select[name=ping-model]').value, 'auto')
     assert.equal(document.querySelector('input[name=ping-catchup]').checked, false)
     assert.equal(calls.find(c => c.url === '/ping-preview').body.entry_id, 'id-0')
     assert.equal(document.querySelectorAll('[data-schedule-preview] time').length, 3)

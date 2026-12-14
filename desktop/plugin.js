@@ -34,7 +34,6 @@ import {
   isSubmitEnter,
   pluginSettingsHref,
   queryClient,
-  relativeTime,
   useI18n,
   useMutation,
   useQuery,
@@ -43,7 +42,7 @@ import {
 } from '@hermes/plugin-sdk'
 
 const PLUGIN_ID = 'codex-multi-account'
-const PROTOCOL = 5
+const PROTOCOL = 6
 const DESKTOP_VERSION = '1.3.0'
 const SETTINGS_PAGE_ID = 'accounts'
 const QUERY_ROOT = ['plugin', PLUGIN_ID, 'state']
@@ -81,6 +80,7 @@ const MESSAGES = {
     resetFailed: 'Reset unconfirmed. Refresh quota before trying again.',
     resetSuccess: 'Reset redeemed.',
     actionFailed: 'Action failed. Refresh the account list and retry.',
+    accountGone: 'This account is no longer in the list. Check the updated accounts.',
     switchFailed: 'Could not switch chat. Check account and model availability.',
     switchDone: 'Main chat now uses the Codex pool.',
     quotaFailed: 'Could not update quota. Check your connection and retry.',
@@ -103,7 +103,7 @@ const MESSAGES = {
     historyEmpty: 'No changes recorded yet.',
     events: {
       preferred: 'Next priority', ok: 'Available again', quota_exhausted: 'Quota exhausted',
-      exhausted: 'Runtime cooldown', parked: 'Parked', dead: 'Sign-in required',
+      exhausted: 'Runtime cooldown', parked: 'Off', dead: 'Sign-in required',
       reset: 'Reset redeemed', auto_reset: 'Auto reset redeemed', reset_unknown: 'Reset awaiting confirmation'
     },
     diagnostics: 'Plugin diagnostics',
@@ -126,7 +126,7 @@ const MESSAGES = {
     resetSuggestion: slot => `Pool exhausted. A reset is available on #${slot}.`,
     standby: 'Standby',
     quotaZero: detail => (detail ? `Quota 0% (${detail})` : 'Quota 0%'),
-    parked: n => 'Off · slot #' + n,
+    parkedSlot: n => 'slot #' + n,
     reauthRequired: 'Re-auth Required',
     cooldown: wait => (wait ? `Cooldown (${wait})` : 'Cooldown'),
     primarySlot: 'Primary Slot',
@@ -148,8 +148,8 @@ const MESSAGES = {
     turnOffLast: 'This is the last account ready for the selected model. New requests will have to wait.',
     resetPaused: 'Automatic Reset pauses while any account is off.',
     poolCounts: (total, enabled, ready) => `${total} saved · ${enabled} on · ${ready} ready for this model`,
-    pingHelp: 'Gateway checks twice for an idle window and sends at most one ping every 5 hours. Try one account first. Avoid scheduling the same account in 9Router.',
-    pingConsent: 'I understand each ping sends a real model request and may use quota.',
+    pingHelp: 'After two idle readings, Gateway can ping once every 5 hours. Avoid duplicate schedules in 9Router.',
+    pingCost: 'Each ping sends a real request and may use quota.',
     pingMode: 'Mode',
     startTime: 'First time',
     slotCount: 'Times per day',
@@ -164,7 +164,9 @@ const MESSAGES = {
     moreActions: 'More actions',
     reconnectPrimary: 'Reconnect in Settings → Providers → Accounts.',
     pingModel: 'Model for this account',
-    chooseModel: 'Choose a model',
+    checkingModels: 'Checking available models…',
+    unavailableModel: 'This model is unavailable. Choose another model or Auto.',
+    modelChanged: 'The model list changed. Refresh it before saving.',
     lastPing: 'Last attempt',
     checkNext: 'Next check',
     pingToday: n => `Attempts today · ${n}`,
@@ -187,7 +189,11 @@ const MESSAGES = {
     pausedUntilWeekly: 'Paused until 7d reset',
     notReported: 'Not reported by OpenAI',
     notApplicable: 'No separate window',
-    barSummary: (left, used, rel) => `${left}% left (${used}% used)${rel ? ` · resets ${rel}` : ''}`,
+    sessionShort: '5 hours',
+    weeklyShort: 'Week',
+    quotaLeft: left => left + '% left',
+    resetIn: rel => 'Resets ' + rel,
+    usedLabel: used => used + '% used',
     exactResetTip: wall => `Exact local reset time: ${wall}`,
     lastPoolNote: msg => `Last pool note: ${msg}`,
     quotaNote: msg => `Quota note: ${msg}`,
@@ -328,6 +334,7 @@ const MESSAGES = {
     resetFailed: 'Chưa xác nhận được vé Reset. Hãy làm mới hạn mức trước khi thử lại.',
     resetSuccess: 'Đã dùng vé Reset.',
     actionFailed: 'Thao tác thất bại. Hãy làm mới danh sách tài khoản rồi thử lại.',
+    accountGone: 'Tài khoản này đã bị gỡ. Hãy kiểm tra lại danh sách tài khoản.',
     switchFailed: 'Chưa chuyển được cuộc trò chuyện. Hãy kiểm tra tài khoản và model.',
     switchDone: 'Chat mặc định đã chuyển sang Codex Pool.',
     quotaFailed: 'Chưa cập nhật được hạn mức. Hãy kiểm tra kết nối rồi thử lại.',
@@ -350,7 +357,7 @@ const MESSAGES = {
     historyEmpty: 'Chưa có thay đổi.',
     events: {
       preferred: 'Ưu tiên tiếp theo', ok: 'Có thể dùng lại', quota_exhausted: 'Hết hạn mức',
-      exhausted: 'Hermes tạm ngưng', parked: 'Đã tạm cất', dead: 'Cần đăng nhập lại',
+      exhausted: 'Hermes tạm ngưng', parked: 'Đã tắt', dead: 'Cần đăng nhập lại',
       reset: 'Đã dùng vé Reset', auto_reset: 'Đã tự dùng vé Reset', reset_unknown: 'Đang xác minh vé Reset'
     },
     diagnostics: 'Chẩn đoán plugin',
@@ -373,7 +380,7 @@ const MESSAGES = {
     resetSuggestion: slot => `Cả Pool đã hết hạn mức. Tài khoản #${slot} có vé Reset.`,
     standby: 'Dự phòng',
     quotaZero: detail => (detail ? `Hết hạn mức (${detail})` : 'Hết hạn mức'),
-    parked: n => 'Đã tắt · giữ vị trí #' + n,
+    parkedSlot: n => 'giữ vị trí #' + n,
     reauthRequired: 'Cần đăng nhập lại',
     cooldown: wait => (wait ? `Tạm nghỉ (${wait})` : 'Tạm nghỉ'),
     primarySlot: 'Khe gốc',
@@ -383,7 +390,7 @@ const MESSAGES = {
     seatPausedTip: 'Ghế riêng tự động tạm ẩn khi tài khoản cạn 0% để True-MoA và bảng chọn Model không đâm vào lỗi 429.',
     turnsServed: n => `${n} lượt đã chạy`,
     resetsBanked: n => `Có ${n} vé Reset`,
-    quotaChecked: rel => `kiểm tra ${rel}`,
+    quotaChecked: rel => `Cập nhật ${rel}`,
     useNextBtn: 'Đẩy lên #1',
     moveUpTip: slot => `Đẩy lên vị trí #${slot}`,
     moveDownTip: slot => `Hạ xuống vị trí #${slot}`,
@@ -395,8 +402,8 @@ const MESSAGES = {
     turnOffLast: 'Đây là tài khoản khả dụng cuối cùng cho model đang chọn. Yêu cầu mới sẽ phải chờ.',
     resetPaused: 'Tự động dùng vé Reset tạm dừng khi có tài khoản đang tắt.',
     poolCounts: (total, enabled, ready) => `${total} đã lưu · ${enabled} bật · ${ready} khả dụng cho model đang chọn`,
-    pingHelp: 'Gateway kiểm tra hai lần khi cửa sổ 5 giờ đang nghỉ. Tối đa một lượt mỗi 5 giờ. Nên thử với một tài khoản và tránh bật trùng trên 9Router.',
-    pingConsent: 'Tôi hiểu mỗi lần ping gửi một yêu cầu thật đến model và có thể dùng hạn mức.',
+    pingHelp: 'Gateway kiểm tra hai lần trước khi ping, tối đa một lượt mỗi 5 giờ. Tránh bật trùng trên 9Router.',
+    pingCost: 'Mỗi lượt ping gửi một yêu cầu thật và có thể dùng hạn mức.',
     pingMode: 'Chế độ',
     startTime: 'Giờ đầu tiên',
     slotCount: 'Số mốc mỗi ngày',
@@ -411,10 +418,12 @@ const MESSAGES = {
     moreActions: 'Thêm thao tác',
     reconnectPrimary: 'Kết nối lại trong Cài đặt → Nhà cung cấp → Tài khoản.',
     pingModel: 'Model cho tài khoản này',
-    chooseModel: 'Chọn model',
+    checkingModels: 'Đang kiểm tra model…',
+    unavailableModel: 'Model này chưa khả dụng. Hãy chọn model khác hoặc Auto.',
+    modelChanged: 'Danh sách model đã thay đổi. Hãy tải lại trước khi lưu.',
     lastPing: 'Lần thử cuối',
     checkNext: 'Kiểm tra tiếp',
-    pingToday: n => `Số lần thử hôm nay · ${n}`,
+    pingToday: n => `Hôm nay · ${n} lượt`,
     ping: {
       off: 'Tắt', reset: 'Sau khi hồi', schedule: 'Theo lịch', scheduled: 'Chờ đến giờ', paused: 'Đã dừng toàn pool', baseline: 'Chờ mẫu thứ hai', checking: 'Đang kiểm tra cửa sổ mới',
       interval: 'Chờ cửa sổ tiếp theo', quota: 'Thiếu số liệu mới của 5 giờ hoặc tuần', weekly: 'Hết hạn mức tuần',
@@ -431,10 +440,14 @@ const MESSAGES = {
     sessionWindowLabel: 'Hạn mức phiên 5 giờ',
     weeklyWindowLabel: 'Hạn mức tuần 7 ngày',
     notFetchedYet: 'Chưa kiểm tra',
-    pausedUntilWeekly: 'Tạm khóa chờ mở lại tuần 7d',
+    pausedUntilWeekly: 'Chờ hồi hạn mức tuần',
     notReported: 'OpenAI không trả số liệu',
     notApplicable: 'Không có cửa sổ riêng',
-    barSummary: (left, used, rel) => `Còn ${left}% (đã dùng ${used}%)${rel ? ` · mở lại ${rel}` : ''}`,
+    sessionShort: '5 giờ',
+    weeklyShort: 'Tuần',
+    quotaLeft: left => 'Còn ' + left + '%',
+    resetIn: rel => 'Hồi ' + rel,
+    usedLabel: used => 'Đã dùng ' + used + '%',
     exactResetTip: wall => `Giờ mở lại chính xác: ${wall}`,
     lastPoolNote: msg => `Ghi chú Pool: ${msg}`,
     quotaNote: msg => `Ghi chú hạn mức: ${msg}`,
@@ -628,15 +641,21 @@ function tightestRemainingPct(quota) {
   return windows.length ? Math.min(...windows.map(window => window.left)) : null
 }
 
-function formatResetCountdown(isoStr) {
-  if (!isoStr) return ''
-  try {
-    const dt = new Date(isoStr)
-    if (Number.isNaN(dt.getTime())) return ''
-    return relativeTime(dt)
-  } catch {
-    return ''
-  }
+const relativeClock = {
+  en: new Intl.RelativeTimeFormat('en', { numeric: 'always' }),
+  vi: new Intl.RelativeTimeFormat('vi', { numeric: 'always' })
+}
+
+function relativeQuotaTime(value, lang) {
+  if (!value) return ''
+  const delta = (new Date(value).getTime() - Date.now()) / 1000
+  if (!Number.isFinite(delta)) return ''
+  const seconds = Math.abs(delta)
+  const [divisor, unit] = Math.round(seconds / 3600) >= 24 ? [86400, 'day']
+    : Math.round(seconds / 60) >= 60 ? [3600, 'hour']
+    : Math.round(seconds) >= 60 ? [60, 'minute'] : [1, 'second']
+  const count = Math.sign(delta) * Math.round(seconds / divisor)
+  return relativeClock[lang].format(count, unit)
 }
 
 function formatExactResetWallClock(isoStr, lang) {
@@ -657,23 +676,9 @@ function formatExactResetWallClock(isoStr, lang) {
   }
 }
 
-function formatCooldownSeconds(seconds) {
-  if (typeof seconds !== 'number' || seconds <= 0) return ''
-  if (seconds >= 86400) {
-    const days = Math.floor(seconds / 86400)
-    const hrs = Math.floor((seconds % 86400) / 3600)
-    return hrs > 0 ? `${days}d ${hrs}h` : `${days}d`
-  }
-  if (seconds >= 3600) {
-    const hrs = Math.floor(seconds / 3600)
-    const mins = Math.floor((seconds % 3600) / 60)
-    return mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`
-  }
-  const mins = Math.max(1, Math.ceil(seconds / 60))
-  return `${mins}m`
-}
-
-function statusMeta(account, nextSlot, copy) {
+function statusMeta(account, nextSlot, copy, lang) {
+  const seconds = account.cooldown_remaining_seconds
+  const wait = seconds > 0 ? relativeQuotaTime(Date.now() + seconds * 1000, lang) : ''
   if (account.status === 'ok') {
     if (account.model_blocked) return { tone: 'warn', badge: 'warn', text: copy.restricted }
     if (account.index === nextSlot) {
@@ -682,8 +687,7 @@ function statusMeta(account, nextSlot, copy) {
     return { tone: 'muted', badge: 'muted', text: copy.standby }
   }
   if (account.status === 'quota_exhausted') {
-    const wait = formatCooldownSeconds(account.cooldown_remaining_seconds)
-    const win = account.status_detail ? `${account.status_detail}` : ''
+    const win = { '5h': copy.sessionShort, '7d': copy.weeklyShort }[account.status_detail] || ''
     const detail = [win, wait].filter(Boolean).join(' · ')
     return {
       tone: 'warn',
@@ -692,12 +696,11 @@ function statusMeta(account, nextSlot, copy) {
     }
   }
   if (account.status === 'parked') {
-    return { tone: 'muted', badge: 'muted', text: copy.parked(account.index) }
+    return { tone: 'muted', badge: 'muted', text: copy.events.parked + ' · ' + copy.parkedSlot(account.index) }
   }
   if (account.status === 'dead') {
     return { tone: 'bad', badge: 'destructive', text: copy.reauthRequired }
   }
-  const wait = formatCooldownSeconds(account.cooldown_remaining_seconds)
   return {
     tone: 'warn',
     badge: 'warn',
@@ -705,46 +708,34 @@ function statusMeta(account, nextSlot, copy) {
   }
 }
 
-function QuotaBar({ label, applicable, usedPct, resetIso, fetchedAt, blockedByWeekly, copy, lang }) {
-  const pct = clampPct(usedPct)
-  const fillTone =
-    pct === null
-      ? 'bg-muted-foreground/30'
-      : pct >= 85
-        ? 'bg-destructive'
-        : 'bg-primary'
-  const resetText = formatResetCountdown(resetIso)
-  const exactWall = formatExactResetWallClock(resetIso, lang)
-  let summaryText = copy.notFetchedYet
-  if (pct !== null) {
-    summaryText = copy.barSummary(displayPercent(100 - pct), displayPercent(pct), resetText)
-  } else if (applicable === false) {
-    summaryText = copy.notApplicable
-  } else if (blockedByWeekly) {
-    summaryText = copy.pausedUntilWeekly
-  } else if (fetchedAt) {
-    summaryText = copy.notReported
-  }
+function QuotaBar({ label, shortLabel, applicable, usedPct, resetIso, fetchedAt, blockedByWeekly, copy, lang }) {
+  const used = clampPct(usedPct)
+  const remaining = used === null ? null : 100 - used
+  const exact = formatExactResetWallClock(resetIso, lang)
+  const reset = relativeQuotaTime(resetIso, lang)
+  const title = [
+    label, used !== null && copy.usedLabel(displayPercent(used)), exact && copy.exactResetTip(exact)
+  ].filter(Boolean).join(' · ')
+  let summary = fetchedAt ? copy.notReported : copy.notFetchedYet
+  if (remaining !== null) summary = copy.quotaLeft(displayPercent(remaining))
+  else if (applicable === false) summary = copy.notApplicable
+  else if (blockedByWeekly) summary = copy.pausedUntilWeekly
 
-  const summaryNode = h('span', { className: 'tabular-nums text-muted-foreground' }, summaryText)
-
-  return h(
-    'div',
-    { className: 'grid gap-1' },
-    h(
-      'div',
-      { className: 'flex items-center justify-between gap-2 text-xs' },
-      h('span', { className: 'font-medium text-foreground/85' }, label),
-      exactWall ? h(Tip, { label: copy.exactResetTip(exactWall) }, summaryNode) : summaryNode
+  return h('div', { className: 'grid min-w-0 gap-1' },
+    h('div', { className: 'flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs' },
+      h('span', { className: 'inline-flex items-center gap-1.5 whitespace-nowrap' },
+        h('span', { className: 'font-medium' }, shortLabel),
+        h('strong', { className: cn('tabular-nums', remaining !== null && remaining <= LOW_QUOTA_WARN_PCT && 'text-destructive') }, summary)
+      ),
+      reset && h(Tip, { label: title }, h('span', { className: 'text-muted-foreground tabular-nums' }, copy.resetIn(reset)))
     ),
-    h(
-      'div',
-      { className: 'h-1.5 w-full overflow-hidden rounded-full bg-muted' },
-      h('div', {
-        className: cn('h-full rounded-full transition-all duration-300', fillTone),
-        style: { width: `${pct === null ? 0 : pct}%` }
-      })
-    )
+    remaining !== null && h('div', {
+      role: 'meter', 'aria-label': label, 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': remaining,
+      'aria-valuetext': summary, title, className: 'h-1.5 w-full overflow-hidden rounded-full bg-muted'
+    }, h('div', {
+      className: cn('h-full rounded-full transition-all duration-300', remaining <= LOW_QUOTA_WARN_PCT ? 'bg-destructive' : 'bg-(--ui-success)'),
+      style: { width: remaining + '%' }
+    }))
   )
 }
 
@@ -1598,9 +1589,13 @@ function RedeemResetDialog({ account, open, onClose, onRedeem, copy }) {
 function PingDialog({ account, ctx, copy, lang, onClose, onSaved }) {
   const current = account.auto_ping || { mode: 'off' }
   const [mode, setMode] = useState(current.mode)
-  const [model, setModel] = useState(current.model || '')
-  const [models, setModels] = useState(null)
-  const [consent, setConsent] = useState(false)
+  const [model, setModel] = useState(current.auto_selected || !current.model ? 'auto' : current.model)
+  const [catalog, setCatalog] = useState(null)
+  const [reload, setReload] = useState(0)
+  const models = catalog?.models || []
+  const suggested = catalog?.suggested_model
+  const resolved = model === 'auto' ? suggested : model
+  const available = models.includes(resolved)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const path = '/accounts/' + encodeURIComponent(account.id)
@@ -1615,7 +1610,6 @@ function PingDialog({ account, ctx, copy, lang, onClose, onSaved }) {
   const zones = useMemo(() => [...new Set(['Asia/Ho_Chi_Minh', 'UTC', ...(Intl.supportedValuesOf?.('timeZone') || [])])], [])
   const changeSchedule = fields => {
     setPreview(null)
-    setConsent(false)
     setSchedule(previous => ({ ...previous, ...fields }))
   }
 
@@ -1644,30 +1638,34 @@ function PingDialog({ account, ctx, copy, lang, onClose, onSaved }) {
   useEffect(() => {
     if (!active || !allowed) return
     let cancelled = false
-    setModels(null)
+    setCatalog(null)
     setError('')
     ctx.rest(path + '/ping-models').then(result => {
       if (cancelled) return
-      const choices = result.models || []
-      setModels(choices)
-      setModel(chosen => choices.includes(chosen) ? chosen : choices.includes('gpt-5.6-terra') ? 'gpt-5.6-terra' : '')
+      if (result?.models?.length && result.models.includes(result.suggested_model)) setCatalog(result)
+      else setError(copy.ping.catalog)
     }).catch(() => {
       if (!cancelled) setError(copy.ping.catalog)
     })
     return () => { cancelled = true }
-  }, [active, allowed, path, ctx, copy])
+  }, [active, allowed, path, ctx, copy, reload])
 
+  const canSave = !saving && (!active || (allowed && available && (mode !== 'schedule' || preview)))
   async function save() {
+    if (!canSave) return
     setSaving(true)
     setError('')
     try {
-      const body = active ? { mode, model, consent } : { mode }
+      const body = active ? { mode, model } : { mode }
+      if (active && model === 'auto') body.expected_model = suggested
       if (mode === 'schedule') body.schedule = schedule
       const updated = await ctx.rest(path + '/auto-ping', { method: 'POST', body })
       onSaved(updated)
       onClose()
-    } catch {
-      setError(copy.actionFailed)
+    } catch (err) {
+      const changed = /catalog_changed|\bcatalog\b/.test(err?.message || '')
+      if (changed) setCatalog(null)
+      setError(changed ? copy.modelChanged : copy.actionFailed)
     } finally {
       setSaving(false)
     }
@@ -1683,8 +1681,10 @@ function PingDialog({ account, ctx, copy, lang, onClose, onSaved }) {
       h('div', { className: 'grid min-w-0 gap-3 text-sm' },
         h('label', null, copy.pingMode,
           h('select', { name: 'ping-mode', value: mode, className: fieldClass, disabled: saving, onChange: e => {
-            setConsent(false)
-            setError('')
+            if (e.target.value === 'off') {
+              setCatalog(null)
+              setError('')
+            }
             setMode(e.target.value)
           } },
             h('option', { value: 'off' }, copy.ping.off),
@@ -1726,23 +1726,24 @@ function PingDialog({ account, ctx, copy, lang, onClose, onSaved }) {
         mode === 'schedule' && invalid && h('span', { role: 'alert', className: 'text-destructive' }, copy.scheduleError),
         active && allowed && h(Fragment, null,
           h('label', null, copy.pingModel,
-            h('select', { name: 'ping-model', className: fieldClass, disabled: saving || !models?.length, value: model,
-              onChange: e => { setConsent(false); setModel(e.target.value) } },
-              h('option', { value: '' }, copy.chooseModel),
-              ...(models || []).map(slug => h('option', { key: slug, value: slug }, slug))
+            h('select', { name: 'ping-model', className: fieldClass, disabled: saving || !models.length, value: model,
+              onChange: e => setModel(e.target.value) },
+              h('option', { value: 'auto' }, suggested ? 'Auto · ' + suggested : 'Auto'),
+              model !== 'auto' && !available && h('option', { disabled: true, value: model }, model),
+              ...models.map(slug => h('option', { key: slug, value: slug }, slug))
             )
           ),
-          h('label', { className: 'flex items-start gap-2' },
-            h('input', { name: 'ping-consent', type: 'checkbox', checked: consent, disabled: saving, onChange: e => setConsent(e.target.checked) }),
-            copy.pingConsent
-          )
+          !catalog && !error && h('span', { role: 'status' }, copy.checkingModels),
+          !catalog && error && h(Button, { size: 'sm', variant: 'outline', onClick: () => setReload(n => n + 1) }, copy.retryBtn),
+          catalog && !available && h('span', { role: 'alert' }, copy.unavailableModel),
+          h('p', { className: 'text-xs text-muted-foreground' }, copy.pingCost)
         ),
         !allowed && h('p', { role: 'status' }, account.status === 'dead' ? copy.ping.reconnect : copy.ping.parked),
         error && h('p', { role: 'alert', className: 'text-destructive' }, error)
       ),
       h(DialogFooter, null,
         h(Button, { variant: 'ghost', onClick: onClose, disabled: saving }, copy.cancelBtn),
-        h(Button, { onClick: save, disabled: saving || (active && (!allowed || !consent || !models?.includes(model))) || (mode === 'schedule' && !preview) }, copy.saveBtn)
+        h(Button, { onClick: save, disabled: !canSave }, saving ? copy.savingBtn : copy.saveBtn)
       )
     )
   )
@@ -1751,10 +1752,13 @@ function PingDialog({ account, ctx, copy, lang, onClose, onSaved }) {
 function PingDetails({ ping, copy, lang }) {
   if (!ping || (ping.mode === 'off' && !ping.last)) return null
   const when = seconds => formatExactResetWallClock(seconds * 1000, lang)
+  const compactTime = seconds => new Intl.DateTimeFormat(lang === 'vi' ? 'vi-VN' : 'en-US', {
+    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+  }).format(seconds * 1000)
   return h('div', { className: 'flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground' },
-    h('span', null, ['Auto-ping', copy.ping[ping.mode], ping.model, copy.ping[ping.reason]].filter(Boolean).join(' · ')),
-    ping.next && h('span', { title: when(ping.next) }, copy.checkNext + ' ' + when(ping.next)),
-    ping.last && h('span', { title: when(ping.last) }, [copy.lastPing, when(ping.last), copy.ping[ping.result], ping.confirmed && copy.ping.confirmed].filter(Boolean).join(' · ')),
+    h('span', null, ['Auto-ping', copy.ping[ping.mode], ping.auto_selected && 'Auto', ping.model, copy.ping[ping.reason]].filter(Boolean).join(' · ')),
+    ping.next && h('span', { title: when(ping.next) }, copy.checkNext + ' ' + compactTime(ping.next)),
+    ping.last && h('span', { title: when(ping.last) }, [copy.lastPing, compactTime(ping.last), copy.ping[ping.result], ping.confirmed && copy.ping.confirmed].filter(Boolean).join(' · ')),
     h('span', null, copy.pingToday(ping.today))
   )
 }
@@ -1778,11 +1782,12 @@ function AccountCard({
   onRemoveClick,
   onRefreshOne
 }) {
-  const meta = statusMeta(account, nextSlot, copy)
+  const meta = statusMeta(account, nextSlot, copy, lang)
   const enabled = account.enabled ?? account.status !== 'parked'
   const ping = account.auto_ping
   const pingOn = Boolean(ping && ping.mode !== 'off')
   const pingLabel = 'Auto-ping · ' + account.label
+  const pingActive = pingOn && enabled && ping.reason !== 'paused'
   const q = account.quota || {}
   const bankedResets = typeof q.banked_resets === 'number' ? q.banked_resets : 0
   const details = Array.isArray(q.details) ? q.details : []
@@ -1803,13 +1808,13 @@ function AccountCard({
     'div',
     {
       className: cn(
-        'grid gap-3 rounded-xl border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary)/60 p-4 transition-colors',
+        'grid min-w-0 gap-2 rounded-xl border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary)/60 p-3 transition-colors',
         account.status === 'parked' && 'opacity-70'
       )
     },
     h(
       'div',
-      { className: 'flex flex-wrap items-start justify-between gap-3' },
+      { className: 'grid min-w-0 gap-1.5' },
       h(
         'div',
         { className: 'min-w-0 grid max-w-full gap-1 break-all' },
@@ -1853,12 +1858,12 @@ function AccountCard({
           bankedResets > 0 &&
             h('span', { className: 'font-medium text-foreground/85 tabular-nums' }, copy.resetsBanked(bankedResets)),
           q.fetched_at &&
-            h('span', null, copy.quotaChecked(relativeTime(new Date(q.fetched_at * 1000))))
+            h('span', null, copy.quotaChecked(relativeQuotaTime(q.fetched_at * 1000, lang)))
         )
       ),
       h(
         'div',
-        { className: 'min-w-0 flex max-w-full flex-wrap items-center gap-1.5' },
+        { className: 'min-w-0 flex max-w-full flex-wrap items-center gap-2' },
         totalAccounts >= 2 &&
           account.status !== 'dead' &&
           h(
@@ -1919,17 +1924,18 @@ function AccountCard({
           ),
         h('button', {
           type: 'button', disabled: busy || !compatible || (!pingOn && (!enabled || account.status === 'dead')),
-          className: cn('rounded-md border px-2 py-1 text-sm disabled:opacity-50', pingOn && enabled && ping.reason !== 'paused' && 'bg-primary text-(--dt-primary-solid-foreground)'),
-          'aria-label': pingLabel, title: pingLabel + ' · ' + copy.ping[ping?.mode || 'off'],
+          className: cn('inline-flex size-8 shrink-0 items-center justify-center rounded-md border transition-colors disabled:opacity-50',
+            pingActive ? 'bg-amber-400 text-black' : 'border-(--ui-stroke-secondary) text-(--ui-text-secondary)'),
+          'aria-label': pingLabel, 'aria-pressed': pingActive, title: pingLabel + ' · ' + copy.ping[ping?.mode || 'off'],
           onClick: () => onPing(account.id)
         }, icons.Zap ? h(icons.Zap, { className: 'size-4' }) : '⚡'),
         h('button', {
           type: 'button', role: 'switch', 'aria-label': copy.enableAccount(account.label), 'aria-checked': enabled,
           disabled: busy || !compatible || account.status === 'dead', title: copy.enableAccount(account.label),
-          className: cn('inline-flex h-6 w-10 shrink-0 items-center rounded-full border p-1 disabled:opacity-50',
-            enabled ? 'justify-end bg-primary' : 'justify-start bg-muted'),
+          className: cn('inline-flex h-7 w-12 shrink-0 items-center rounded-full border p-1 transition-colors disabled:opacity-50',
+            enabled ? 'justify-end bg-(--ui-success)' : 'justify-start bg-muted'),
           onClick: () => onToggle(account)
-        }, h('span', { className: cn('size-3.5 rounded-full', enabled ? 'bg-white' : 'bg-(--ui-text-secondary)') })),
+        }, h('span', { className: cn('size-4 rounded-full shadow-sm', enabled ? 'bg-white' : 'bg-(--ui-text-secondary)') })),
         !account.is_primary_singleton &&
           account.status === 'dead' &&
           h(
@@ -1948,9 +1954,10 @@ function AccountCard({
     ),
     h(
       'div',
-      { className: 'grid gap-2.5 pt-1 sm:grid-cols-2 sm:gap-4' },
+      { className: 'grid min-w-0 gap-3 sm:grid-cols-2' },
       h(QuotaBar, {
         label: copy.sessionWindowLabel,
+        shortLabel: copy.sessionShort,
         applicable: q.session_applicable,
         usedPct: q.session_used_pct,
         resetIso: q.session_reset_at,
@@ -1961,6 +1968,7 @@ function AccountCard({
       }),
       h(QuotaBar, {
         label: copy.weeklyWindowLabel,
+        shortLabel: copy.weeklyShort,
         applicable: q.weekly_applicable,
         usedPct: q.weekly_used_pct,
         resetIso: q.weekly_reset_at,
@@ -2139,10 +2147,18 @@ function ProfileSettings({ ctx, activeProfile }) {
 
   const runAction = useMutation({
     mutationFn: ({ path, method = 'POST', body }) => ctx.rest(path, { method, body }),
-    onSuccess: nextData => refreshPoolState(nextData, false),
-    onError: err => {
-      qc.invalidateQueries({ queryKey })
-      host.notifyError(errorText(err, copy.actionFailed))
+    onSuccess: (nextData, { checkReadiness }) => refreshPoolState(nextData, checkReadiness),
+    onError: (err, { inDialog }) => {
+      if (err?.message?.includes('account_not_found')) {
+        setRenameTarget(null)
+        setRemoveTarget(null)
+        setRedeemTarget(null)
+        setParkTarget(null)
+        host.notifyError(copy.accountGone)
+      } else if (!inDialog) {
+        host.notifyError(errorText(err, copy.actionFailed))
+      }
+      return qc.invalidateQueries({ queryKey })
     }
   })
 
@@ -2509,13 +2525,9 @@ function ProfileSettings({ ctx, activeProfile }) {
       open: Boolean(renameTarget),
       copy,
       onClose: () => setRenameTarget(null),
-      onRename: async (id, label) => {
-        const updated = await ctx.rest(`/accounts/${encodeURIComponent(id)}/label`, {
-          method: 'POST',
-          body: { label }
-        })
-        refreshPoolState(updated, false)
-      }
+      onRename: (id, label) => runAction.mutateAsync({
+        path: `/accounts/${encodeURIComponent(id)}/label`, body: { label }, inDialog: true
+      })
     }),
     h(RedeemResetDialog, {
       account: redeemAccount,
@@ -2523,11 +2535,9 @@ function ProfileSettings({ ctx, activeProfile }) {
       copy,
       onClose: () => setRedeemTarget(null),
       onRedeem: async (id, force) => {
-        const updated = await ctx.rest(`/accounts/${encodeURIComponent(id)}/redeem-reset`, {
-          method: 'POST',
-          body: { force }
+        await runAction.mutateAsync({
+          path: `/accounts/${encodeURIComponent(id)}/redeem-reset`, body: { force }, inDialog: true, checkReadiness: true
         })
-        refreshPoolState(updated, true)
         host.notify(copy.resetSuccess)
       }
     }),
@@ -2543,7 +2553,7 @@ function ProfileSettings({ ctx, activeProfile }) {
       confirmLabel: copy.turnOff,
       onConfirm: async () => {
         if (!parkAccount || anyBusy) return
-        await runAction.mutateAsync({ path: '/accounts/' + encodeURIComponent(parkAccount.id) + '/park', body: {} })
+        await runAction.mutateAsync({ path: '/accounts/' + encodeURIComponent(parkAccount.id) + '/park', body: {}, inDialog: true })
         setParkTarget(null)
       }
     }),
@@ -2556,10 +2566,9 @@ function ProfileSettings({ ctx, activeProfile }) {
       destructive: true,
       onConfirm: async () => {
         if (!removeTarget) return
-        const updated = await ctx.rest(`/accounts/${encodeURIComponent(removeTarget.id)}`, {
-          method: 'DELETE'
+        await runAction.mutateAsync({
+          path: `/accounts/${encodeURIComponent(removeTarget.id)}`, method: 'DELETE', inDialog: true, checkReadiness: true
         })
-        refreshPoolState(updated, true)
       }
     })
   )
@@ -2593,7 +2602,7 @@ function CodexPoolStatusbarChip({ ctx }) {
     copy.poolCounts(data.summary.total, total, healthy),
     preferred ? copy.expected(preferred.index, preferred.label) : copy.readyBadge(healthy, total),
     ...windows.map(({ label }, i) => copy[label] + ' ' + percentages[i]),
-    preferred?.index > 1 && '#1 ' + statusMeta(primary, data.summary.next_slot, copy).text,
+    preferred?.index > 1 && '#1 ' + statusMeta(primary, data.summary.next_slot, copy, lang).text,
     data.summary.model,
     data.chat_model?.provider && copy.defaultProvider + ' · ' + data.chat_model.provider,
     primary?.status === 'quota_exhausted' && primary.cooldown_remaining_seconds &&

@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 import sys
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 from agent.account_usage import fetch_account_usage, redeem_codex_reset_credit
@@ -744,7 +744,7 @@ def _pool_snapshot() -> dict[str, Any]:
         "reset_target": reset_target,
         "reset_status": state["redemption"].get("status"),
         "diagnostics": {
-            "backend_version": PLUGIN_VERSION, "protocol": 5,
+            "backend_version": PLUGIN_VERSION, "protocol": 6,
             "restart_required": any(not p.exists() or p.stat().st_mtime_ns != stamp for p, stamp in _LOADED_STAMPS.items()),
             "last_quota_at": max((a["quota"]["fetched_at"] or 0 for a in accounts), default=0),
         },
@@ -774,13 +774,25 @@ def _pool_snapshot() -> dict[str, Any]:
     }
 
 
-def _resolve_pool_target(target: str) -> tuple[Any, int | None, PooledCredential | None, str | None]:
+@dataclass(frozen=True)
+class AccountId:
+    value: str
+
+
+PoolTarget = str | AccountId
+
+
+def _resolve_pool_target(target: PoolTarget) -> tuple[Any, int | None, PooledCredential | None, str | None]:
     pool = load_pool(CODEX_PROVIDER_ID)
-    clean = str(target or "").strip().casefold()
     entries = pool.entries()
+    entry_id = target.value if isinstance(target, AccountId) else target
     for idx, entry in enumerate(entries, start=1):
-        if entry.id == target:
+        if entry.id == entry_id:
             return pool, idx, entry, None
+    if isinstance(target, AccountId):
+        return pool, None, None, "account_not_found"
+
+    clean = str(target or "").strip().casefold()
     if clean.isdecimal():
         idx, entry, err = pool.resolve_target(target)
         return pool, idx, entry, err
@@ -798,7 +810,7 @@ def _resolve_pool_target(target: str) -> tuple[Any, int | None, PooledCredential
     return pool, None, None, f"No Codex account matching '{target}'."
 
 
-def promote_account(target: str, priority: int = 0) -> dict[str, Any]:
+def promote_account(target: PoolTarget, priority: int = 0) -> dict[str, Any]:
     with locked_pool():
         pool, idx, entry, err = _resolve_pool_target(target)
         if entry is None:
@@ -820,7 +832,7 @@ def promote_account(target: str, priority: int = 0) -> dict[str, Any]:
     return {"ok": True, "data": {"id": moved.id, "priority": moved.priority, "label": display_label}}
 
 
-def _set_parked(target: str, parked: bool) -> dict[str, Any]:
+def _set_parked(target: PoolTarget, parked: bool) -> dict[str, Any]:
     with locked_pool():
         pool, _idx, entry, err = _resolve_pool_target(target)
         if entry is None:
@@ -863,15 +875,15 @@ def _set_parked(target: str, parked: bool) -> dict[str, Any]:
     return {"ok": True, "data": {"id": entry.id, "status": status}}
 
 
-def park_account(target: str) -> dict[str, Any]:
+def park_account(target: PoolTarget) -> dict[str, Any]:
     return _set_parked(target, True)
 
 
-def unpark_account(target: str) -> dict[str, Any]:
+def unpark_account(target: PoolTarget) -> dict[str, Any]:
     return _set_parked(target, False)
 
 
-def reset_account_cooldown(target: str | None = None, *, model: str | None = None) -> dict[str, Any]:
+def reset_account_cooldown(target: PoolTarget | None = None, *, model: str | None = None) -> dict[str, Any]:
     with locked_pool():
         state = load_plugin_state()
         parked = set(state["parked_ids"])
@@ -972,10 +984,10 @@ def maybe_redeem_reset(model: str | None = None):
         return
     target, _ = _reset_choice(load_pool(CODEX_PROVIDER_ID).entries(), load_plugin_state(), default, time.time())
     if target:
-        return redeem_account_reset(target, automatic_model=default)
+        return redeem_account_reset(AccountId(target), automatic_model=default)
 
 
-def redeem_account_reset(target: str, *, force: bool = False, automatic_model: str | None = None) -> dict[str, Any]:
+def redeem_account_reset(target: PoolTarget, *, force: bool = False, automatic_model: str | None = None) -> dict[str, Any]:
     with locked_pool():
         pool, idx, entry, err = _resolve_pool_target(target)
         if entry is None:
@@ -1052,7 +1064,7 @@ def redeem_account_reset(target: str, *, force: bool = False, automatic_model: s
     }
 
 
-def rename_account(target: str, new_label: str) -> dict[str, Any]:
+def rename_account(target: PoolTarget, new_label: str) -> dict[str, Any]:
     clean_label = truncate_codepoints(normalize_nfc(new_label), 40)
     if not clean_label:
         return {"ok": False, "error": "Account label cannot be empty."}
@@ -1078,7 +1090,7 @@ def rename_account(target: str, new_label: str) -> dict[str, Any]:
     return {"ok": True, "data": {"id": entry.id, "label": clean_label}}
 
 
-def remove_account(target: str) -> dict[str, Any]:
+def remove_account(target: PoolTarget) -> dict[str, Any]:
     with locked_pool():
         pool, idx, entry, err = _resolve_pool_target(target)
         if entry is None or idx is None:

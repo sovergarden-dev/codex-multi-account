@@ -14,6 +14,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Clear a single model restriction from an account card or with `codex-pool reset <target> <model>`.
 
 ### Changed
+- Default new Auto-ping configurations to Auto, show the verified model in the picker and enable with Save. Preserve existing manual selections.
+- Highlight enabled accounts in green and active Auto-ping in amber. Show shorter quota labels, remaining allowances and relative times in the selected language.
 - Show remaining five-hour and weekly quota side by side in the GPT status bar, with window labels on hover and a single percentage when only one window is reported.
 - Count enabled accounts in readiness indicators and group removal, renaming and limit controls under **More actions**.
 - Reuse registered providers across ordinary status reads and refresh them when the account, profile, model catalog or availability changes.
@@ -24,6 +26,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Recommend the top-ranked live Codex model in `codex_pool.service._recommended_codex_model()` instead of preferring `gpt-6-sol` when newer models lead the catalog.
 
 ### Fixed
+- Match Desktop account actions by exact ID. Refresh the list when an account disappears, even if another account has the old ID as its label.
+- Preserve pending quota checks and scheduled times when saving unchanged Auto-ping settings.
+- Use the same off label on account cards and in history. Apply the same cutoff when selecting a scheduled time and sending a ping.
 - Recognize a new five-hour window when a small ping still shows 0% used by checking that the reset time stays fixed across two fresh readings.
 - Run background Auto-ping in the owning Hermes profile when a multi-profile Gateway starts before the first chat.
 - Exclude disabled accounts from forced quota reads. Compare shared quota windows during balancing and explain when missing data prevents a decision.

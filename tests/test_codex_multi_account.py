@@ -166,17 +166,59 @@ class CodexMultiAccountSuite(unittest.TestCase):
         self.assertEqual(renamed["label"], "Nguyễn Công Việc")
         self.assertEqual(renamed["virtual_provider_id"], "codex-device-code")
 
-    def test_browser_bind_errors_never_request_device_codes(self) -> None:
+    def _dashboard_client(self):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
-        spec = importlib.util.spec_from_file_location("browser_test_api", REPO_ROOT / "dashboard" / "plugin_api.py")
+        spec = importlib.util.spec_from_file_location("account_test_api", REPO_ROOT / "dashboard" / "plugin_api.py")
         api = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = api
         self.addCleanup(sys.modules.pop, spec.name, None)
         spec.loader.exec_module(api)
         app = FastAPI()
         app.include_router(api.router)
+        return api, TestClient(app)
+
+    def test_account_api_never_reinterprets_missing_ids_as_labels_emails_or_slots(self):
+        first, second = self._seed_primary_and_secondary()
+        stale_id = "cc333fff"
+        self.assertTrue(service.rename_account(second, stale_id)["ok"])
+        self._refresh(second, self._usage(20, weekly=40, banked=1))
+        api, client = self._dashboard_client()
+        operations = (
+            ("POST", "/promote", {"priority": 0}),
+            ("POST", "/park", {}),
+            ("POST", "/unpark", {}),
+            ("POST", "/reset", {}),
+            ("POST", "/redeem-reset", {"force": True}),
+            ("POST", "/label", {"label": "Unexpected rename"}),
+            ("DELETE", "", None),
+        )
+        with (
+            client,
+            patch.object(api._service, "redeem_codex_reset_credit") as redeem,
+            patch.object(api._service, "fetch_account_usage") as usage,
+        ):
+            before = service.load_plugin_state()
+            for missing in (stale_id, "2", "bob@example.com"):
+                for method, suffix, body in operations:
+                    with self.subTest(target=missing, operation=suffix or method):
+                        response = client.request(method, f"/accounts/{missing}{suffix}", json=body)
+                        self.assertEqual(response.status_code, 400)
+                        self.assertEqual(response.json()["detail"], "account_not_found")
+            self.assertEqual([(e.id, e.label) for e in load_pool("openai-codex").entries()], [(first, "device_code"), (second, stale_id)])
+            self.assertEqual(service.load_plugin_state(), before)
+            redeem.assert_not_called()
+            usage.assert_not_called()
+            self.assertEqual(client.post(f"/accounts/{second}/park").status_code, 200)
+            self.assertEqual(service.load_plugin_state()["parked_ids"], [second])
+            self.assertEqual(client.post(f"/accounts/{second}/unpark").status_code, 200)
+        self.assertIn(second, commands.handle_slash_command(f"park {stale_id}"))
+        self.assertIn(second, commands.handle_slash_command("unpark 2"))
+        self.assertIn(second, commands.handle_slash_command(f"park {second}"))
+
+    def test_browser_bind_errors_never_request_device_codes(self) -> None:
+        _, client = self._dashboard_client()
         denied = PermissionError(errno.EACCES, "private error")
         denied.winerror = 10013
         cases = [
@@ -185,7 +227,7 @@ class CodexMultiAccountSuite(unittest.TestCase):
             (OSError(errno.EADDRNOTAVAIL, "private error"), "unavailable", errno.EADDRNOTAVAIL, "unavailable"),
         ]
         with (
-            TestClient(app) as client,
+            client,
             patch.object(oauth_flow, "_request_device_code", return_value={"ok": False, "error": "unexpected fallback"}) as device,
         ):
             for failure, reason, code, message in cases:
@@ -1483,6 +1525,39 @@ class CodexMultiAccountSuite(unittest.TestCase):
                 self.assertEqual(view["result"], "answered")
                 self.assertEqual(view["next"], now + 122 + ping.WINDOW)
 
+    def test_repeated_auto_ping_save_preserves_pending_verification_and_only_rearms_changes(self):
+        ping, key, _ = self._ping_setup()
+        selected = {"mode": "reset", "model": "auto", "expected_model": "small"}
+        self.assertTrue(ping.configure(key, **selected)["ok"])
+        base = int(time.time()) + 2
+        sent = base + 61
+        with (
+            patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._sample(time.time())) as fetch,
+            patch.object(ping, "send_ping", return_value="answered") as send,
+        ):
+            for now in (base, sent):
+                with patch("time.time", return_value=now):
+                    ping.tick()
+            pending = service.load_plugin_state()["auto_ping"][key]
+            self.assertEqual(pending["next"], sent + 60)
+            self.assertIs(pending["verify"], True)
+            with patch("time.time", return_value=sent + 5), patch.object(service, "notify_state_updated") as notify:
+                for _ in range(2):
+                    self.assertTrue(ping.configure(key, **selected)["ok"])
+                self.assertEqual(service.load_plugin_state()["auto_ping"][key], pending)
+                notify.assert_not_called()
+            fetch.reset_mock()
+            with patch("time.time", return_value=sent + 60):
+                ping.tick()
+                fetch.assert_called_once()
+                send.assert_called_once()
+                self.assertTrue(ping.configure(key, mode="reset", model="small")["ok"])
+                manual = service.load_plugin_state()["auto_ping"][key]
+            self.assertFalse(manual["auto_selected"])
+            self.assertNotEqual(manual["revision"], pending["revision"])
+            self.assertEqual((manual["last"], manual["count"]), (sent, 1))
+            self.assertNotIn("verify", manual)
+
     def test_ping_stops_on_usage_change_and_only_confirms_a_new_window(self):
         ping, key, _ = self._ping_setup()
         base = int(time.time()) + 1
@@ -1606,12 +1681,17 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
         self.assertEqual([datetime.fromtimestamp(ts, ping_schedule.ZoneInfo(zone)).strftime("%H:%M") for ts in moments], ["09:30", "14:30", "19:30"])
         wrap = ping_schedule.upcoming({**schedule, "start": "22:30"}, start + 13 * 3600)
         self.assertEqual([datetime.fromtimestamp(ts, ping_schedule.ZoneInfo(zone)).strftime("%d %H:%M") for ts in wrap], ["13 22:30", "14 03:30", "14 08:30"])
-        cfg = {"schedule": schedule, "armed": start}
         slot = moments[1]
-        self.assertEqual(ping_schedule.target(cfg, slot + 70), moments[2])
-        schedule["catch_up"] = True
-        self.assertEqual(ping_schedule.target(cfg, slot + 1799), slot)
-        self.assertEqual(ping_schedule.target(cfg, slot + 1801), moments[2])
+        cfg = {"schedule": schedule, "armed": start, "slot": slot}
+        for catch_up, seconds in ((False, 60), (True, 1800)):
+            with self.subTest(catch_up=catch_up):
+                schedule["catch_up"] = catch_up
+                self.assertFalse(ping_schedule.in_slot(cfg, slot - 1))
+                self.assertTrue(ping_schedule.in_slot(cfg, slot))
+                self.assertTrue(ping_schedule.in_slot(cfg, slot + seconds - 1))
+                self.assertFalse(ping_schedule.in_slot(cfg, slot + seconds))
+                self.assertEqual(ping_schedule.target(cfg, slot + seconds - 1), slot)
+                self.assertEqual(ping_schedule.target(cfg, slot + seconds), moments[2])
         self.assertEqual(ping_schedule.target({**cfg, "armed": slot + 1}, slot + 70), moments[2])
         self.assertEqual(ping_schedule.target({**cfg, "last_slot": slot}, slot - 1), moments[2])
 
@@ -1672,20 +1752,11 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
             self.assertEqual(send.call_count, 2)
 
     def test_ping_api_rejects_ambiguous_schedules_and_preserves_disabled_defaults(self):
-        from fastapi import FastAPI
-        from fastapi.testclient import TestClient
-
         first, _ = self._seed_primary_and_secondary()
-        spec = importlib.util.spec_from_file_location("schedule_test_api", REPO_ROOT / "dashboard" / "plugin_api.py")
-        api = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = api
-        self.addCleanup(sys.modules.pop, spec.name, None)
-        spec.loader.exec_module(api)
-        app = FastAPI()
-        app.include_router(api.router)
+        api, client = self._dashboard_client()
         schedule = {"start": "09:30", "count": 3, "timezone": "Asia/Ho_Chi_Minh", "catch_up": False}
         url = f"/accounts/{first}/auto-ping"
-        with TestClient(app) as client, patch.object(api._ping, "live_models", return_value=["small"]) as live:
+        with client, patch.object(api._ping, "live_models", return_value=["small"]) as live:
             self.assertEqual(client.get("/state").json()["accounts"][0]["auto_ping"]["mode"], "off")
             for fields in ({"mode": "reset", "schedule": schedule}, {"mode": "schedule"}, {"mode": "off", "schedule": schedule}, {"mode": "schedule", "schedule": {**schedule, "timezone": "../UTC"}}):
                 self.assertIn(client.post(url, json={**fields, "model": "small", "consent": True}).status_code, (400, 422))
@@ -1694,9 +1765,36 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
             preview = client.post("/ping-preview", json={"entry_id": first, "schedule": schedule}).json()
             self.assertEqual(len(preview["times"]), 3)
             self.assertEqual(preview["daily_max"], 3)
-            self.assertEqual(client.get(f"/accounts/{first}/ping-models").json()["models"], ["small"])
+            catalog = client.get(f"/accounts/{first}/ping-models").json()
+            self.assertEqual(catalog["models"], ["small"])
+            self.assertEqual(catalog["suggested_model"], "small")
+            live.return_value = ["large", "gpt-5.6-terra", "gpt-6-luna", "auto"]
+            catalog = client.get(f"/accounts/{first}/ping-models").json()
+            self.assertEqual(catalog["suggested_model"], "gpt-6-luna")
+            self.assertNotIn("auto", catalog["models"])
+            with patch.object(api._ping, "send_ping") as send:
+                selected = {"mode": "reset", "model": "auto", "expected_model": "gpt-6-luna"}
+                result = client.post(url, json=selected).json()["accounts"][0]["auto_ping"]
+                self.assertEqual(result["model"], "gpt-6-luna")
+                self.assertTrue(result["auto_selected"])
+                live.return_value = ["large"]
+                self.assertEqual(client.post(url, json=selected).status_code, 400)
+                self.assertEqual(client.get("/state").json()["accounts"][0]["auto_ping"]["model"], "gpt-6-luna")
+                live.return_value = []
+                self.assertEqual(client.post(url, json={"mode": "reset", "model": "auto"}).status_code, 400)
+                live.return_value = ["small"]
+                self.assertEqual(client.post(url, json={"mode": "reset", "model": "small", "consent": False}).status_code, 400)
+                send.assert_not_called()
             data = client.post(url, json={"mode": "schedule", "model": "small", "consent": True, "schedule": schedule}).json()
             self.assertEqual(data["accounts"][0]["auto_ping"]["schedule"], schedule)
+            saved = service.load_plugin_state()["auto_ping"][first]
+            repeat = client.post(url, json={"mode": "schedule", "model": "small", "schedule": schedule})
+            self.assertEqual(repeat.status_code, 200)
+            self.assertEqual(service.load_plugin_state()["auto_ping"][first], saved)
+            later = {**schedule, "start": "10:30"}
+            updated = client.post(url, json={"mode": "schedule", "model": "small", "schedule": later})
+            self.assertEqual(updated.json()["accounts"][0]["auto_ping"]["schedule"], later)
+            self.assertNotEqual(service.load_plugin_state()["auto_ping"][first]["revision"], saved["revision"])
             self.assertTrue(client.post("/ping-pause", json={"paused": True}).json()["ping_pool"]["paused"])
             self.assertFalse(client.post("/ping-pause", json={"paused": False}).json()["ping_pool"]["paused"])
             self.assertEqual(client.post(url, json={"mode": "off"}).json()["accounts"][0]["auto_ping"]["mode"], "off")
