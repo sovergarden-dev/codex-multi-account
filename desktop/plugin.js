@@ -43,7 +43,7 @@ import {
 } from '@hermes/plugin-sdk'
 
 const PLUGIN_ID = 'codex-multi-account'
-const PROTOCOL = 3
+const PROTOCOL = 5
 const DESKTOP_VERSION = '1.3.0'
 const SETTINGS_PAGE_ID = 'accounts'
 const QUERY_ROOT = ['plugin', PLUGIN_ID, 'state']
@@ -59,7 +59,7 @@ const MESSAGES = {
     readyBadge: (ok, total) => `${ok}/${total} Ready`,
     quotaZeroBadge: n => `${n} Quota 0%`,
     cooldownBadge: n => `${n} Cooldown`,
-    parkedBadge: n => `${n} Parked`,
+    parkedBadge: n => `${n} off`,
     checkingBtn: 'Checking...',
     refreshAllBtn: 'Refresh All Quotas',
     balanceBtn: 'Balance Least-Used',
@@ -86,6 +86,7 @@ const MESSAGES = {
     quotaFailed: 'Could not update quota. Check your connection and retry.',
     balanceFailed: 'Could not balance the pool. Check for an account with verified quota.',
     balanceDone: 'Updated the preferred account.',
+    incomparable: 'Priority kept. These accounts have no shared quota window to compare.',
     balanceSame: 'Priority already matches the available accounts.',
     paletteManage: 'Manage ChatGPT accounts and quotas',
     paletteSwitch: 'Use Codex Pool for main chat',
@@ -125,11 +126,11 @@ const MESSAGES = {
     resetSuggestion: slot => `Pool exhausted. A reset is available on #${slot}.`,
     standby: 'Standby',
     quotaZero: detail => (detail ? `Quota 0% (${detail})` : 'Quota 0%'),
-    parked: 'Parked',
+    parked: n => 'Off · slot #' + n,
     reauthRequired: 'Re-auth Required',
     cooldown: wait => (wait ? `Cooldown (${wait})` : 'Cooldown'),
     primarySlot: 'Primary Slot',
-    primarySlotTip: 'Seeded from Settings > Providers > Accounts. Can be reordered, renamed, or parked here.',
+    primarySlotTip: 'Seeded from Settings > Providers > Accounts. Can be reordered, renamed, or switched off here.',
     poolSlot: 'Pool Slot',
     seatActiveTip: 'Selectable as an independent provider in Models, True-MoA, and Subagent Delegation.',
     seatPausedTip: 'Virtual provider is paused automatically while quota is at 0% so True-MoA and pickers avoid 429s.',
@@ -140,8 +141,41 @@ const MESSAGES = {
     moveUpTip: slot => `Move up to #${slot}`,
     moveDownTip: slot => `Move down to #${slot}`,
     redeemBtn: n => `Redeem Reset (${n})`,
-    unparkBtn: 'Unpark',
-    parkBtn: 'Park',
+    enableAccount: label => 'Enable account ' + label,
+    turnOff: 'Turn off',
+    turnOffTitle: label => 'Turn off ' + label + '?',
+    turnOffPin: 'Main chat is pinned to this account. This seat will pause until you turn it back on.',
+    turnOffLast: 'This is the last account ready for the selected model. New requests will have to wait.',
+    resetPaused: 'Automatic Reset pauses while any account is off.',
+    poolCounts: (total, enabled, ready) => `${total} saved · ${enabled} on · ${ready} ready for this model`,
+    pingHelp: 'Gateway checks twice for an idle window and sends at most one ping every 5 hours. Try one account first. Avoid scheduling the same account in 9Router.',
+    pingConsent: 'I understand each ping sends a real model request and may use quota.',
+    pingMode: 'Mode',
+    startTime: 'First time',
+    slotCount: 'Times per day',
+    timeZone: 'Time zone',
+    catchUp: 'Allow the latest missed slot for up to 30 minutes',
+    upcoming: 'Next times',
+    poolMaximum: n => `Pool limit · up to ${n} attempts per day`,
+    scheduleError: 'Check the time and time zone.',
+    scheduleHelp: 'Slots are 5 hours apart. The Gateway skips active windows. Schedule each account in one app to avoid duplicate pings from 9Router.',
+    resumePings: 'Resume auto-ping',
+    pausePings: 'Pause all auto-pings',
+    moreActions: 'More actions',
+    reconnectPrimary: 'Reconnect in Settings → Providers → Accounts.',
+    pingModel: 'Model for this account',
+    chooseModel: 'Choose a model',
+    lastPing: 'Last attempt',
+    checkNext: 'Next check',
+    pingToday: n => `Attempts today · ${n}`,
+    ping: {
+      off: 'Off', reset: 'After reset', schedule: 'Scheduled', scheduled: 'Waiting for slot', paused: 'Paused for all accounts', baseline: 'Waiting for a second reading', checking: 'Checking the new window',
+      interval: 'Waiting for the next window', quota: 'Missing fresh 5-hour or weekly quota', weekly: 'Weekly quota exhausted',
+      active: 'Window already active', parked: 'Account off', cooldown: 'Cooling down', restricted: 'Model restricted',
+      login: 'Sign-in in progress', borrowed: 'Open the profile that owns this pool', reconnect: 'Reconnect this account',
+      endpoint: 'Requires the official Codex endpoint', reset_pending: 'Reset pending', catalog: 'Could not verify models for this account.',
+      attempt: 'Attempt recorded', answered: 'Model replied', confirmed: 'New window confirmed', unknown: 'Unconfirmed', failed: 'Request failed', limited: 'Rate limited'
+    },
     resetCooldownBtn: 'Reset Cooldown',
     reauthBtn: 'Re-auth',
     checkQuotaBtn: 'Check Quota',
@@ -152,6 +186,7 @@ const MESSAGES = {
     notFetchedYet: 'Not fetched yet',
     pausedUntilWeekly: 'Paused until 7d reset',
     notReported: 'Not reported by OpenAI',
+    notApplicable: 'No separate window',
     barSummary: (left, used, rel) => `${left}% left (${used}% used)${rel ? ` · resets ${rel}` : ''}`,
     exactResetTip: wall => `Exact local reset time: ${wall}`,
     lastPoolNote: msg => `Last pool note: ${msg}`,
@@ -224,8 +259,13 @@ const MESSAGES = {
     jsonOutcomeReauth: 'Updated',
     jsonOutcomeExists: 'Already in pool',
     jsonOutcomeError: 'Error',
-    fallbackBadge: 'Fallback',
-    fallbackNote: 'Port 1455 was already in use, so Hermes switched automatically to Device Code sign-in.',
+    callbackErrors: {
+      address_in_use: port => `Port ${port} is already in use. Close the other sign-in window and retry.`,
+      access_denied: port => `The operating system denied access to port ${port}. Check whether the port is reserved.`,
+      unavailable: port => `Could not open port ${port} for browser sign-in. Retry or choose another method.`
+    },
+    callbackCode: code => `OS error ${code}`,
+    useDeviceCode: 'Use Device Code',
     deviceStep1: '1. Copy this one-time code and open the OpenAI verification page (ideally in an Incognito window):',
     copyCodeBtn: 'Copy code',
     openDeviceBtn: 'Open OpenAI Device Page',
@@ -266,7 +306,7 @@ const MESSAGES = {
     readyBadge: (ok, total) => `${ok}/${total} khả dụng`,
     quotaZeroBadge: n => `${n} hết hạn mức`,
     cooldownBadge: n => `${n} Đang nghỉ`,
-    parkedBadge: n => `${n} Tạm cất`,
+    parkedBadge: n => `${n} đã tắt`,
     checkingBtn: 'Đang kiểm tra...',
     refreshAllBtn: 'Làm mới hạn mức',
     balanceBtn: 'Cân bằng',
@@ -293,6 +333,7 @@ const MESSAGES = {
     quotaFailed: 'Chưa cập nhật được hạn mức. Hãy kiểm tra kết nối rồi thử lại.',
     balanceFailed: 'Chưa thể cân bằng. Hãy kiểm tra lại hạn mức các tài khoản.',
     balanceDone: 'Đã cập nhật tài khoản ưu tiên.',
+    incomparable: 'Giữ thứ tự vì các tài khoản thiếu dữ liệu cùng cửa sổ hạn mức để so sánh.',
     balanceSame: 'Thứ tự ưu tiên đã phù hợp.',
     paletteManage: 'Quản lý tài khoản và hạn mức ChatGPT',
     paletteSwitch: 'Dùng Codex Pool cho chat mặc định',
@@ -332,11 +373,11 @@ const MESSAGES = {
     resetSuggestion: slot => `Cả Pool đã hết hạn mức. Tài khoản #${slot} có vé Reset.`,
     standby: 'Dự phòng',
     quotaZero: detail => (detail ? `Hết hạn mức (${detail})` : 'Hết hạn mức'),
-    parked: 'Đã tạm cất',
+    parked: n => 'Đã tắt · giữ vị trí #' + n,
     reauthRequired: 'Cần đăng nhập lại',
     cooldown: wait => (wait ? `Tạm nghỉ (${wait})` : 'Tạm nghỉ'),
     primarySlot: 'Khe gốc',
-    primarySlotTip: 'Đồng bộ từ Settings > Providers > Accounts. Có thể đổi tên, đổi thứ tự hoặc tạm cất ngay tại đây.',
+    primarySlotTip: 'Đồng bộ từ Settings > Providers > Accounts. Có thể đổi tên, đổi thứ tự hoặc tắt ngay tại đây.',
     poolSlot: 'Khe Pool',
     seatActiveTip: 'Có thể chọn làm nhà cung cấp độc lập trong Models, True-MoA và Subagent.',
     seatPausedTip: 'Ghế riêng tự động tạm ẩn khi tài khoản cạn 0% để True-MoA và bảng chọn Model không đâm vào lỗi 429.',
@@ -347,8 +388,41 @@ const MESSAGES = {
     moveUpTip: slot => `Đẩy lên vị trí #${slot}`,
     moveDownTip: slot => `Hạ xuống vị trí #${slot}`,
     redeemBtn: n => `Dùng vé Reset (${n})`,
-    unparkBtn: 'Mở lại',
-    parkBtn: 'Tạm cất',
+    enableAccount: label => 'Bật tài khoản ' + label,
+    turnOff: 'Tắt tài khoản',
+    turnOffTitle: label => 'Tắt ' + label + '?',
+    turnOffPin: 'Chat chính đang ghim tài khoản này. Ghế ghim sẽ tạm dừng đến khi bạn bật lại.',
+    turnOffLast: 'Đây là tài khoản khả dụng cuối cùng cho model đang chọn. Yêu cầu mới sẽ phải chờ.',
+    resetPaused: 'Tự động dùng vé Reset tạm dừng khi có tài khoản đang tắt.',
+    poolCounts: (total, enabled, ready) => `${total} đã lưu · ${enabled} bật · ${ready} khả dụng cho model đang chọn`,
+    pingHelp: 'Gateway kiểm tra hai lần khi cửa sổ 5 giờ đang nghỉ. Tối đa một lượt mỗi 5 giờ. Nên thử với một tài khoản và tránh bật trùng trên 9Router.',
+    pingConsent: 'Tôi hiểu mỗi lần ping gửi một yêu cầu thật đến model và có thể dùng hạn mức.',
+    pingMode: 'Chế độ',
+    startTime: 'Giờ đầu tiên',
+    slotCount: 'Số mốc mỗi ngày',
+    timeZone: 'Múi giờ',
+    catchUp: 'Cho phép bù mốc gần nhất trong vòng 30 phút',
+    upcoming: 'Các mốc tiếp theo',
+    poolMaximum: n => `Tối đa ${n} lượt thử mỗi ngày cho cả pool`,
+    scheduleError: 'Kiểm tra lại giờ và múi giờ.',
+    scheduleHelp: 'Các mốc cách nhau 5 giờ. Gateway bỏ qua cửa sổ đang hoạt động. Chỉ đặt lịch ở một ứng dụng để tránh ping trùng với 9Router.',
+    resumePings: 'Tiếp tục Auto-ping',
+    pausePings: 'Dừng toàn bộ Auto-ping',
+    moreActions: 'Thêm thao tác',
+    reconnectPrimary: 'Kết nối lại trong Cài đặt → Nhà cung cấp → Tài khoản.',
+    pingModel: 'Model cho tài khoản này',
+    chooseModel: 'Chọn model',
+    lastPing: 'Lần thử cuối',
+    checkNext: 'Kiểm tra tiếp',
+    pingToday: n => `Số lần thử hôm nay · ${n}`,
+    ping: {
+      off: 'Tắt', reset: 'Sau khi hồi', schedule: 'Theo lịch', scheduled: 'Chờ đến giờ', paused: 'Đã dừng toàn pool', baseline: 'Chờ mẫu thứ hai', checking: 'Đang kiểm tra cửa sổ mới',
+      interval: 'Chờ cửa sổ tiếp theo', quota: 'Thiếu số liệu mới của 5 giờ hoặc tuần', weekly: 'Hết hạn mức tuần',
+      active: 'Cửa sổ đang hoạt động', parked: 'Tài khoản đang tắt', cooldown: 'Đang chờ hồi', restricted: 'Model bị giới hạn',
+      login: 'Đang đăng nhập', borrowed: 'Mở hồ sơ sở hữu pool', reconnect: 'Đăng nhập lại tài khoản',
+      endpoint: 'Cần kết nối trực tiếp với Codex', reset_pending: 'Chờ xác nhận Reset', catalog: 'Chưa xác minh được model của tài khoản này.',
+      attempt: 'Đã ghi nhận lượt thử', answered: 'Model đã trả lời', confirmed: 'Đã xác nhận cửa sổ mới', unknown: 'Chưa xác nhận', failed: 'Yêu cầu thất bại', limited: 'Bị giới hạn lượt gọi'
+    },
     resetCooldownBtn: 'Xóa thời gian chờ',
     reauthBtn: 'Đăng nhập lại',
     checkQuotaBtn: 'Kiểm tra hạn mức',
@@ -359,6 +433,7 @@ const MESSAGES = {
     notFetchedYet: 'Chưa kiểm tra',
     pausedUntilWeekly: 'Tạm khóa chờ mở lại tuần 7d',
     notReported: 'OpenAI không trả số liệu',
+    notApplicable: 'Không có cửa sổ riêng',
     barSummary: (left, used, rel) => `Còn ${left}% (đã dùng ${used}%)${rel ? ` · mở lại ${rel}` : ''}`,
     exactResetTip: wall => `Giờ mở lại chính xác: ${wall}`,
     lastPoolNote: msg => `Ghi chú Pool: ${msg}`,
@@ -439,8 +514,13 @@ const MESSAGES = {
     jsonOutcomeReauth: 'Đã cập nhật',
     jsonOutcomeExists: 'Đã có sẵn',
     jsonOutcomeError: 'Lỗi',
-    fallbackBadge: 'Tự chuyển đổi',
-    fallbackNote: 'Cổng 1455 đang bận nên Hermes tự động chuyển sang phương thức nhập Mã thiết bị.',
+    callbackErrors: {
+      address_in_use: port => `Cổng ${port} đang được sử dụng. Hãy đóng phiên đăng nhập khác rồi thử lại.`,
+      access_denied: port => `Hệ điều hành từ chối mở cổng ${port}. Hãy kiểm tra xem hệ thống có dành riêng cổng này không.`,
+      unavailable: port => `Chưa mở được cổng ${port} để đăng nhập qua trình duyệt. Hãy thử lại hoặc chọn cách khác.`
+    },
+    callbackCode: code => `Mã lỗi hệ thống ${code}`,
+    useDeviceCode: 'Dùng mã thiết bị',
     deviceStep1: '1. Sao chép mã 1 lần bên dưới và mở trang xác nhận của OpenAI (nên mở bằng Cửa sổ ẩn danh):',
     copyCodeBtn: 'Chép mã',
     openDeviceBtn: 'Mở trang nhập mã OpenAI',
@@ -463,7 +543,7 @@ const MESSAGES = {
     renamePlaceholder: 'Nhập tên tài khoản',
     emptyLabelErr: 'Tên tài khoản không được để trống.',
     savingBtn: 'Đang lưu...',
-    saveBtn: 'Lưu tên',
+    saveBtn: 'Lưu',
     redeemTitle: label => (label ? `Dùng 1 vé Reset hạn mức cho "${label}"?` : 'Dùng vé Reset hạn mức?'),
     redeemDesc: n => `Tiêu 1 vé mở lại hạn mức của OpenAI (tài khoản này đang có ${n} vé) để khôi phục ngay cả thanh 5 giờ và thanh 7 ngày về 100%.`,
     redeemEarlyWarn: 'Tài khoản này chưa cạn hết về 0%. Nếu dùng sớm ngay lúc này bạn vẫn mất trọn 1 vé Reset.',
@@ -480,6 +560,11 @@ const MESSAGES = {
 function errorText(error, fallback) {
   const detail = error?.message
   return detail && detail !== fallback ? fallback + ' ' + detail : fallback
+}
+
+function balanceMessage(result, copy) {
+  if (result?.reason === 'incomparable') return copy.incomparable
+  return result?.changed ? copy.balanceDone : copy.balanceSame
 }
 
 function paletteCopy() {
@@ -528,15 +613,19 @@ function displayPercent(value) {
   return Math.round(value)
 }
 
+function remainingWindows(quota) {
+  if (!quota || quota.uncertain) return []
+  const session = clampPct(quota.session_used_pct)
+  const weekly = clampPct(quota.weekly_used_pct)
+  const windows = []
+  if (session !== null) windows.push({ label: 'sessionWindowLabel', left: 100 - session })
+  if (weekly !== null) windows.push({ label: 'weeklyWindowLabel', left: 100 - weekly })
+  return windows
+}
+
 function tightestRemainingPct(quota) {
-  if (!quota || quota.uncertain || typeof quota !== 'object') return null
-  const s = clampPct(quota.session_used_pct)
-  const w = clampPct(quota.weekly_used_pct)
-  const candidates = []
-  if (s !== null) candidates.push(100 - s)
-  if (w !== null) candidates.push(100 - w)
-  if (candidates.length === 0) return null
-  return Math.min(...candidates)
+  const windows = remainingWindows(quota)
+  return windows.length ? Math.min(...windows.map(window => window.left)) : null
 }
 
 function formatResetCountdown(isoStr) {
@@ -603,7 +692,7 @@ function statusMeta(account, nextSlot, copy) {
     }
   }
   if (account.status === 'parked') {
-    return { tone: 'muted', badge: 'muted', text: copy.parked }
+    return { tone: 'muted', badge: 'muted', text: copy.parked(account.index) }
   }
   if (account.status === 'dead') {
     return { tone: 'bad', badge: 'destructive', text: copy.reauthRequired }
@@ -616,7 +705,7 @@ function statusMeta(account, nextSlot, copy) {
   }
 }
 
-function QuotaBar({ label, usedPct, resetIso, fetchedAt, blockedByWeekly, copy, lang }) {
+function QuotaBar({ label, applicable, usedPct, resetIso, fetchedAt, blockedByWeekly, copy, lang }) {
   const pct = clampPct(usedPct)
   const fillTone =
     pct === null
@@ -629,6 +718,8 @@ function QuotaBar({ label, usedPct, resetIso, fetchedAt, blockedByWeekly, copy, 
   let summaryText = copy.notFetchedYet
   if (pct !== null) {
     summaryText = copy.barSummary(displayPercent(100 - pct), displayPercent(pct), resetText)
+  } else if (applicable === false) {
+    summaryText = copy.notApplicable
   } else if (blockedByWeekly) {
     summaryText = copy.pausedUntilWeekly
   } else if (fetchedAt) {
@@ -772,7 +863,13 @@ function ChatModelBanner({ chatModel, accounts, busy, copy, onActivate }) {
   )
 }
 
-function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy }) {
+function callbackErrorText(issue, copy) {
+  const explain = Object.hasOwn(copy.callbackErrors, issue.reason) ? copy.callbackErrors[issue.reason] : copy.callbackErrors.unavailable
+  const message = explain(issue.port)
+  return issue.code == null ? message : message + ' (' + copy.callbackCode(issue.code) + ')'
+}
+
+function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy, browserReady }) {
   const [draftLabel, setDraftLabel] = useState('')
   const [flow, setFlow] = useState('device_code')
   const [session, setSession] = useState(null)
@@ -958,9 +1055,15 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy }
     }
   }
 
-  async function handleStart() {
+  async function handleStart(method = flow) {
     if (starting) return
+    if (method === 'browser' && !browserReady) {
+      setLocalError(copy.restart)
+      return
+    }
     const attempt = ++signInAttempt.current
+    setFlow(method)
+    setSession(null)
     setStarting(true)
     setLocalError('')
     try {
@@ -968,13 +1071,13 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy }
       const started = await ctx.rest('/oauth/start', {
         method: 'POST',
         body: {
-          flow,
+          flow: method,
           label: normalizedLabel,
           target_entry_id: targetAccount ? targetAccount.id : null
         }
       })
       if (attempt !== signInAttempt.current) {
-        await cancelSignIn(started.session_id)
+        if (started.status === 'pending') await cancelSignIn(started.session_id)
         return
       }
       setSession(started)
@@ -994,6 +1097,11 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy }
   const pendingBrowser = session && session.status === 'pending' && session.flow === 'browser'
   const duplicateHit = session && session.status === 'already_exists'
   const failedSession = session && (session.status === 'error' || session.status === 'expired')
+  const callbackIssue = failedSession && session.callback_error
+  const failureMessage = callbackIssue
+    ? callbackErrorText(callbackIssue, copy)
+    : errorText({ message: session?.error }, copy.signInFailed)
+  const startLabel = isReauth ? copy.startReauthBtn : copy.startSigninBtn
 
   return h(
     Dialog,
@@ -1031,7 +1139,7 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy }
               h('span', { className: 'font-medium text-foreground' }, copy.browserTipHighlight),
               copy.browserTipBody2
             ),
-        !session &&
+        (!session || failedSession) &&
           !importReport &&
           h(
             Fragment,
@@ -1072,6 +1180,7 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy }
                     setJsonFiles([])
                     setJsonText('')
                     setFlow(val)
+                    setSession(null)
                     setLocalError('')
                   }
                 },
@@ -1207,13 +1316,6 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy }
           h(
             'div',
             { className: 'grid gap-3 rounded-xl border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary) p-4' },
-            session.port_busy_fallback &&
-              h(
-                'div',
-                { className: 'flex items-center gap-2 text-xs text-muted-foreground' },
-                h(Badge, { variant: 'warn' }, copy.fallbackBadge),
-                copy.fallbackNote
-              ),
             h('div', { className: 'text-xs text-muted-foreground' }, copy.deviceStep1),
             h(
               'div',
@@ -1305,8 +1407,8 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy }
         (failedSession || localError) &&
           h(
             'div',
-            { className: 'rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive' },
-            localError || errorText({ message: session?.error }, copy.signInFailed)
+            { role: 'alert', className: 'rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive' },
+            localError || failureMessage
           )
       ),
       h(
@@ -1318,6 +1420,11 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy }
               Fragment,
               null,
               h(Button, { variant: 'ghost', disabled: cancelling, onClick: () => void handleCancel(), type: 'button' }, copy.cancelBtn),
+              callbackIssue && h(
+                Button,
+                { variant: 'secondary', disabled: starting, onClick: () => void handleStart('device_code'), type: 'button' },
+                copy.useDeviceCode
+              ),
               (!session || failedSession) &&
                 (isJsonFlow
                   ? h(
@@ -1328,7 +1435,7 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy }
                   : h(
                       Button,
                       { disabled: starting, onClick: () => void handleStart(), type: 'button' },
-                      starting ? copy.startingBtn : isReauth ? copy.startReauthBtn : copy.startSigninBtn
+                      starting ? copy.startingBtn : failedSession ? copy.retryBtn : startLabel
                     ))
             )
       )
@@ -1488,6 +1595,170 @@ function RedeemResetDialog({ account, open, onClose, onRedeem, copy }) {
   )
 }
 
+function PingDialog({ account, ctx, copy, lang, onClose, onSaved }) {
+  const current = account.auto_ping || { mode: 'off' }
+  const [mode, setMode] = useState(current.mode)
+  const [model, setModel] = useState(current.model || '')
+  const [models, setModels] = useState(null)
+  const [consent, setConsent] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const path = '/accounts/' + encodeURIComponent(account.id)
+  const active = mode !== 'off'
+  const allowed = account.status !== 'parked' && account.status !== 'dead'
+
+  const [schedule, setSchedule] = useState(() => current.schedule || {
+    start: '09:30', count: 3, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', catch_up: false
+  })
+  const [preview, setPreview] = useState(null)
+  const [invalid, setInvalid] = useState(false)
+  const zones = useMemo(() => [...new Set(['Asia/Ho_Chi_Minh', 'UTC', ...(Intl.supportedValuesOf?.('timeZone') || [])])], [])
+  const changeSchedule = fields => {
+    setPreview(null)
+    setConsent(false)
+    setSchedule(previous => ({ ...previous, ...fields }))
+  }
+
+  useEffect(() => {
+    if (mode !== 'schedule' || !allowed) return
+    let cancelled = false
+    setPreview(null)
+    setInvalid(false)
+    if (!schedule.start || !zones.includes(schedule.timezone)) {
+      try {
+        if (!schedule.start || !schedule.timezone) throw new Error()
+        new Intl.DateTimeFormat('en', { timeZone: schedule.timezone })
+      } catch {
+        setInvalid(true)
+        return
+      }
+    }
+    ctx.rest('/ping-preview', { method: 'POST', body: { entry_id: account.id, schedule } }).then(result => {
+      if (!cancelled) setPreview(result)
+    }).catch(() => {
+      if (!cancelled) setInvalid(true)
+    })
+    return () => { cancelled = true }
+  }, [mode, schedule, allowed, account.id, ctx, zones])
+
+  useEffect(() => {
+    if (!active || !allowed) return
+    let cancelled = false
+    setModels(null)
+    setError('')
+    ctx.rest(path + '/ping-models').then(result => {
+      if (cancelled) return
+      const choices = result.models || []
+      setModels(choices)
+      setModel(chosen => choices.includes(chosen) ? chosen : choices.includes('gpt-5.6-terra') ? 'gpt-5.6-terra' : '')
+    }).catch(() => {
+      if (!cancelled) setError(copy.ping.catalog)
+    })
+    return () => { cancelled = true }
+  }, [active, allowed, path, ctx, copy])
+
+  async function save() {
+    setSaving(true)
+    setError('')
+    try {
+      const body = active ? { mode, model, consent } : { mode }
+      if (mode === 'schedule') body.schedule = schedule
+      const updated = await ctx.rest(path + '/auto-ping', { method: 'POST', body })
+      onSaved(updated)
+      onClose()
+    } catch {
+      setError(copy.actionFailed)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const fieldClass = 'w-full min-w-0 rounded-md border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary) px-2 py-2 text-sm'
+  return h(Dialog, { open: true, onOpenChange: shown => !shown && !saving && onClose() },
+    h(DialogContent, { className: 'max-h-[90vh] max-w-sm overflow-y-auto' },
+      h(DialogHeader, null,
+        h(DialogTitle, { className: 'break-all' }, 'Auto-ping · ' + account.label),
+        h(DialogDescription, null, mode === 'schedule' ? copy.scheduleHelp : copy.pingHelp)
+      ),
+      h('div', { className: 'grid min-w-0 gap-3 text-sm' },
+        h('label', null, copy.pingMode,
+          h('select', { name: 'ping-mode', value: mode, className: fieldClass, disabled: saving, onChange: e => {
+            setConsent(false)
+            setError('')
+            setMode(e.target.value)
+          } },
+            h('option', { value: 'off' }, copy.ping.off),
+            h('option', { value: 'reset', disabled: !allowed }, copy.ping.reset),
+            h('option', { value: 'schedule', disabled: !allowed }, copy.ping.schedule)
+          )
+        ),
+        mode === 'schedule' && allowed && h(Fragment, null,
+          h('div', { className: 'grid grid-cols-2 gap-2' },
+            h('label', null, copy.startTime, h('input', {
+              className: fieldClass, type: 'time', value: schedule.start, disabled: saving,
+              onChange: e => changeSchedule({ start: e.target.value })
+            })),
+            h('label', null, copy.slotCount, h('select', {
+              className: fieldClass, value: schedule.count, disabled: saving,
+              onChange: e => changeSchedule({ count: Number(e.target.value) })
+            }, ...[1, 2, 3, 4].map(n => h('option', { key: n, value: n }, String(n)))))
+          ),
+          h('label', null, copy.timeZone, h('input', {
+            className: fieldClass, value: schedule.timezone, disabled: saving, maxLength: 80, list: 'codex-timezones',
+            onChange: e => changeSchedule({ timezone: e.target.value.trim() })
+          })),
+          h('datalist', { id: 'codex-timezones' }, ...zones.map(z => h('option', { key: z, value: z }))),
+          h('label', { className: 'flex items-start gap-2' },
+            h('input', { type: 'checkbox', name: 'ping-catchup', checked: schedule.catch_up, disabled: saving,
+              onChange: e => changeSchedule({ catch_up: e.target.checked }) }), copy.catchUp
+          ),
+          preview && h('div', { 'data-schedule-preview': true, role: 'status', className: 'grid gap-1 rounded-md border p-2 text-xs' },
+            h('strong', null, copy.upcoming + ' · ' + schedule.timezone),
+            ...preview.times.map(value => {
+              const date = new Date(value * 1000)
+              return h('time', { key: value, dateTime: date.toISOString() }, new Intl.DateTimeFormat(lang === 'vi' ? 'vi-VN' : 'en-US', {
+                timeZone: schedule.timezone, weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+              }).format(date))
+            }),
+            h('span', null, copy.poolMaximum(preview.daily_max))
+          )
+        ),
+        mode === 'schedule' && invalid && h('span', { role: 'alert', className: 'text-destructive' }, copy.scheduleError),
+        active && allowed && h(Fragment, null,
+          h('label', null, copy.pingModel,
+            h('select', { name: 'ping-model', className: fieldClass, disabled: saving || !models?.length, value: model,
+              onChange: e => { setConsent(false); setModel(e.target.value) } },
+              h('option', { value: '' }, copy.chooseModel),
+              ...(models || []).map(slug => h('option', { key: slug, value: slug }, slug))
+            )
+          ),
+          h('label', { className: 'flex items-start gap-2' },
+            h('input', { name: 'ping-consent', type: 'checkbox', checked: consent, disabled: saving, onChange: e => setConsent(e.target.checked) }),
+            copy.pingConsent
+          )
+        ),
+        !allowed && h('p', { role: 'status' }, account.status === 'dead' ? copy.ping.reconnect : copy.ping.parked),
+        error && h('p', { role: 'alert', className: 'text-destructive' }, error)
+      ),
+      h(DialogFooter, null,
+        h(Button, { variant: 'ghost', onClick: onClose, disabled: saving }, copy.cancelBtn),
+        h(Button, { onClick: save, disabled: saving || (active && (!allowed || !consent || !models?.includes(model))) || (mode === 'schedule' && !preview) }, copy.saveBtn)
+      )
+    )
+  )
+}
+
+function PingDetails({ ping, copy, lang }) {
+  if (!ping || (ping.mode === 'off' && !ping.last)) return null
+  const when = seconds => formatExactResetWallClock(seconds * 1000, lang)
+  return h('div', { className: 'flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground' },
+    h('span', null, ['Auto-ping', copy.ping[ping.mode], ping.model, copy.ping[ping.reason]].filter(Boolean).join(' · ')),
+    ping.next && h('span', { title: when(ping.next) }, copy.checkNext + ' ' + when(ping.next)),
+    ping.last && h('span', { title: when(ping.last) }, [copy.lastPing, when(ping.last), copy.ping[ping.result], ping.confirmed && copy.ping.confirmed].filter(Boolean).join(' · ')),
+    h('span', null, copy.pingToday(ping.today))
+  )
+}
+
 function AccountCard({
   account,
   totalAccounts,
@@ -1497,8 +1768,9 @@ function AccountCard({
   copy,
   lang,
   onMovePriority,
-  onPark,
-  onUnpark,
+  onToggle,
+  onPing,
+  compatible,
   onReset,
   onRedeemClick,
   onReauth,
@@ -1507,6 +1779,10 @@ function AccountCard({
   onRefreshOne
 }) {
   const meta = statusMeta(account, nextSlot, copy)
+  const enabled = account.enabled ?? account.status !== 'parked'
+  const ping = account.auto_ping
+  const pingOn = Boolean(ping && ping.mode !== 'off')
+  const pingLabel = 'Auto-ping · ' + account.label
   const q = account.quota || {}
   const bankedResets = typeof q.banked_resets === 'number' ? q.banked_resets : 0
   const details = Array.isArray(q.details) ? q.details : []
@@ -1536,13 +1812,13 @@ function AccountCard({
       { className: 'flex flex-wrap items-start justify-between gap-3' },
       h(
         'div',
-        { className: 'min-w-0 grid gap-1' },
+        { className: 'min-w-0 grid max-w-full gap-1 break-all' },
         h(
           'div',
-          { className: 'flex flex-wrap items-center gap-2' },
+          { className: 'min-w-0 flex flex-wrap items-center gap-2' },
           h(StatusDot, { tone: meta.tone }),
           h('span', { className: 'text-xs font-mono text-muted-foreground tabular-nums' }, `#${account.index}`),
-          h('span', { className: 'text-sm font-semibold text-foreground truncate' }, account.label),
+          h('span', { title: account.label, className: 'min-w-0 max-w-full truncate text-sm font-semibold text-foreground' }, account.label),
           exactExhaustedWall ? h(Tip, { label: copy.exactResetTip(exactExhaustedWall) }, statusBadgeNode) : statusBadgeNode,
           account.plan && h(Badge, { variant: 'default' }, account.plan),
           account.is_primary_singleton
@@ -1582,7 +1858,7 @@ function AccountCard({
       ),
       h(
         'div',
-        { className: 'flex flex-wrap items-center gap-1.5' },
+        { className: 'min-w-0 flex max-w-full flex-wrap items-center gap-1.5' },
         totalAccounts >= 2 &&
           account.status !== 'dead' &&
           h(
@@ -1597,6 +1873,7 @@ function AccountCard({
                   size: 'sm',
                   variant: 'ghost',
                   className: 'px-2',
+                  'aria-label': copy.moveUpTip(Math.max(1, account.index - 1)),
                   disabled: busy || account.index <= 1,
                   onClick: () => onMovePriority(account.id, account.index - 2)
                 },
@@ -1612,6 +1889,7 @@ function AccountCard({
                   size: 'sm',
                   variant: 'ghost',
                   className: 'px-2',
+                  'aria-label': copy.moveDownTip(Math.min(totalAccounts, account.index + 1)),
                   disabled: busy || account.index >= totalAccounts,
                   onClick: () => onMovePriority(account.id, account.index)
                 },
@@ -1639,23 +1917,19 @@ function AccountCard({
             },
             copy.redeemBtn(bankedResets)
           ),
-        account.status === 'parked'
-          ? h(
-              Button,
-              { size: 'sm', variant: 'outline', disabled: busy, onClick: () => onUnpark(account.id) },
-              copy.unparkBtn
-            )
-          : h(
-              Button,
-              { size: 'sm', variant: 'ghost', disabled: busy, onClick: () => onPark(account.id) },
-              copy.parkBtn
-            ),
-        account.status === 'exhausted' &&
-          h(
-            Button,
-            { size: 'sm', variant: 'outline', disabled: busy, onClick: () => onReset(account.id) },
-            copy.resetCooldownBtn
-          ),
+        h('button', {
+          type: 'button', disabled: busy || !compatible || (!pingOn && (!enabled || account.status === 'dead')),
+          className: cn('rounded-md border px-2 py-1 text-sm disabled:opacity-50', pingOn && enabled && ping.reason !== 'paused' && 'bg-primary text-(--dt-primary-solid-foreground)'),
+          'aria-label': pingLabel, title: pingLabel + ' · ' + copy.ping[ping?.mode || 'off'],
+          onClick: () => onPing(account.id)
+        }, icons.Zap ? h(icons.Zap, { className: 'size-4' }) : '⚡'),
+        h('button', {
+          type: 'button', role: 'switch', 'aria-label': copy.enableAccount(account.label), 'aria-checked': enabled,
+          disabled: busy || !compatible || account.status === 'dead', title: copy.enableAccount(account.label),
+          className: cn('inline-flex h-6 w-10 shrink-0 items-center rounded-full border p-1 disabled:opacity-50',
+            enabled ? 'justify-end bg-primary' : 'justify-start bg-muted'),
+          onClick: () => onToggle(account)
+        }, h('span', { className: cn('size-3.5 rounded-full', enabled ? 'bg-white' : 'bg-(--ui-text-secondary)') })),
         !account.is_primary_singleton &&
           account.status === 'dead' &&
           h(
@@ -1665,9 +1939,57 @@ function AccountCard({
           ),
         h(
           Button,
-          { size: 'sm', variant: 'ghost', disabled: busy, onClick: () => onRefreshOne(account.id) },
+          { size: 'sm', variant: 'ghost', disabled: busy || !enabled || account.status === 'dead', onClick: () => onRefreshOne(account.id) },
           copy.checkQuotaBtn
         ),
+        account.is_primary_singleton && account.status === 'dead' &&
+          h('span', { className: 'text-xs' }, copy.reconnectPrimary)
+      )
+    ),
+    h(
+      'div',
+      { className: 'grid gap-2.5 pt-1 sm:grid-cols-2 sm:gap-4' },
+      h(QuotaBar, {
+        label: copy.sessionWindowLabel,
+        applicable: q.session_applicable,
+        usedPct: q.session_used_pct,
+        resetIso: q.session_reset_at,
+        fetchedAt: q.fetched_at,
+        blockedByWeekly: weeklyExhausted,
+        copy,
+        lang
+      }),
+      h(QuotaBar, {
+        label: copy.weeklyWindowLabel,
+        applicable: q.weekly_applicable,
+        usedPct: q.weekly_used_pct,
+        resetIso: q.weekly_reset_at,
+        fetchedAt: q.fetched_at,
+        blockedByWeekly: false,
+        copy,
+        lang
+      })
+    ),
+    h(PingDetails, { ping, copy, lang }),
+    h('details', { 'data-account-actions': true, className: 'min-w-0 text-xs' },
+      h('summary', { className: 'cursor-pointer py-1 text-muted-foreground' },
+        copy.moreActions, account.model_cooldowns?.length ? ' · ' + copy.restricted + ' (' + account.model_cooldowns.length + ')' : ''
+      ),
+      h('div', { className: 'flex flex-wrap items-center gap-2 pt-1' },
+        ...(account.model_cooldowns || []).map(limit =>
+          h('div', { key: limit.model, className: 'flex flex-wrap items-center gap-2 text-xs' },
+            h(Badge, { variant: 'warn' }, limit.model),
+            h('span', null, limit.kind === 'entitlement' ? copy.entitlement : copy.resetTime(formatExactResetWallClock(limit.until * 1000, lang))),
+            account.status !== 'parked' && account.status !== 'dead' &&
+              h(Button, { variant: 'ghost', size: 'sm', disabled: busy, title: copy.clearModel, onClick: () => onReset(account.id, limit.model) }, copy.clearLimit)
+          )
+        ),
+        account.status === 'exhausted' &&
+          h(
+            Button,
+            { size: 'sm', variant: 'outline', disabled: busy, onClick: () => onReset(account.id) },
+            copy.resetCooldownBtn
+          ),
         h(
           Button,
           { size: 'sm', variant: 'ghost', disabled: busy, onClick: () => onRenameClick(account) },
@@ -1685,36 +2007,6 @@ function AccountCard({
             },
             copy.removeBtn
           )
-      )
-    ),
-    h(
-      'div',
-      { className: 'grid gap-2.5 pt-1 sm:grid-cols-2 sm:gap-4' },
-      h(QuotaBar, {
-        label: copy.sessionWindowLabel,
-        usedPct: q.session_used_pct,
-        resetIso: q.session_reset_at,
-        fetchedAt: q.fetched_at,
-        blockedByWeekly: weeklyExhausted,
-        copy,
-        lang
-      }),
-      h(QuotaBar, {
-        label: copy.weeklyWindowLabel,
-        usedPct: q.weekly_used_pct,
-        resetIso: q.weekly_reset_at,
-        fetchedAt: q.fetched_at,
-        blockedByWeekly: false,
-        copy,
-        lang
-      })
-    ),
-    ...(account.model_cooldowns || []).map(limit =>
-      h('div', { key: limit.model, className: 'flex flex-wrap items-center gap-2 text-xs' },
-        h(Badge, { variant: 'warn' }, limit.model),
-        h('span', null, limit.kind === 'entitlement' ? copy.entitlement : copy.resetTime(formatExactResetWallClock(limit.until * 1000, lang))),
-        account.status !== 'parked' && account.status !== 'dead' &&
-          h(Button, { variant: 'ghost', size: 'sm', disabled: busy, title: copy.clearModel, onClick: () => onReset(account.id, limit.model) }, copy.clearLimit)
       )
     ),
     (details.length > 0 || account.last_error_message || q.last_error) &&
@@ -1789,7 +2081,7 @@ function PoolDetails({ data, lang, copy }) {
           h('div', { key: index, className: 'flex flex-wrap gap-3 tabular-nums' },
             h('time', null, formatExactResetWallClock(event.at * 1000, lang)),
             h('span', null, '#' + event.slot),
-            h('span', null, copy.events[event.kind])
+            h('span', null, event.kind.startsWith('ping_') ? 'Auto-ping · ' + copy.ping[event.kind.slice(5)] : copy.events[event.kind])
           )
         )
       )
@@ -1819,6 +2111,8 @@ function ProfileSettings({ ctx, activeProfile }) {
   const [addModalOpen, setAddModalOpen] = useState(false)
   const [reauthTarget, setReauthTarget] = useState(null)
   const [renameTarget, setRenameTarget] = useState(null)
+  const [pingTarget, setPingTarget] = useState(null)
+  const [parkTarget, setParkTarget] = useState(null)
   const [removeTarget, setRemoveTarget] = useState(null)
   const [redeemTarget, setRedeemTarget] = useState(null)
 
@@ -1847,6 +2141,7 @@ function ProfileSettings({ ctx, activeProfile }) {
     mutationFn: ({ path, method = 'POST', body }) => ctx.rest(path, { method, body }),
     onSuccess: nextData => refreshPoolState(nextData, false),
     onError: err => {
+      qc.invalidateQueries({ queryKey })
       host.notifyError(errorText(err, copy.actionFailed))
     }
   })
@@ -1894,7 +2189,7 @@ function ProfileSettings({ ctx, activeProfile }) {
     mutationFn: () => ctx.rest('/balance', { method: 'POST', body: {} }),
     onSuccess: nextData => {
       refreshPoolState(nextData, false)
-      host.notify(nextData?.balance_result?.changed ? copy.balanceDone : copy.balanceSame)
+      host.notify(balanceMessage(nextData?.balance_result, copy))
     },
     onError: err => {
       host.notifyError(errorText(err, copy.balanceFailed))
@@ -1938,10 +2233,20 @@ function ProfileSettings({ ctx, activeProfile }) {
     balanceMutation.isPending ||
     activateModelMutation.isPending
   const activeSeatIds = accounts.map(a => a.virtual_provider_id).filter(Boolean)
-  const resetOption = accounts.every(a => a.status === 'quota_exhausted' && !a.quota?.uncertain)
-    ? accounts.find(a => !a.model_blocked && a.quota?.banked_resets > 0)
-    : null
+  const resetOption = accounts.find(a => a.id === data.reset_target)
   const redeemAccount = accounts.find(a => a.id === redeemTarget)
+  const pingAccount = accounts.find(a => a.id === pingTarget)
+  const parkAccount = accounts.find(a => a.id === parkTarget && a.status !== 'parked')
+  const parkWarning = account => {
+    if (!account) return ''
+    const pinned = account.assigned_seat_id && data.chat_model?.provider === account.assigned_seat_id
+    const last = account.status === 'ok' && !account.model_blocked && summary.eligible === 1
+    return [pinned && copy.turnOffPin, last && copy.turnOffLast].filter(Boolean).join(' ')
+  }
+  const toggle = account => {
+    const action = account.status === 'parked' ? 'unpark' : 'park'
+    runAction.mutate({ path: '/accounts/' + encodeURIComponent(account.id) + '/' + action, body: {} })
+  }
   const currentRefreshMin = Number(settings.quota_refresh_minutes) || 5
   const intervalChoices = REFRESH_INTERVAL_PRESETS.includes(currentRefreshMin)
     ? REFRESH_INTERVAL_PRESETS
@@ -1964,7 +2269,7 @@ function ProfileSettings({ ctx, activeProfile }) {
           h(
             Badge,
             { variant: (summary.eligible ?? summary.healthy) > 0 ? 'success' : summary.total > 0 ? 'warn' : 'muted' },
-            copy.readyBadge(summary.eligible ?? summary.healthy, summary.total)
+            copy.readyBadge(summary.eligible ?? summary.healthy, summary.enabled ?? summary.total)
           ),
           (summary.quota_exhausted || 0) > 0 && h(Badge, { variant: 'warn' }, copy.quotaZeroBadge(summary.quota_exhausted)),
           summary.exhausted > 0 && h(Badge, { variant: 'warn' }, copy.cooldownBadge(summary.exhausted)),
@@ -2020,6 +2325,15 @@ function ProfileSettings({ ctx, activeProfile }) {
         )
       )
     ),
+    (data.ping_pool?.configured > 1 || data.ping_pool?.paused) &&
+      h('div', { className: 'flex flex-wrap items-center gap-2 text-xs text-muted-foreground' },
+        h('button', {
+          'data-pause-pings': true, type: 'button', className: 'rounded-md border px-3 py-2 text-foreground',
+          disabled: anyBusy || data.diagnostics?.protocol !== PROTOCOL,
+          onClick: () => runAction.mutate({ path: '/ping-pause', body: { paused: !data.ping_pool.paused } })
+        }, data.ping_pool.paused ? copy.resumePings : copy.pausePings),
+        !data.ping_pool.paused && copy.poolMaximum(data.ping_pool.daily_max)
+      ),
     h(ChatModelBanner, {
       chatModel: data.chat_model,
       accounts,
@@ -2058,8 +2372,9 @@ function ProfileSettings({ ctx, activeProfile }) {
               lang,
               onMovePriority: (id, priority) =>
                 runAction.mutate({ path: `/accounts/${encodeURIComponent(id)}/promote`, body: { priority } }),
-              onPark: id => runAction.mutate({ path: `/accounts/${encodeURIComponent(id)}/park`, body: {} }),
-              onUnpark: id => runAction.mutate({ path: `/accounts/${encodeURIComponent(id)}/unpark`, body: {} }),
+              compatible: data.diagnostics?.protocol === PROTOCOL && !data.diagnostics?.restart_required,
+              onToggle: account => parkWarning(account) ? setParkTarget(account.id) : toggle(account),
+              onPing: setPingTarget,
               onReset: (id, model) => runAction.mutate({ path: `/accounts/${encodeURIComponent(id)}/reset`, body: { model } }),
               onRedeemClick: target => setRedeemTarget(target),
               onReauth: target => {
@@ -2113,7 +2428,7 @@ function ProfileSettings({ ctx, activeProfile }) {
       }),
       h(ToggleRow, {
         label: copy.autoReset,
-        description: copy.autoResetDesc,
+        description: [copy.autoResetDesc, data.reset_blocked === 'parked' && copy.resetPaused].filter(Boolean).join(' '),
         checked: Boolean(settings.auto_redeem_reset),
         disabled: anyBusy || data.diagnostics?.protocol !== PROTOCOL,
         onChange: on => runAction.mutate({ path: '/settings', body: { auto_redeem_reset: on } })
@@ -2180,6 +2495,7 @@ function ProfileSettings({ ctx, activeProfile }) {
     h(AddAccountDialog, {
       ctx,
       open: addModalOpen,
+      browserReady: data.diagnostics?.protocol === PROTOCOL && !data.diagnostics?.restart_required,
       targetAccount: reauthTarget,
       copy,
       onClose: () => {
@@ -2215,6 +2531,22 @@ function ProfileSettings({ ctx, activeProfile }) {
         host.notify(copy.resetSuccess)
       }
     }),
+    pingAccount && h(PingDialog, {
+      key: pingAccount.id,
+      account: pingAccount, ctx, copy, lang, onSaved: refreshPoolState, onClose: () => setPingTarget(null)
+    }),
+    h(ConfirmDialog, {
+      open: Boolean(parkAccount),
+      onClose: () => setParkTarget(null),
+      title: copy.turnOffTitle(parkAccount?.label),
+      description: parkWarning(parkAccount),
+      confirmLabel: copy.turnOff,
+      onConfirm: async () => {
+        if (!parkAccount || anyBusy) return
+        await runAction.mutateAsync({ path: '/accounts/' + encodeURIComponent(parkAccount.id) + '/park', body: {} })
+        setParkTarget(null)
+      }
+    }),
     h(ConfirmDialog, {
       open: Boolean(removeTarget),
       onClose: () => setRemoveTarget(null),
@@ -2242,22 +2574,25 @@ function CodexPoolStatusbarChip({ ctx }) {
   const stateQuery = usePoolState(ctx, queryKey)
 
   const data = stateQuery.data
-  const total = data?.summary?.total ?? 0
-  if (!total) return null
+  const total = data?.summary?.enabled ?? data?.summary?.total ?? 0
+  if (!data?.summary?.total) return null
 
   const lang = resolveUiLang(data?.settings?.ui_language, appLocale)
   const copy = MESSAGES[lang] || MESSAGES.en
   const healthy = data.summary.eligible ?? data.summary.healthy
   const accounts = data.accounts || []
   const preferred = accounts.find(a => a.index === data.summary.next_slot)
-  const minLeft = tightestRemainingPct(preferred?.quota)
+  const windows = remainingWindows(preferred?.quota)
+  const percentages = windows.map(({ left }) => displayPercent(left) + '%')
   const next = preferred ? ' · → #' + preferred.index : ''
-  const leftText = next + (minLeft !== null ? ' · ' + displayPercent(minLeft) + '%' : '')
-  const low = minLeft !== null && minLeft <= LOW_QUOTA_WARN_PCT
+  const leftText = percentages.length ? ' · ' + percentages.join('/') : ''
+  const low = windows.some(({ left }) => left <= LOW_QUOTA_WARN_PCT)
   const tone = healthy === 0 ? 'bad' : low || preferred?.quota?.uncertain ? 'warn' : 'good'
   const primary = accounts[0]
   const tipText = [
+    copy.poolCounts(data.summary.total, total, healthy),
     preferred ? copy.expected(preferred.index, preferred.label) : copy.readyBadge(healthy, total),
+    ...windows.map(({ label }, i) => copy[label] + ' ' + percentages[i]),
     preferred?.index > 1 && '#1 ' + statusMeta(primary, data.summary.next_slot, copy).text,
     data.summary.model,
     data.chat_model?.provider && copy.defaultProvider + ' · ' + data.chat_model.provider,
@@ -2278,7 +2613,7 @@ function CodexPoolStatusbarChip({ ctx }) {
           'inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-(--chrome-action-hover) hover:text-foreground'
       },
       h(StatusDot, { tone }),
-      h('span', { className: 'tabular-nums' }, `Codex ${healthy}/${total}${leftText}`)
+      h('span', { className: 'whitespace-nowrap tabular-nums' }, `GPT ${healthy}/${total}${next}${leftText}`)
     )
   )
 }
@@ -2310,7 +2645,7 @@ function decorateCodexModelMenuRow(ctx, row) {
 
   if (providerSlug === 'openai-codex') {
     const eligible = accounts.filter(a => a.status === 'ok' && !modelBlocked(a, row.model))
-    const total = accounts.length
+    const total = cached.summary?.enabled ?? accounts.filter(a => a.status !== 'parked').length
     const first = cached.strategy === 'fill_first' ? eligible[0] : null
     const left = tightestRemainingPct(first?.quota)
     const prefix = left === null ? '' : displayPercent(left) + '% · '
@@ -2412,7 +2747,7 @@ export default {
               .rest('/balance', { method: 'POST', body: {} })
               .then(res => {
                 syncUiCaches()
-                host.notify(res?.balance_result?.changed ? paletteCopy().balanceDone : paletteCopy().balanceSame)
+                host.notify(balanceMessage(res?.balance_result, paletteCopy()))
               })
               .catch(err => host.notifyError(errorText(err, paletteCopy().balanceFailed)))
           }

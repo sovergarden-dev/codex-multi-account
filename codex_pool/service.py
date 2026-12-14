@@ -16,6 +16,7 @@ from agent.credential_pool import (
     STRATEGY_FILL_FIRST,
     SUPPORTED_POOL_STRATEGIES,
     PooledCredential,
+    borrowed_pool_root,
     get_pool_strategy,
     model_cooldown_until,
     load_pool,
@@ -26,6 +27,7 @@ from plugins.plugin_storage import plugin_data_dir
 from utils import atomic_json_write, read_json_or_empty
 
 from . import CODEX_DEFAULT_BASE_URL, CODEX_PROVIDER_ID, PLUGIN_ID, PLUGIN_VERSION, SHARED_RUNTIME
+from . import auto_ping
 from .availability import (
     PARKED_REASON, account_status, inspect_quota, is_quota_pause, locked_pool,
     model_limits, reconcile_pauses, runtime_deadline, save_pool_changes, timestamp, valid_percent,
@@ -41,7 +43,6 @@ from .jwt_meta import (
 logger = logging.getLogger(__name__)
 
 _STATE_LOCK = SHARED_RUNTIME.state_lock
-QUOTA_EXHAUSTED_THRESHOLD = 100.0
 _ROOT = Path(__file__).parents[1]
 _BACKEND_FILES = (*Path(__file__).parent.glob("*.py"), _ROOT / "__init__.py", _ROOT / "dashboard" / "plugin_api.py", _ROOT / "plugin.yaml")
 _LOADED_STAMPS = {p: p.stat().st_mtime_ns for p in _BACKEND_FILES}
@@ -160,13 +161,15 @@ def load_plugin_state() -> dict[str, Any]:
     with _STATE_LOCK:
         raw = read_json_or_empty(_state_file_path())
         data = dict(raw) if isinstance(raw, dict) else {}
-        for key in ("quota_cache", "runtime_until", "observed", "label_overrides", "seat_slugs"):
+        for key in ("quota_cache", "runtime_until", "observed", "label_overrides", "seat_slugs", "auto_ping"):
             if not isinstance(data.get(key), dict):
                 data[key] = {}
         for key in ("registered_seat_ids", "retired_seat_ids", "parked_ids", "history"):
             if not isinstance(data.get(key), list):
                 data[key] = []
         return {
+            "pings_paused": data.get("pings_paused", False) is not False,
+            "auto_ping": auto_ping.read_configs(data["auto_ping"]),
             "parked_ids": [str(x) for x in (data.get("parked_ids") or []) if x],
             "label_overrides": {
                 str(k): str(v) for k, v in (data.get("label_overrides") or {}).items() if k and v
@@ -298,7 +301,7 @@ def _ensure_seat_map(entries: list[PooledCredential], state: dict[str, Any]) -> 
     retired.update(set(state["registered_seat_ids"]) - set(previous.values()))
     active = {entry.id for entry in entries}
     removed = set(previous) | set(state["parked_ids"])
-    account_fields = ("label_overrides", "quota_cache", "runtime_until", "observed")
+    account_fields = ("label_overrides", "quota_cache", "runtime_until", "observed", "auto_ping")
     for field in account_fields:
         removed.update(state[field])
     removed.difference_update(active)
@@ -325,7 +328,7 @@ def _ensure_seat_map(entries: list[PooledCredential], state: dict[str, Any]) -> 
     obsolete = sorted(retired)
     changed = bool(removed) or previous != assigned or state["registered_seat_ids"] != registered or state["retired_seat_ids"] != obsolete
     state.update(seat_slugs=assigned, registered_seat_ids=registered, retired_seat_ids=obsolete)
-    return assigned, changed
+    return assigned, auto_ping.prune(entries, state) or changed
 
 
 def _extract_banked_resets(raw_payload: Any) -> int:
@@ -400,6 +403,18 @@ def _fetch_single_entry_quota(entry: PooledCredential) -> dict:
             extra_windows.append({"label": window.label, "used_percent": used, "reset_at": reset, "scope": window.scope})
     if not usage:
         return {"ok": False, "error": "Usage windows unavailable"}
+    limits = snapshot.raw.get("rate_limit") if isinstance(snapshot.raw, dict) else None
+    if isinstance(limits, dict):
+        durations = [
+            window.get("limit_window_seconds") for name in ("primary_window", "secondary_window")
+            if isinstance(window := limits.get(name), dict)
+        ]
+        single_window = len(durations) == 1 and any(limits.get(name, {}) is None for name in ("primary_window", "secondary_window"))
+        for name, seconds, other in (("session", auto_ping.WINDOW, 604800), ("weekly", 604800, auto_ping.WINDOW)):
+            if durations.count(seconds) == 1:
+                usage[f"{name}_applicable"] = True
+            elif single_window and other in durations and f"{name}_used_pct" not in usage:
+                usage[f"{name}_applicable"] = False
     data = {
         **usage,
         "fetched_at": snapshot.fetched_at.timestamp(),
@@ -411,18 +426,16 @@ def _fetch_single_entry_quota(entry: PooledCredential) -> dict:
     return {"ok": True, "data": data}
 
 
-def _usage_score(candidate: PooledCredential, quota_cache: dict[str, Any]) -> tuple[float, float, int, int]:
-    q = quota_cache.get(candidate.id) if isinstance(quota_cache.get(candidate.id), dict) else {}
-    weekly = q.get("weekly_used_pct")
-    session = q.get("session_used_pct")
-    weekly_score = float(weekly) if isinstance(weekly, (int, float)) else 50.0
-    if isinstance(session, (int, float)):
-        session_score = float(session)
-    elif isinstance(weekly, (int, float)):
-        session_score = 100.0 if float(weekly) >= QUOTA_EXHAUSTED_THRESHOLD else 0.0
-    else:
-        session_score = 50.0
-    return (weekly_score, session_score, candidate.request_count, candidate.priority)
+def _comparable_windows(entries, cache, now):
+    shared = []
+    for name in ("weekly", "session"):
+        if all(
+            valid_percent(cache[entry.id].get(f"{name}_used_pct"))
+            and not inspect_quota(cache[entry.id], now)[f"{name}_reset_passed"]
+            for entry in entries
+        ):
+            shared.append(f"{name}_used_pct")
+    return shared
 
 
 def _read_current_main_model(cfg: dict[str, Any]) -> tuple[str, str]:
@@ -492,6 +505,8 @@ def _refresh_one(entry: PooledCredential, ttl: int, force: bool) -> tuple[bool, 
         SHARED_RUNTIME.refreshing.add(key)
     try:
         state = load_plugin_state()
+        if is_entry_parked(entry, set(state["parked_ids"])):
+            return False, None
         previous = state["quota_cache"].get(entry.id, {})
         if not force and not inspect_quota(previous, time.time(), ttl)["is_stale"]:
             return False, None
@@ -506,7 +521,7 @@ def _refresh_one(entry: PooledCredential, ttl: int, force: bool) -> tuple[bool, 
             cache = latest["quota_cache"]
             current = cache.get(entry.id, {})
             live = next((e for e in load_pool(CODEX_PROVIDER_ID).entries() if e.id == entry.id), None)
-            if live is None or live.access_token != entry.access_token or live.last_status == STATUS_DEAD:
+            if live is None or live.access_token != entry.access_token or live.last_status == STATUS_DEAD or is_entry_parked(live, set(latest["parked_ids"])):
                 return False, None
             if max(current.get("started_at", 0), current.get("invalidated_at", 0)) > started:
                 return False, None
@@ -532,6 +547,7 @@ def _refresh_one(entry: PooledCredential, ttl: int, force: bool) -> tuple[bool, 
                     data["invalidated_at"] = current["invalidated_at"]
                     data["reset_windows"] = current.get("reset_windows", {})
                 cache[entry.id] = {**data, "started_at": started}
+                auto_ping.confirm_from_usage(latest, live, current, cache[entry.id])
             save_plugin_state(latest)
             return not error, error
     finally:
@@ -552,7 +568,7 @@ def _refresh_accounts(targets: set[str] | None, *, force: bool, reason: str) -> 
     for entry in load_pool(CODEX_PROVIDER_ID).entries():
         if entry.last_status == STATUS_DEAD or (targets is not None and entry.id not in targets):
             continue
-        if not force and is_entry_parked(entry, parked):
+        if is_entry_parked(entry, parked):
             continue
         changed, error = _refresh_one(entry, ttl, force)
         if changed:
@@ -670,6 +686,8 @@ def _pool_snapshot() -> dict[str, Any]:
             "is_primary_singleton": entry.source == "device_code",
             "can_remove": entry.source != "device_code",
             "status": eff_status,
+            "enabled": eff_status != "parked",
+            "auto_ping": auto_ping.describe(state, entry, now),
             "model_cooldowns": model_limits(entry, now),
             "status_detail": status_detail,
             "cooldown_remaining_seconds": cooldown_remaining,
@@ -688,6 +706,8 @@ def _pool_snapshot() -> dict[str, Any]:
             "quota": {
                 "uncertain": q_info["uncertain"],
                 "fetched_at": cached_q.get("fetched_at"),
+                "session_applicable": cached_q.get("session_applicable"),
+                "weekly_applicable": cached_q.get("weekly_applicable"),
                 "session_used_pct": session_pct,
                 "session_reset_at": None if q_info["session_reset_passed"] else cached_q.get("session_reset_at"),
                 "weekly_used_pct": weekly_pct,
@@ -708,18 +728,23 @@ def _pool_snapshot() -> dict[str, Any]:
         deadlines.extend(limit["until"] for limit in acc["model_cooldowns"])
         if acc["cooldown_remaining_seconds"]:
             deadlines.append(now + acc["cooldown_remaining_seconds"])
-    eligible = [a for a in accounts if a["status"] == "ok" and not a["model_blocked"]]
+        acc["eligible"] = acc["enabled"] and acc["status"] == "ok" and not acc["model_blocked"]
+    eligible = [a for a in accounts if a["eligible"]]
+    reset_target, reset_blocked = _reset_choice(entries, state, model, now)
     preferred = eligible[0] if eligible and strategy == STRATEGY_FILL_FIRST else None
     history_changed = _record_availability(state, accounts, preferred, strategy)
     if history_changed or changed or seats_changed:
         save_plugin_state(state)
     return {
         "history": state["history"],
+        "ping_pool": auto_ping.pool_info(state),
         "next_check_at": min(deadlines, default=None),
         "reset_pending": _redemption_pending(state, now),
+        "reset_blocked": reset_blocked,
+        "reset_target": reset_target,
         "reset_status": state["redemption"].get("status"),
         "diagnostics": {
-            "backend_version": PLUGIN_VERSION, "protocol": 3,
+            "backend_version": PLUGIN_VERSION, "protocol": 5,
             "restart_required": any(not p.exists() or p.stat().st_mtime_ns != stamp for p, stamp in _LOADED_STAMPS.items()),
             "last_quota_at": max((a["quota"]["fetched_at"] or 0 for a in accounts), default=0),
         },
@@ -731,6 +756,7 @@ def _pool_snapshot() -> dict[str, Any]:
         "chat_model": chat,
         "summary": {
             "total": len(accounts),
+            "enabled": sum(a["enabled"] for a in accounts),
             "healthy": healthy_count,
             "parked": sum(1 for a in accounts if a["status"] == "parked"),
             "quota_exhausted": sum(1 for a in accounts if a["status"] == "quota_exhausted"),
@@ -752,7 +778,10 @@ def _resolve_pool_target(target: str) -> tuple[Any, int | None, PooledCredential
     pool = load_pool(CODEX_PROVIDER_ID)
     clean = str(target or "").strip().casefold()
     entries = pool.entries()
-    if clean.isdecimal() or any(e.id == target for e in entries):
+    for idx, entry in enumerate(entries, start=1):
+        if entry.id == target:
+            return pool, idx, entry, None
+    if clean.isdecimal():
         idx, entry, err = pool.resolve_target(target)
         return pool, idx, entry, err
     overrides = load_plugin_state()["label_overrides"]
@@ -800,6 +829,10 @@ def _set_parked(target: str, parked: bool) -> dict[str, Any]:
             return {"ok": False, "error": "Reconnect this account first."}
         state = load_plugin_state()
         parked_ids = set(state["parked_ids"])
+        if is_entry_parked(entry, parked_ids) == parked:
+            status, _, _ = account_status(entry, parked_ids, time.time(), cached_q=state["quota_cache"].get(entry.id))
+            return {"ok": True, "data": {"id": entry.id, "status": status}}
+        auto_ping.rearm(state["auto_ping"].get(entry.id))
         if parked:
             parked_ids.add(entry.id)
         else:
@@ -820,6 +853,11 @@ def _set_parked(target: str, parked: bool) -> dict[str, Any]:
     if live is None:
         notify_state_updated("remove")
         return {"ok": False, "error": "The account was removed during the update. Refresh the account list."}
+    if not parked and live.last_status != STATUS_DEAD:
+        ttl = read_plugin_settings()["quota_refresh_minutes"] * 60
+        if inspect_quota(state["quota_cache"].get(entry.id), time.time(), ttl)["is_stale"]:
+            refresh_quotas(entry_id=entry.id)
+            state = load_plugin_state()
     notify_state_updated("park" if parked else "unpark")
     status, _, _ = account_status(live, parked_ids, time.time(), cached_q=state["quota_cache"].get(entry.id))
     return {"ok": True, "data": {"id": entry.id, "status": status}}
@@ -868,27 +906,29 @@ def reset_account_cooldown(target: str | None = None, *, model: str | None = Non
     return {"ok": True, "data": {"cleared": cleared, **({"id": entry.id} if target else {})}}
 
 
-def _auto_reset_candidate(entries, state, model, now):
-    try:
-        from agent.credential_pool import borrowed_pool_root
-    except ImportError:
-        return None
-    if not entries or not model or borrowed_pool_root(CODEX_PROVIDER_ID) is not None:
-        return None
-    candidate = None
+def _reset_choice(entries, state, model, now):
+    if _redemption_pending(state, now):
+        return None, "reset_pending"
     parked = set(state["parked_ids"])
+    if any(is_entry_parked(entry, parked) for entry in entries):
+        return None, "parked"
+    if borrowed_pool_root(CODEX_PROVIDER_ID) is not None:
+        return None, "borrowed"
+    if not model or not entries:
+        return None, "unavailable"
+    candidate = None
     for entry in entries:
         data = state["quota_cache"].get(entry.id) or {}
         quota = inspect_quota(data, now, 60)
-        if (
-            entry.last_status == STATUS_DEAD or is_entry_parked(entry, parked)
-            or quota["uncertain"] or not quota["quota_exhausted"] or not quota["exhausted_remaining"]
-            or max(runtime_deadline(entry, len(entries) == 1) or 0, state["runtime_until"].get(entry.id, 0)) > now
-        ):
-            return None
+        if entry.last_status == STATUS_DEAD:
+            return None, "reconnect"
+        if max(runtime_deadline(entry, len(entries) == 1) or 0, state["runtime_until"].get(entry.id, 0)) > now:
+            return None, "cooldown"
+        if quota["uncertain"] or not quota["quota_exhausted"] or not quota["exhausted_remaining"]:
+            return None, "quota"
         if not candidate and data.get("banked_resets", 0) > 0 and not model_cooldown_until(entry, model):
             candidate = entry.id
-    return candidate
+    return candidate, None if candidate else "no_credit"
 
 
 def _redemption_pending(state, now):
@@ -930,7 +970,7 @@ def maybe_redeem_reset(model: str | None = None):
     refreshed = refresh_quotas(force=True)["data"]
     if set(refreshed["updated_ids"]) != {e.id for e in entries}:
         return
-    target = _auto_reset_candidate(entries, load_plugin_state(), default, time.time())
+    target, _ = _reset_choice(load_pool(CODEX_PROVIDER_ID).entries(), load_plugin_state(), default, time.time())
     if target:
         return redeem_account_reset(target, automatic_model=default)
 
@@ -951,7 +991,7 @@ def redeem_account_reset(target: str, *, force: bool = False, automatic_model: s
             if (
                 force or not read_plugin_settings()["auto_redeem_reset"]
                 or provider != CODEX_PROVIDER_ID or model != automatic_model
-                or _auto_reset_candidate(pool.entries(), state, model, now) != entry.id
+                or _reset_choice(pool.entries(), state, model, now)[0] != entry.id
             ):
                 return {"ok": False, "error": "Pool eligibility changed."}
         info = inspect_quota(state["quota_cache"].get(entry.id), now)
@@ -1048,7 +1088,7 @@ def remove_account(target: str) -> dict[str, Any]:
                 "ok": False,
                 "error": (
                     "This is Hermes's primary connected account from Settings > Providers > Accounts. "
-                    "Click 'Park' here to exclude it from rotation without disconnecting, or remove it in Settings > Providers > Accounts."
+                    "Turn the account off here to exclude it from rotation, or remove it in Settings > Providers > Accounts."
                 ),
             }
 
@@ -1073,11 +1113,21 @@ def remove_account(target: str) -> dict[str, Any]:
 def balance_least_used(*, refresh_if_stale: bool = False) -> dict[str, Any]:
     if refresh_if_stale:
         refresh_quotas(force=False)
+    with locked_pool():
+        result = _balance_locked()
+    if result["ok"] and result["data"]["changed"]:
+        from .virtual_providers import sync_virtual_providers
 
+        sync_virtual_providers()
+        notify_state_updated("balance")
+    return result
+
+
+def _balance_locked():
     pool = load_pool(CODEX_PROVIDER_ID)
     entries = pool.entries()
     if len(entries) <= 1:
-        return {"ok": True, "data": {"changed": False, "reason": "Pool has fewer than 2 accounts."}}
+        return {"ok": True, "data": {"changed": False, "reason": "single", "message": "Pool has fewer than 2 accounts."}}
 
     state = load_plugin_state()
     parked_ids = set(state["parked_ids"])
@@ -1107,7 +1157,18 @@ def balance_least_used(*, refresh_if_stale: bool = False) -> dict[str, Any]:
             "error": "No eligible account has verified quota. Refresh quota and retry.",
         }
 
-    winner = min(healthy, key=lambda c: _usage_score(c, quota_cache))
+    windows = _comparable_windows(healthy, quota_cache, now)
+    if not windows:
+        return {"ok": True, "data": {
+            "changed": False, "reason": "incomparable",
+            "message": "Priority kept. These accounts have no comparable quota window.",
+        }}
+
+    def score(entry):
+        usage = tuple(quota_cache[entry.id][key] for key in windows)
+        return usage, entry.request_count, entry.priority
+
+    winner = min(healthy, key=score)
     winner_idx = next((i for i, e in enumerate(entries, start=1) if e.id == winner.id), 1)
     winner_label = resolve_display_label(
         winner.label,
@@ -1126,14 +1187,9 @@ def balance_least_used(*, refresh_if_stale: bool = False) -> dict[str, Any]:
             },
         }
 
-    with locked_pool():
-        moved = load_pool(CODEX_PROVIDER_ID).move_entry(winner.id, 0)
+    moved = pool.move_entry(winner.id, 0)
     if moved is None:
         return {"ok": False, "error": "Could not update pool priority."}
-    from .virtual_providers import sync_virtual_providers
-
-    sync_virtual_providers()
-    notify_state_updated("balance")
     return {
         "ok": True,
         "data": {

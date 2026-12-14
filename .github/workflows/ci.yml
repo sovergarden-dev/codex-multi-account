@@ -54,7 +54,7 @@ jobs:
       - name: Install lint and test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install ruff pyyaml ruamel.yaml python-dotenv requests "httpx[socks]" fastapi pydantic rich packaging
+          pip install ruff pyyaml ruamel.yaml python-dotenv requests "httpx[socks]" fastapi pydantic rich packaging tzdata
 
       - name: Check Desktop plugin JavaScript syntax
         working-directory: codex-multi-account

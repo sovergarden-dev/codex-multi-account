@@ -7,11 +7,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ## [Unreleased]
 
 ### Added
+- Turn accounts on or off while preserving their position, provider ID and cooldowns. Desktop asks before pausing the pinned seat or last eligible account.
+- Configure opt-in Auto-ping per account after reset or on a daily schedule. Preview local times and pool limits, pause all pings, and see separate model and quota confirmations.
 - Show the expected Fill First slot, model-specific restrictions, reset times, a bounded local history and plugin diagnostics in Desktop.
 - Check quota in the background on session open, after turns and when Desktop reaches a reset deadline. Automatic reset redemption is opt-in and requires a fresh check across the entire pool.
 - Clear a single model restriction from an account card or with `codex-pool reset <target> <model>`.
 
 ### Changed
+- Show remaining five-hour and weekly quota side by side in the GPT status bar, with window labels on hover and a single percentage when only one window is reported.
+- Count enabled accounts in readiness indicators and group removal, renaming and limit controls under **More actions**.
+- Reuse registered providers across ordinary status reads and refresh them when the account, profile, model catalog or availability changes.
 - Keep Fill First priority stable through quota exhaustion and recovery. Manual moves and explicit balancing still change priority.
 - Require Hermes 1.0.1 for order-preserving credential updates. Exercise 1.0.1, 1.0.2 and upstream main on Windows and Ubuntu with Python 3.12 and 3.14, plus React interaction tests on Node.js 22.
 - Limit automatic redemption to an identified HTTP 429 request for the default shared Codex provider and model. Show a manual option when all accounts are exhausted.
@@ -19,6 +24,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Recommend the top-ranked live Codex model in `codex_pool.service._recommended_codex_model()` instead of preferring `gpt-6-sol` when newer models lead the catalog.
 
 ### Fixed
+- Recognize a new five-hour window when a small ping still shows 0% used by checking that the reset time stays fixed across two fresh readings.
+- Run background Auto-ping in the owning Hermes profile when a multi-profile Gateway starts before the first chat.
+- Exclude disabled accounts from forced quota reads. Compare shared quota windows during balancing and explain when missing data prevents a decision.
+- Keep Browser PKCE selected when its callback cannot open. Report busy, denied and other socket errors separately in Desktop and the CLI, and request a device code only after an explicit switch.
 - Scope Device Code and browser sign-in to the initiating profile and serialize cancellation with the final save.
 - Keep existing provider IDs across label collisions and priority changes. Retire removed seats so old pins cannot silently select another account.
 - Apply credential changes by ID so quota updates respect concurrent moves and removals in Hermes.

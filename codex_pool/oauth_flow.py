@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import hmac
 import html
 import json
 import logging
+import os
 import secrets
 import threading
 import time
@@ -84,7 +86,7 @@ class OAuthLoginSession:
     user_code: str = ""
     verification_url: str = ""
     authorize_url: str = ""
-    port_busy_fallback: bool = False
+    callback_error: dict[str, Any] | None = None
     account_id: str = ""
     account_label: str = ""
     account_email: str = ""
@@ -113,7 +115,8 @@ class OAuthLoginSession:
             "user_code": self.user_code or None,
             "verification_url": self.verification_url or None,
             "authorize_url": self.authorize_url or None,
-            "port_busy_fallback": self.port_busy_fallback,
+            "port_busy_fallback": False,
+            "callback_error": self.callback_error,
             "account": {
                 "id": self.account_id,
                 "label": self.account_label,
@@ -307,7 +310,13 @@ def _exchange_code_for_tokens(
     return {"ok": True, "data": {"access_token": access_token, "refresh_token": refresh_token}}
 
 
-def _bind_loopback_server(callback_box: dict[str, Any], callback_event: threading.Event) -> HTTPServer | None:
+class _CallbackServer(HTTPServer):
+    # Windows can report a listener collision as access denied when SO_REUSEADDR is enabled.
+    allow_reuse_address = os.name != "nt"
+    allow_reuse_port = False
+
+
+def _bind_loopback_server(callback_box: dict[str, Any], callback_event: threading.Event) -> HTTPServer:
     class _CallbackHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -341,12 +350,24 @@ def _bind_loopback_server(callback_box: dict[str, Any], callback_event: threadin
             self.wfile.write(body)
             callback_event.set()
 
-    try:
-        server = HTTPServer((CODEX_LOOPBACK_HOST, CODEX_LOOPBACK_PORT), _CallbackHandler)
-        server.timeout = 0.5
-        return server
-    except OSError:
-        return None
+    server = _CallbackServer((CODEX_LOOPBACK_HOST, CODEX_LOOPBACK_PORT), _CallbackHandler)
+    server.timeout = 0.5
+    return server
+
+
+def _callback_failure(exc: OSError) -> tuple[dict[str, Any], str]:
+    code = getattr(exc, "winerror", None) or exc.errno
+    if code in (errno.EADDRINUSE, 10048):
+        reason = "address_in_use"
+        explanation = f"Port {CODEX_LOOPBACK_PORT} is already in use. Close the other sign-in window and retry."
+    elif code in (errno.EACCES, errno.EPERM, 10013):
+        reason = "access_denied"
+        explanation = f"The operating system denied access to port {CODEX_LOOPBACK_PORT}. Check local port reservations."
+    else:
+        reason = "unavailable"
+        explanation = f"The browser callback on port {CODEX_LOOPBACK_PORT} is unavailable. Retry browser sign-in."
+    details = {"reason": reason, "code": code, "port": CODEX_LOOPBACK_PORT}
+    return details, f"{explanation} (OS error {code})" if code is not None else explanation
 
 
 class OAuthSessionManager:
@@ -444,9 +465,17 @@ class OAuthSessionManager:
         if requested_flow == "browser":
             callback_box: dict[str, Any] = {}
             callback_event = threading.Event()
-            server = _bind_loopback_server(callback_box, callback_event)
-            if server is not None:
-                return self._launch_browser_session(session, server, callback_box, callback_event, on_complete)
+            try:
+                server = _bind_loopback_server(callback_box, callback_event)
+            except OSError as exc:
+                details, message = _callback_failure(exc)
+                with self._lock:
+                    if session.cancel_event.is_set():
+                        return {"ok": False, "error": "Sign-in cancelled."}
+                    session.callback_error = details
+                    self._mark_error(session, message)
+                    return {"ok": False, "error": message, "data": session.to_public_dict()}
+            return self._launch_browser_session(session, server, callback_box, callback_event, on_complete)
         return self._launch_device_session(session, on_complete)
 
     def _launch_worker(self, session, name, target, *args):
@@ -482,12 +511,7 @@ class OAuthSessionManager:
 
         device_info = code_res["data"]
         with self._lock:
-            session.flow = "device_code"
-            session.port_busy_fallback = session.requested_flow == "browser"
-            session.message = (
-                "Port 1455 was busy, so switched automatically to Device Code sign-in."
-                if session.port_busy_fallback else "Enter the verification code on OpenAI's device page to connect your ChatGPT account."
-            )
+            session.message = "Enter the verification code on OpenAI's device page to connect your ChatGPT account."
             session.user_code = device_info["user_code"]
             session.verification_url = CODEX_DEVICE_VERIFY_URL
             session.expires_at = time.time() + SESSION_TTL_SECONDS

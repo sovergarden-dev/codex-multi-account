@@ -11,6 +11,7 @@ from agent.credential_pool import STRATEGY_FILL_FIRST, get_pool_strategy
 from hermes_constants import get_hermes_home
 
 from .codex_pool import CODEX_PROVIDER_ID, SHARED_RUNTIME
+from .codex_pool.auto_ping import start_worker
 from .codex_pool.commands import handle_cli_command, handle_slash_command, setup_cli_subparser
 from .codex_pool.oauth_flow import OAUTH_MANAGER
 from .codex_pool.service import balance_least_used, get_pool_overview, maybe_redeem_reset, read_plugin_settings, refresh_quotas
@@ -110,3 +111,4 @@ def register(ctx: Any) -> None:
 
     if getattr(ctx, "plugin_id", "") != "hermes_validate_probe_plugin":
         sync_virtual_providers()
+        start_worker(ctx)

@@ -7,7 +7,7 @@ import importlib.util
 import logging
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -44,6 +44,7 @@ def _resolve_codex_pool_package() -> str:
 _PKG = _resolve_codex_pool_package()
 OAUTH_MANAGER = importlib.import_module(f"{_PKG}.oauth_flow").OAUTH_MANAGER
 _service = importlib.import_module(f"{_PKG}.service")
+_ping = importlib.import_module(f"{_PKG}.auto_ping")
 activate_chat_model = _service.activate_chat_model
 balance_least_used = _service.balance_least_used
 complete_oauth_login = _service.complete_oauth_login
@@ -68,6 +69,29 @@ try:
     sync_virtual_providers()
 except Exception:
     logger.debug("Initial virtual provider sync skipped on router import", exc_info=True)
+
+
+class PingSchedule(BaseModel, extra="forbid"):
+    start: str
+    timezone: str
+    count: int = Field(ge=1, le=4, strict=True)
+    catch_up: bool = Field(default=False, strict=True)
+
+
+class PreviewBody(BaseModel, extra="forbid"):
+    entry_id: str
+    schedule: PingSchedule
+
+
+class PauseBody(BaseModel, extra="forbid"):
+    paused: bool = Field(strict=True)
+
+
+class PingBody(BaseModel, extra="forbid"):
+    mode: Literal["off", "reset", "schedule"]
+    schedule: PingSchedule | None = None
+    model: str = Field(default="", max_length=128)
+    consent: bool = Field(default=False, strict=True)
 
 
 class RefreshQuotaBody(BaseModel):
@@ -148,6 +172,8 @@ def api_start_oauth(body: StartOAuthBody) -> dict[str, Any]:
         target_entry_id=body.target_entry_id or "",
         on_complete=complete_oauth_login,
     )
+    if (res.get("data") or {}).get("callback_error"):
+        return res["data"]
     return _unwrap_or_400(res)
 
 
@@ -187,6 +213,28 @@ def api_promote_account(entry_id: str, body: MovePriorityBody | None = None) -> 
     target_prio = body.priority if body is not None else 0
     _unwrap_or_400(promote_account(entry_id, target_prio))
     return get_pool_overview(refresh_quota=False)
+
+
+@router.post("/ping-preview")
+def api_ping_preview(body: PreviewBody) -> dict[str, Any]:
+    return _unwrap_or_400(_ping.preview(body.entry_id, body.schedule.model_dump()))
+
+
+@router.post("/ping-pause")
+def api_ping_pause(body: PauseBody) -> dict[str, Any]:
+    _unwrap_or_400(_ping.pause(body.paused))
+    return get_pool_overview()
+
+
+@router.get("/accounts/{entry_id}/ping-models")
+def api_ping_models(entry_id: str) -> dict[str, Any]:
+    return _unwrap_or_400(_ping.catalog(entry_id))
+
+
+@router.post("/accounts/{entry_id}/auto-ping")
+def api_configure_ping(entry_id: str, body: PingBody) -> dict[str, Any]:
+    _unwrap_or_400(_ping.configure(entry_id, **body.model_dump()))
+    return get_pool_overview()
 
 
 @router.post("/accounts/{entry_id}/park")

@@ -5,7 +5,8 @@ Unified Hermes Agent + Desktop plugin to connect, monitor, rotate, redeem banked
 ## Features
 
 1. **Multi-Account OAuth Sign-In (`Settings > Plugins > Codex Multi-Account` & `hermes codex-pool login`)**
-   - Connect additional ChatGPT accounts via **Device Code** (paste into an Incognito window), **Browser PKCE (`localhost:1455` with automatic fallback to Device Code)**, or **JSON File / Paste JSON** (single or bulk import supporting Codex CLI `tokens`, flat snake/camelCase, 9Router `providerConnections`/`data`, and `accounts` payloads).
+   - Connect additional ChatGPT accounts via **Device Code** (paste into an Incognito window), **Browser PKCE (`localhost:1455`)**, or **JSON File / Paste JSON** (single or bulk import supporting Codex CLI `tokens`, flat snake/camelCase, 9Router `providerConnections`/`data`, and `accounts` payloads).
+   - Browser sign-in opens OpenAI in your browser. If the local callback is busy or access is denied, Desktop shows the port and operating system error. Choose **Retry** or **Use Device Code**. In the CLI, retry with `--browser` or explicitly switch to `--device`, keeping the same label and reauthentication target.
    - Sign-in belongs to the Hermes profile that started it. Cancelling a pending sign-in prevents it from saving. If the save already completed, Desktop reports the result.
    - Select a new file to replace the previous import. A read or syntax error clears the selection. Both token fields must be non-empty strings. Successful accounts in a batch share one provider sync and one update notification.
    - Appends independent `PooledCredential` entries into `credential_pool["openai-codex"]` without overwriting your primary connected account.
@@ -13,7 +14,7 @@ Unified Hermes Agent + Desktop plugin to connect, monitor, rotate, redeem banked
 2. **Quota-Aware Failover, 5h/7d Bars & Banked Reset Redemption**
    - Checks usage through the Hermes account-usage API in read-only mode. Session open, completed turns and Desktop trigger background checks when cached data expires or a window resets. Failed checks keep the last valid values marked as uncertain.
    - Fill First keeps the saved priority and skips exhausted accounts on the next route resolution. If slots 1 and 2 run out and recover in reverse order, selection follows 1 → 2 → 3 → 2 → 1. Pinned seats stay bound to one account. Round Robin retains Hermes's native reordering behavior.
-   - 1-click **Use for Main Chat** routing banner (switches `config.yaml`'s `model` directly to `openai-codex` or a pinned `codex-<seat>`), **Redeem Reset (`N` banked)** per account, **Use Next (`#1`)**, **`↑` / `↓` slot reordering**, **Park / Unpark**, **Reset Cooldown**, **Rename**, **Remove**, **Strategy Switcher**, **Balance Least-Used**, and **Vietnamese / English UI switcher**.
+   - 1-click **Use for Main Chat** routing banner (switches `config.yaml`'s `model` directly to `openai-codex` or a pinned `codex-<seat>`), **Redeem Reset (`N` banked)** per account, **Use Next (`#1`)**, **`↑` / `↓` slot reordering**, **Account switch**, **Reset Cooldown**, **Rename**, **Remove**, **Strategy Switcher**, **Balance Least-Used**, and **Vietnamese / English UI switcher**.
    - Model-aware quota badges, a status chip showing expected priority, separate model cooldowns, a 50-event history and Desktop/Gateway diagnostics. The arrow identifies the next eligible slot for the indicated model. Actual request attribution belongs to Hermes.
 3. **Toggleable Per-Account Virtual Model Providers (`expose_account_providers`)**
    - Exposes each healthy, non-exhausted account as its own selectable provider (`codex-<seat>`) across **Models**, **True-MoA** (Proposer / Aggregator), and **Subagent Delegation** while single-use refresh tokens stay lock-serialized in `credential_pool["openai-codex"]`.
@@ -29,26 +30,39 @@ Requires Hermes Agent **1.0.1 or later** for credential updates that preserve th
 2. The installer stages and checks the runtime files before replacing them. It restores previous files if a replacement fails. For a locked file, close the process holding the file and rerun the command. If restoration also fails, the error lists the files and the recovery directory. After a forced shutdown, rerun the installer before starting Hermes.
 3. Start the Gateway and reopen Desktop. Under **Settings → Plugins → Manage plugins**, enable both **Agent** and **Desktop** for `codex-multi-account`.
 
+## Account switches and Auto-ping
+
+Turn an account off to pause new selections, pinned access, quota checks and Auto-ping. The account keeps its sign-in, slot, provider ID, cooldowns and schedule. Turning it back on refreshes stale quota. A pinned seat or the last eligible account asks for confirmation before turning off. The status chip counts eligible accounts out of enabled accounts. Its tooltip also shows how many are saved. Use **More actions** for renaming, clearing limits or removing an account.
+
+**Auto-ping starts off. Each attempt is a real model request and may consume quota.** Open the lightning button on one account, choose a mode and select a model returned by that account's Codex catalog. Confirm the cost notice and save. The plugin suggests `gpt-5.6-terra` only when the catalog lists it. Choose a single scheduler per account if you also use 9Router.
+
+- **After reset** checks for two fresh readings of an unused five-hour allowance, a moving reset deadline and available weekly quota. The first reading sets a baseline. An account with only a weekly window skips the ping.
+- **Scheduled** accepts one to four daily times spaced five hours apart in an IANA time zone. For example, 09:30 with three slots in `Asia/Ho_Chi_Minh` gives 09:30, 14:30 and 19:30. Review upcoming dates and the pool's nominal daily maximum before saving. The Gateway starts checking one minute early and can skip a slot when it cannot confirm an idle window. The default dispatch window is the scheduled minute. Optional catch-up considers only the latest missed slot for up to 30 minutes. Missing daylight-saving times are skipped and repeated times use the first occurrence. Windows Python requires IANA zone data such as `tzdata`.
+- **Pause all auto-pings** appears when multiple accounts are configured or the pool is paused. Resuming skips missed slots and starts with a fresh observation. Setting an individual mode to **Off** cancels pending work. An already dispatched request can still finish.
+- The owning profile's Gateway runs the checks independently of Desktop and chat sessions. Each account has a five-hour minimum between attempts across both modes and restarts. A ping sends a fixed short prompt to the official Codex endpoint with storage disabled. It uses its own counter, omits chat history and tools, and never switches account, changes model or redeems a Reset credit on errors.
+- **Model replied** requires a completed stream. **New window confirmed** also requires fresh quota data with a five-hour deadline matching the attempt. When usage still reads 0%, two readings at least 30 seconds apart must show the same deadline. The follow-up only checks usage. A lost connection or interrupted Gateway can leave an attempt unconfirmed. Check the next check time, latest result, daily attempt count and skip reason on the card. A quota refresh reads usage without sending a model request.
+
 ## Priority and recovery
 
-- After an upgrade, select **Fill First** and use the arrows to restore the order you want, including exhausted accounts. Earlier releases could replace the saved first slot. **Balance** can move a verified, eligible account to the front. If none qualifies, refresh quota and try again. Automatic promotion only applies to the other strategies.
+- After an upgrade, select **Fill First** and use the arrows to restore the order you want, including exhausted accounts. Earlier releases could replace the saved first slot. **Balance** compares verified windows shared by eligible accounts, weekly first and then five-hour usage. It preserves priority when the readings have no comparable window. If none qualifies, refresh quota and try again. Automatic promotion only applies to the other strategies.
 - Choose **Use for Main Chat** with `openai-codex` to route new chats through the shared pool. A session can have its own provider. Use an individual seat to pin a separate model or agent.
 - Renaming or moving an account keeps its provider ID for main chat, True-MoA and subagents. For duplicate labels, select a slot number or ID. Removing an account retires that ID. After importing it again, explicitly pin the new seat where needed.
 - Reconnect the same workspace and member. To change identities, add the replacement as a separate account and move it to the desired position.
-- The shortest available allowance drives the percentage. When both windows are exhausted the later deadline controls eligibility. A full window without a deadline is rechecked and its last observation holds for up to one hour.
+- The status bar shows the next account’s remaining five-hour and weekly allowances in that order, for example **GPT 4/4 · → #1 · 25%/84%**. When only one window is available, the chip shows that percentage. Hover for window labels. The model picker and low-quota warning use the smaller remaining allowance. When both windows are exhausted the later deadline controls eligibility. A full window without a deadline is rechecked and its last observation holds for up to one hour.
 - Automatic redemption defaults to off. When enabled, the plugin requires a Hermes HTTP 429 event identifying the session, request, shared `openai-codex` provider and default model. The shared pool must be the default provider. Opening a session, viewing settings and checking quota only refresh data.
 - Before spending one credit in priority order, the owning profile checks every account again. Parked, disconnected, unverified or cooling accounts suspend automation. If all accounts are exhausted and a credit is available, Desktop can suggest **Redeem Reset** for manual confirmation.
 - An uncertain result blocks another redemption pending verification. The plugin checks later quota observations against the reset time and exhausted windows. Refresh quota to retry a failed check or replace a damaged cache record.
-- The local history records timestamps, slot numbers and availability changes. Open **Plugin diagnostics** for the backend and Desktop versions, catalog source, default provider and last usage check.
+- The 50-event local history records timestamps, slot numbers, availability changes and ping results. Open **Plugin diagnostics** for the backend and Desktop versions, catalog source, default provider and last usage check.
 
 ## Usage
 
-- **Desktop UI:** Open **Settings -> Plugins -> Codex Multi-Account** (or click the `Codex` chip on the bottom-right status bar).
+- **Desktop UI:** Open **Settings -> Plugins -> Codex Multi-Account** (or click the `GPT` chip on the bottom-right status bar).
 - **CLI:**
   ```powershell
   hermes codex-pool status --refresh
   hermes codex-pool login
   hermes codex-pool login --browser --label work-pro
+  hermes codex-pool login --device --label work-pro
   hermes codex-pool import-json <path.json> [--label <name>]
   hermes codex-pool balance
   hermes codex-pool reset 1 <model>
@@ -56,7 +70,7 @@ Requires Hermes Agent **1.0.1 or later** for credential updates that preserve th
   ```
 - **Chat Slash Command:**
   - `/codex-pool status [--refresh]`
-  - `/codex-pool login [--browser] [--label <name>]`
+  - `/codex-pool login [--browser|--device] [--label <name>] [--reauth <target>]`
   - `/codex-pool import-json <path.json> [--label <name>]`
   - `/codex-pool balance`
   - `/codex-pool use <id|label|#>`

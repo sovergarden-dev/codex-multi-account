@@ -1,0 +1,566 @@
+"""Opt-in Gateway probes for idle Codex windows, scoped to a single pool credential."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import sys
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from contextvars import copy_context
+from datetime import datetime
+
+import httpx
+from agent.credential_pool import STATUS_DEAD, borrowed_pool_root, load_pool, model_cooldown_until
+from agent.secret_scope import (
+    build_profile_secret_scope, current_secret_scope, is_multiplex_active, reset_secret_scope, set_secret_scope,
+)
+from hermes_constants import get_hermes_home
+
+from . import CODEX_DEFAULT_BASE_URL, CODEX_PROVIDER_ID, SHARED_RUNTIME, service
+from . import ping_schedule
+from .ping_schedule import WINDOW
+from .availability import account_status, inspect_quota, locked_pool, timestamp
+from .jwt_meta import codex_headers_for_token, extract_account_identity
+
+SAMPLE = 60
+RETRY = 15 * 60
+_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+logger = logging.getLogger(__name__)
+
+
+def _owner(entry):
+    if not entry:
+        return None
+    identity = extract_account_identity(entry.runtime_api_key)
+    if not identity.chatgpt_account_id or not identity.subject:
+        return None
+    home = os.path.normcase(str(get_hermes_home().resolve()))
+    return hashlib.sha256(f"{home}\0{identity.principal_key}".encode()).hexdigest()
+
+
+def read_configs(raw):
+    valid = {}
+    for key, cfg in raw.items():
+        if not isinstance(cfg, dict) or cfg.get("mode") not in ("off", "reset", "schedule"):
+            continue
+        if cfg["mode"] == "schedule" and not ping_schedule.valid(cfg.get("schedule")):
+            continue
+        if not all(isinstance(cfg.get(k), str) and cfg[k] for k in ("owner", "revision")):
+            continue
+        model = cfg.get("model", "")
+        if not isinstance(model, str) or (cfg["mode"] != "off" and (cfg.get("consent") is not True or not _MODEL.fullmatch(model))):
+            continue
+        times = ("armed", "last", "next", "sample", "deadline", "last_slot", "slot")
+        if any(type(cfg[k]) not in (int, float) or not timestamp(cfg[k]) for k in times if k in cfg):
+            continue
+        if cfg.get("verify") and not cfg.get("last"):
+            continue
+        if cfg.get("sample") and not {"deadline", "requests", "next"} <= cfg.keys():
+            continue
+        if not cfg.get("armed") or type(cfg.get("count", 0)) is not int or cfg.get("count", 0) < 0:
+            continue
+        if not all(isinstance(cfg.get(k, ""), str) for k in ("reason", "result", "day")):
+            continue
+        valid[key] = cfg
+    return valid
+
+
+def prune(entries, state):
+    configs = state["auto_ping"]
+    changed = False
+    for entry in entries:
+        if entry.id in configs and configs[entry.id]["owner"] != _owner(entry):
+            del configs[entry.id]
+            state["quota_cache"].pop(entry.id, None)
+            changed = True
+    return changed
+
+
+def rearm(cfg):
+    if cfg is None:
+        return
+    for key in ("sample", "deadline", "requests", "next", "reason", "verify", "slot"):
+        cfg.pop(key, None)
+    cfg.update(revision=uuid.uuid4().hex, armed=time.time())
+    if cfg["mode"] == "schedule":
+        _queue_slot(cfg, cfg["armed"])
+    elif cfg["mode"] == "reset":
+        cfg["next"] = max(cfg["armed"], cfg.get("last", 0) + WINDOW)
+
+
+def _queue_slot(cfg, now, *, skip=False):
+    if skip:
+        cfg["last_slot"] = max(cfg.get("last_slot", 0), cfg.get("slot", 0))
+    slot = ping_schedule.target(cfg, now)
+    _wait(cfg, cfg.get("reason", "scheduled"), slot - ping_schedule.PREFLIGHT)
+    cfg["slot"] = slot
+
+
+def pause(paused):
+    with locked_pool():
+        state = service.load_plugin_state()
+        if state["pings_paused"] == paused:
+            return {"ok": True}
+        state["pings_paused"] = paused
+        for cfg in state["auto_ping"].values():
+            rearm(cfg)
+        service.save_plugin_state(state)
+    service.notify_state_updated("auto_ping")
+    return {"ok": True}
+
+
+def pool_info(state, *, exclude=None):
+    configs = [cfg for key, cfg in state["auto_ping"].items() if key != exclude and cfg["mode"] != "off"]
+    maximum = sum(cfg["schedule"]["count"] if cfg["mode"] == "schedule" else 5 for cfg in configs)
+    return {"paused": state["pings_paused"], "configured": len(configs), "daily_max": maximum}
+
+
+def preview(key, schedule):
+    if not ping_schedule.valid(schedule):
+        return {"ok": False, "error": "schedule"}
+    maximum = pool_info(service.load_plugin_state(), exclude=key)["daily_max"]
+    return {"ok": True, "data": {
+        "times": ping_schedule.upcoming(schedule, time.time()),
+        "daily_max": maximum + schedule["count"],
+    }}
+
+
+def _today(cfg, now):
+    return cfg.get("count", 0) if cfg.get("day") == datetime.fromtimestamp(now).date().isoformat() else 0
+
+
+def describe(state, entry, now):
+    cfg = state["auto_ping"].get(entry.id, {})
+    public = {k: cfg[k] for k in ("model", "last", "next", "reason", "result", "confirmed", "schedule", "slot") if k in cfg}
+    public.update(mode=cfg.get("mode", "off"), today=_today(cfg, now))
+    if public["mode"] != "off":
+        reason = "paused" if state["pings_paused"] else _blocked(entry, state, now, cfg["model"])
+        if reason:
+            public.update(reason=reason, next=None)
+    return public
+
+
+def _entry(pool, key):
+    return next((e for e in pool.entries() if e.id == key), None)
+
+
+def _blocked(entry, state, now, model=None):
+    from .oauth_flow import OAUTH_MANAGER
+
+    if borrowed_pool_root(CODEX_PROVIDER_ID) is not None:
+        return "borrowed"
+    if not _owner(entry) or entry.last_status == STATUS_DEAD:
+        return "reconnect"
+    if service.is_entry_parked(entry, set(state["parked_ids"])):
+        return "parked"
+    if (entry.runtime_base_url or CODEX_DEFAULT_BASE_URL).rstrip("/") != CODEX_DEFAULT_BASE_URL:
+        return "endpoint"
+    if OAUTH_MANAGER.active_sessions():
+        return "login"
+    if service._redemption_pending(state, now):
+        return "reset_pending"
+    if model and model_cooldown_until(entry, model):
+        return "restricted"
+    status, _, _ = account_status(entry, set(), now, cached_q=state["quota_cache"].get(entry.id))
+    if status == "exhausted" or state["runtime_until"].get(entry.id, 0) > now:
+        return "cooldown"
+    return None
+
+
+def _prepared_token(pool, entry):
+    owner = _owner(entry)
+    current, token = service._prepare_entry_token(pool, entry)
+    if current.id != entry.id or _owner(current) != owner or extract_account_identity(token).is_expiring(30):
+        return None
+    return token
+
+
+def live_models(token):
+    from .virtual_providers import _fetch_live_codex_models
+
+    return _fetch_live_codex_models(token, CODEX_DEFAULT_BASE_URL, verified_only=True) or []
+
+
+def catalog(key):
+    pool = load_pool(CODEX_PROVIDER_ID)
+    entry = _entry(pool, key)
+    reason = _blocked(entry, service.load_plugin_state(), time.time())
+    if reason:
+        return {"ok": False, "error": reason}
+    token = _prepared_token(pool, entry)
+    current = _entry(load_pool(CODEX_PROVIDER_ID), key)
+    reason = _blocked(current, service.load_plugin_state(), time.time())
+    if reason or not token or current.runtime_api_key != token:
+        return {"ok": False, "error": reason or "reconnect"}
+    models = [m for m in live_models(token) if _MODEL.fullmatch(m) and not model_cooldown_until(entry, m)]
+    if not models:
+        return {"ok": False, "error": "catalog"}
+    return {"ok": True, "data": {"models": models}}
+
+
+def configure(key, *, mode, model="", consent=False, schedule=None):
+    if mode == "schedule":
+        if not ping_schedule.valid(schedule):
+            return {"ok": False, "error": "schedule"}
+    elif mode not in ("off", "reset") or schedule is not None:
+        return {"ok": False, "error": "mode"}
+    expected = _owner(_entry(load_pool(CODEX_PROVIDER_ID), key))
+    if mode != "off":
+        if consent is not True or not _MODEL.fullmatch(model):
+            return {"ok": False, "error": "consent"}
+        catalog_result = catalog(key)
+        if not catalog_result["ok"]:
+            return catalog_result
+        if model not in catalog_result["data"]["models"]:
+            return {"ok": False, "error": "catalog"}
+    with locked_pool():
+        state = service.load_plugin_state()
+        entries = load_pool(CODEX_PROVIDER_ID).entries()
+        prune(entries, state)
+        entry = next((e for e in entries if e.id == key), None)
+        if not expected or _owner(entry) != expected:
+            return {"ok": False, "error": "reconnect"}
+        if mode != "off":
+            reason = _blocked(entry, state, time.time(), model)
+            if reason:
+                return {"ok": False, "error": reason}
+        cfg = state["auto_ping"].setdefault(key, {"owner": expected})
+        cfg.update(mode=mode, model=model if mode != "off" else "", consent=mode != "off")
+        if schedule:
+            cfg["schedule"] = schedule
+        else:
+            cfg.pop("schedule", None)
+        rearm(cfg)
+        service.save_plugin_state(state)
+    service.notify_state_updated("auto_ping")
+    return {"ok": True}
+
+
+def stream_result(lines):
+    completed = False
+    for line in lines:
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            break
+        try:
+            event = json.loads(payload)
+        except ValueError:
+            return "unknown"
+        if not isinstance(event, dict):
+            return "unknown"
+        kind = event.get("type")
+        if event.get("error") or kind in ("error", "response.failed", "response.incomplete", "response.cancelled"):
+            return "failed"
+        if kind == "response.completed":
+            response = event.get("response")
+            if not isinstance(response, dict) or response.get("status") != "completed" or response.get("error"):
+                return "unknown"
+            completed = True
+    return "answered" if completed else "unknown"
+
+
+def send_ping(token, model):
+    headers = {
+        "Authorization": f"Bearer {token}", "Accept": "text/event-stream",
+        **codex_headers_for_token(token),
+    }
+    body = {
+        "model": model, "store": False, "stream": True, "instructions": "Reply with OK.",
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+    }
+    with httpx.Client(timeout=20, follow_redirects=False) as client:
+        with client.stream("POST", f"{CODEX_DEFAULT_BASE_URL}/responses", headers=headers, json=body) as response:
+            if response.status_code == 429:
+                return "limited"
+            if response.status_code != 200:
+                return "failed"
+            return stream_result(response.iter_lines())
+
+
+def _wait(cfg, reason, until):
+    for name in ("sample", "deadline", "requests"):
+        cfg.pop(name, None)
+    cfg.update(reason=reason, next=until)
+
+
+def _observe(entry, cfg, quota, now):
+    fetched = quota.get("fetched_at", 0)
+    deadline = timestamp(quota.get("session_reset_at"))
+    weekly = timestamp(quota.get("weekly_reset_at"))
+    if (
+        quota.get("session_applicable") is not True or quota.get("weekly_applicable") is not True
+        or not deadline or not weekly or fetched < cfg["armed"]
+        or quota.get("session_used_pct") is None or quota.get("weekly_used_pct") is None
+        or inspect_quota(quota, now, SAMPLE)["uncertain"] or fetched <= quota.get("invalidated_at", 0)
+    ):
+        _wait(cfg, "quota", now + RETRY)
+    elif quota["weekly_used_pct"] >= 100:
+        _wait(cfg, "weekly", weekly)
+    elif quota["session_used_pct"] or abs(deadline - fetched - WINDOW) > 30:
+        _wait(cfg, "active", deadline)
+    elif "sample" not in cfg or fetched - cfg["sample"] > 3 * SAMPLE or entry.request_count != cfg.get("requests"):
+        cfg.update(sample=fetched, deadline=deadline, requests=entry.request_count, reason="baseline", next=fetched + SAMPLE)
+    elif fetched - cfg["sample"] < 30 or deadline - cfg.get("deadline", deadline) < 30:
+        _wait(cfg, "active", min(deadline, now + RETRY))
+    else:
+        return True
+    return False
+
+
+def _snapshot(key, revision):
+    state = service.load_plugin_state()
+    cfg = state["auto_ping"].get(key)
+    if state["pings_paused"] or not cfg or cfg["revision"] != revision or cfg["mode"] == "off":
+        return None
+    pool = load_pool(CODEX_PROVIDER_ID)
+    entry = _entry(pool, key)
+    if _owner(entry) != cfg["owner"]:
+        return None
+    return state, cfg, pool, entry
+
+
+def _record(state, key, kind):
+    ids = [entry.id for entry in load_pool(CODEX_PROVIDER_ID).entries()]
+    if key in ids:
+        service._record_event(state, "ping_" + kind, ids.index(key) + 1)
+
+
+def _matches_attempt(cfg, entry, quota):
+    sent = cfg.get("last")
+    deadline = timestamp(quota.get("session_reset_at"))
+    return bool(
+        sent and cfg.get("result") == "answered" and not cfg.get("confirmed")
+        and entry.request_count == cfg.get("sent_requests") and cfg["owner"] == _owner(entry)
+        and quota.get("session_applicable") is True and quota.get("session_used_pct") is not None
+        and not quota.get("last_error") and quota.get("invalidated_at", 0) < sent
+        and quota.get("started_at", 0) > sent and sent < quota.get("fetched_at", 0) <= time.time()
+        and deadline and deadline > time.time() and abs(deadline - sent - WINDOW) <= 30
+    )
+
+
+def confirm_from_usage(state, entry, previous, quota):
+    cfg = state["auto_ping"].get(entry.id)
+    if not cfg or not _matches_attempt(cfg, entry, quota):
+        return
+    # Tiny requests can still show 0% used. Idle deadlines slide with time, active ones stay fixed.
+    if quota["session_used_pct"] == 0 and not (
+        _matches_attempt(cfg, entry, previous)
+        and quota["fetched_at"] - previous["fetched_at"] >= 30
+        and abs(timestamp(quota["session_reset_at"]) - timestamp(previous["session_reset_at"])) <= 2
+    ):
+        return
+    cfg["confirmed"] = True
+    _record(state, entry.id, "confirmed")
+
+
+def _check(key, revision, running):
+    snap = _snapshot(key, revision)
+    if not snap:
+        return
+    state, cfg, pool, entry = snap
+    now = time.time()
+    if cfg.get("next", 0) > now:
+        return
+    if cfg["mode"] == "schedule" and not cfg.get("verify"):
+        slot = ping_schedule.target(cfg, now)
+        if cfg.get("slot") != slot or now < slot - ping_schedule.PREFLIGHT:
+            with locked_pool():
+                latest = _snapshot(key, revision)
+                if latest:
+                    _queue_slot(latest[1], now)
+                    service.save_plugin_state(latest[0])
+            return
+    reason = _blocked(entry, state, now, cfg["model"])
+    if reason in ("parked", "borrowed") or not running():
+        return
+    token = None if reason else _prepared_token(pool, entry)
+    if token and running():
+        fresh = _snapshot(key, revision)
+        if not fresh or fresh[3].runtime_api_key != token or _blocked(fresh[3], fresh[0], time.time(), cfg["model"]):
+            return
+        quota = fresh[0]["quota_cache"].get(key, {})
+        if quota.get("fetched_at", 0) < max(now - 15, cfg["armed"], cfg.get("sample", 0) + 30):
+            service.refresh_quotas(entry_id=key, force=True)
+    with locked_pool():
+        snap = _snapshot(key, revision)
+        if not snap or not running():
+            return
+        state, cfg, _, entry = snap
+        now = time.time()
+        if cfg.get("next", 0) > now:
+            return
+        quota = state["quota_cache"].get(key, {})
+        reason = reason or _blocked(entry, state, now, cfg["model"])
+        scheduled = cfg["mode"] == "schedule"
+        if scheduled and not cfg.get("verify") and cfg.get("slot") != ping_schedule.target(cfg, now):
+            _queue_slot(cfg, now)
+            service.save_plugin_state(state)
+            return
+        if reason or not token or entry.runtime_api_key != token:
+            _wait(cfg, reason or "reconnect", now + RETRY)
+        elif cfg.get("verify"):
+            if cfg.pop("verify") is True and _matches_attempt(cfg, entry, quota) and quota["session_used_pct"] == 0:
+                cfg.update(verify="second", next=now + SAMPLE)
+                service.save_plugin_state(state)
+                return
+            _wait(cfg, "interval", cfg["last"] + WINDOW)
+        elif not scheduled and now < cfg.get("last", 0) + WINDOW:
+            _wait(cfg, "interval", cfg["last"] + WINDOW)
+        elif _observe(entry, cfg, quota, now):
+            if scheduled:
+                earliest = max(cfg["slot"], cfg.get("last", 0) + WINDOW)
+                if now < earliest:
+                    cfg["next"] = earliest
+                    service.save_plugin_state(state)
+                    return
+                cfg["last_slot"] = cfg["slot"]
+            cfg.update(last=now, result="unknown", confirmed=False, verify=True, sent_requests=entry.request_count,
+                       count=_today(cfg, now) + 1, day=datetime.fromtimestamp(now).date().isoformat())
+            _wait(cfg, "checking", now + SAMPLE)
+            _record(state, key, "attempt")
+            service.save_plugin_state(state)
+            return token, cfg["model"], now, quota
+        if scheduled:
+            if cfg.get("sample"):
+                cfg["next"] = max(cfg["slot"], cfg["sample"] + 30, cfg.get("last", 0) + WINDOW)
+            elif cfg.get("reason") == "active" and now < cfg["next"] <= cfg["slot"] + 15:
+                cfg["next"] = max(cfg["slot"], cfg["next"] + 1)
+            else:
+                _queue_slot(cfg, now, skip=True)
+        service.save_plugin_state(state)
+    return None
+
+
+def _dispatch(key, revision, token, model, claim, quota, running):
+    snap = _snapshot(key, revision)
+    if not snap:
+        return
+    state, cfg, _, entry = snap
+    if (
+        cfg.get("last") != claim or entry.request_count != cfg["sent_requests"]
+        or entry.runtime_api_key != token or _blocked(entry, state, time.time(), model)
+        or quota != state["quota_cache"].get(key) or inspect_quota(quota, time.time(), SAMPLE)["uncertain"]
+        or (cfg["mode"] == "schedule" and not ping_schedule.in_slot(cfg, time.time())) or not running()
+    ):
+        return
+    try:
+        result = send_ping(token, model)
+    except (OSError, httpx.HTTPError, ValueError):
+        result = "unknown"
+    with locked_pool():
+        state = service.load_plugin_state()
+        current = state["auto_ping"].get(key)
+        if current and current["owner"] == cfg["owner"] and current.get("last") == claim:
+            current["result"] = result
+            _record(state, key, result)
+            service.save_plugin_state(state)
+    service.notify_state_updated("auto_ping")
+
+
+@contextmanager
+def _leader():
+    with service._state_file_path().with_name("auto-ping.lock").open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        yield True
+
+
+@contextmanager
+def _worker_profile():
+    # Gateway startup can register the worker before the first profile-bound turn.
+    if not is_multiplex_active() or current_secret_scope() is not None:
+        yield
+        return
+    home = get_hermes_home()
+    binding = set_secret_scope(build_profile_secret_scope(home), profile_home=str(home))
+    try:
+        yield
+    finally:
+        reset_secret_scope(binding)
+
+
+def tick(running=lambda: True):
+    state = service.load_plugin_state()
+    if state["pings_paused"]:
+        return
+    due = [(k, c["revision"]) for k, c in state["auto_ping"].items()
+           if c["mode"] != "off" and k not in state["parked_ids"] and c.get("next", 0) <= time.time()]
+    if not due or not running():
+        return
+    with _worker_profile(), _leader() as elected:
+        if not elected or borrowed_pool_root(CODEX_PROVIDER_ID) is not None:
+            return
+        for key, revision in due:
+            if not running():
+                return
+            claim = _check(key, revision, running)
+            if claim:
+                _dispatch(key, revision, *claim, running)
+
+
+def gateway_process(*, startup=False):
+    from gateway.status import get_running_pid, read_runtime_status
+
+    status = read_runtime_status() or {}
+    if status.get("pid") == os.getpid() and status.get("gateway_state") == "running":
+        return get_running_pid(cleanup_stale=False) == os.getpid()
+    return startup and (
+        (status.get("pid") == os.getpid() and status.get("gateway_state") == "starting")
+        or ("gateway" in sys.argv and "run" in sys.argv)
+    )
+
+
+def start_worker(ctx):
+    if not hasattr(ctx, "on_unload") or not gateway_process(startup=True):
+        return None
+    home = get_hermes_home()
+    if borrowed_pool_root(CODEX_PROVIDER_ID) is not None:
+        return None
+    workers = SHARED_RUNTIME.ping_workers
+    stop = threading.Event()
+
+    def running():
+        return not stop.is_set() and get_hermes_home() == home and gateway_process()
+
+    def run():
+        while not stop.is_set():
+            try:
+                if running():
+                    tick(running)
+            except Exception as exc:
+                logger.warning("Auto-ping check failed (%s)", type(exc).__name__)
+            stop.wait(15)
+
+    def unload():
+        stop.set()
+        with SHARED_RUNTIME.state_lock:
+            if workers.get(home) is worker:
+                workers.pop(home)
+
+    with SHARED_RUNTIME.state_lock:
+        if home in workers:
+            return workers[home]
+        worker = threading.Thread(target=copy_context().run, args=(run,), name="codex-auto-ping", daemon=True)
+        ctx.on_unload(unload)
+        worker.start()
+        workers[home] = worker
+        return worker

@@ -47,11 +47,13 @@ def format_pool_status_text(overview: dict[str, Any]) -> str:
         else ""
     )
     lines = [
-        f"Codex Multi-Account Pool ({summary['eligible']}/{summary['total']} ready · strategy={overview['strategy']} · virtual_seats={'on' if settings['expose_account_providers'] else 'off'}{chat_part})"
+        f"Codex Multi-Account Pool ({summary['eligible']}/{summary['enabled']} ready · {summary['total']} saved · strategy={overview['strategy']} · virtual_seats={'on' if settings['expose_account_providers'] else 'off'}{chat_part})"
     ]
     expected = summary.get("next_slot")
     if expected:
         lines.append(f"  Next priority for {summary['model']}: #{expected} {summary['next_account_label']}")
+    if overview.get("reset_blocked") == "parked":
+        lines.append("  Auto Reset paused while an account is off.")
     if overview.get("reset_pending"):
         lines.append("  Reset pending. Check quota before redeeming again.")
     accounts = overview["accounts"]
@@ -65,7 +67,7 @@ def format_pool_status_text(overview: dict[str, Any]) -> str:
         email_part = f" <{acc['email']}>" if acc["email"] else ""
         seat_part = f" -> provider:{acc['virtual_provider_id']}" if acc["virtual_provider_id"] else ""
         status_label = acc["status"].upper()
-        if acc.get("model_blocked"):
+        if acc["status"] == "ok" and acc.get("model_blocked"):
             status_label = f"RESTRICTED ({summary['model']})"
         elif q.get("uncertain") and acc["status"] == "ok":
             status_label = "QUOTA UNKNOWN"
@@ -79,13 +81,18 @@ def format_pool_status_text(overview: dict[str, Any]) -> str:
         elif acc["status"] == "exhausted" and acc["cooldown_remaining_seconds"]:
             mins = max(1, acc["cooldown_remaining_seconds"] // 60)
             status_label = f"COOLDOWN ({mins}m)"
+        session = "N/A" if q.get("session_applicable") is False else _format_pct(q.get("session_used_pct"))
+        weekly = "N/A" if q.get("weekly_applicable") is False else _format_pct(q.get("weekly_used_pct"))
         banked = int(q.get("banked_resets") or 0)
         banked_part = f" · resets_banked:{banked}" if banked > 0 else ""
         lines.append(
             f"  #{acc['index']} {acc['label']}{plan_part}{email_part} · {status_label} · "
-            f"5h:{_format_pct(q.get('session_used_pct'))} 7d:{_format_pct(q.get('weekly_used_pct'))}{banked_part} · "
+            f"5h:{session} 7d:{weekly}{banked_part} · "
             f"reqs:{acc['request_count']} (id:{acc['id']}){seat_part}"
         )
+        ping = acc.get("auto_ping", {})
+        if ping.get("mode", "off") != "off":
+            lines.append(f"    Auto-ping · {ping['mode']} · {ping['model']} · {ping.get('reason', 'waiting')} · attempts today {ping['today']}")
         for limit in acc.get("model_cooldowns", []):
             until = datetime.fromtimestamp(limit["until"]).astimezone().isoformat(timespec="minutes")
             detail = "plan restriction" if limit["kind"] == "entitlement" else f"until {until}"
@@ -143,7 +150,7 @@ def execute_pool_command_tokens(tokens: list[str], *, interactive_cli: bool = Fa
     if action in {"login", "add"}:
         flow, label, target_entry_id, parse_err = _parse_login_flags(rest)
         if parse_err:
-            return f"Error: {parse_err}\nUsage: hermes codex-pool login [--browser] [--label <name>] [--reauth <target>]"
+            return f"Error: {parse_err}\nUsage: hermes codex-pool login [--browser|--device] [--label <name>] [--reauth <target>]"
         started = OAUTH_MANAGER.start_session(
             flow=flow,
             label=label,
@@ -151,6 +158,9 @@ def execute_pool_command_tokens(tokens: list[str], *, interactive_cli: bool = Fa
             on_complete=complete_oauth_login,
         )
         if not started["ok"]:
+            if (started.get("data") or {}).get("callback_error"):
+                command = "hermes codex-pool" if interactive_cli else "/codex-pool"
+                return f"Error: {started['error']} For Device Code, replace --browser with --device in {command} login and keep your other options."
             return f"Error: {started['error']}"
         sess = started["data"]
         if not interactive_cli:
@@ -174,8 +184,6 @@ def execute_pool_command_tokens(tokens: list[str], *, interactive_cli: bool = Fa
             except Exception:
                 pass
         else:
-            if sess.get("port_busy_fallback"):
-                print("Note: localhost:1455 was busy, switched automatically to Device Code sign-in.\n")
             print("Connect ChatGPT / Codex subscription to Hermes pool:")
             print(f"  1. Open URL (Incognito recommended for Account #2+): {sess['verification_url']}")
             print(f"  2. Enter one-time code: {sess['user_code']}\n")
@@ -342,7 +350,7 @@ def execute_pool_command_tokens(tokens: list[str], *, interactive_cli: bool = Fa
     return (
         "Codex Multi-Account commands:\n"
         "  /codex-pool status [--refresh]\n"
-        "  /codex-pool login [--browser] [--label <name>] [--reauth <target>]\n"
+        "  /codex-pool login [--browser|--device] [--label <name>] [--reauth <target>]\n"
         "  /codex-pool import-json <file.json> [--label <name>] [--reauth <target>]\n"
         "  /codex-pool refresh [id|label|#]\n"
         "  /codex-pool balance\n"
@@ -374,7 +382,7 @@ def setup_cli_subparser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "tokens",
         nargs=argparse.REMAINDER,
-        help="Subcommand: status [--refresh] | login [--browser] [--label <name>] | import-json <file.json> [--label <name>] | refresh [target] | balance | use <target> | move <target> <slot> | activate [provider] [model] | park <target> | unpark <target> | reset [target] [model] | redeem-reset <target> [--force] | rename <target> <label> | remove <target> | strategy <name> | providers <on|off>",
+        help="Subcommand: status [--refresh] | login [--browser|--device] [--label <name>] | import-json <file.json> [--label <name>] | refresh [target] | balance | use <target> | move <target> <slot> | activate [provider] [model] | park <target> | unpark <target> | reset [target] [model] | redeem-reset <target> [--force] | rename <target> <label> | remove <target> | strategy <name> | providers <on|off>",
     )
 
 

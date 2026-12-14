@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 from agent.account_usage import AccountUsageSnapshot, fetch_account_usage
-from agent.credential_pool import STATUS_DEAD, PooledCredential, load_pool
+from agent.credential_pool import STATUS_DEAD, PooledCredential, load_pool, read_credential_pool
 from hermes_constants import get_hermes_home
 from providers import get_provider_profile, register_provider
 from providers.base import ProviderProfile
@@ -156,7 +156,7 @@ def resolve_available_codex_models() -> list[str]:
     return model_catalog()[0]
 
 
-def _fetch_live_codex_models(token: str, base_url: str) -> list[str] | None:
+def _fetch_live_codex_models(token: str, base_url: str, *, verified_only: bool = False) -> list[str] | None:
     clean_base = (base_url or CODEX_DEFAULT_BASE_URL).rstrip("/")
     headers = {
         "Authorization": f"Bearer {token}",
@@ -173,7 +173,7 @@ def _fetch_live_codex_models(token: str, base_url: str) -> list[str] | None:
                 payload = resp.json() if resp.content else {}
                 slugs = _ranked_visible_slugs(payload.get("models") if isinstance(payload, dict) else [])
                 if slugs:
-                    return _finalize_model_list(slugs)
+                    return slugs if verified_only else _finalize_model_list(slugs)
     except Exception:
         return None
     return None
@@ -185,13 +185,15 @@ class CodexSeatProfile(ProviderProfile):
 
     entry_id: str = field(default="", kw_only=True)
     seat_enabled: bool = field(default=True, kw_only=True)
+    profile_home: Path = field(default_factory=get_hermes_home, kw_only=True)
+    principal: str = field(default="", kw_only=True, repr=False)
 
     def _resolve_live_entry(self, *, force_refresh: bool = False) -> PooledCredential | None:
-        if not self.seat_enabled or not self.entry_id:
+        if not self.listed() or not self.entry_id:
             return None
         pool = load_pool(CODEX_PROVIDER_ID)
         entry = next((e for e in pool.entries() if e.id == self.entry_id), None)
-        if entry is None:
+        if entry is None or extract_account_identity(entry.access_token).principal_key != self.principal:
             return None
         state = load_plugin_state()
         if state["seat_slugs"].get(entry.id) != self.name:
@@ -212,7 +214,7 @@ class CodexSeatProfile(ProviderProfile):
         return entry
 
     def listed(self) -> bool:
-        return bool(self.seat_enabled and not self.hidden)
+        return self.seat_enabled and not self.hidden and self.profile_home == get_hermes_home()
 
     def api_mode_for_model(self, model: str, *, api_key: str | None = None) -> str | None:
         del model, api_key
@@ -247,8 +249,6 @@ class CodexSeatProfile(ProviderProfile):
 
     def prepare_pool_entry(self, entry: Any, api_key: str) -> str:
         del entry
-        if api_key and not api_key.startswith(POINTER_PREFIX):
-            return api_key
         resolved = self.resolve_api_key_secret()
         return resolved[0] if resolved is not None else ""
 
@@ -304,6 +304,8 @@ class CodexSeatProfile(ProviderProfile):
         explicit_base: str | None = None,
     ) -> list[str]:
         now = time.time()
+        if not self.listed():
+            return []
         cache_key = (get_hermes_home(), self.entry_id)
         cached = _CATALOG_CACHE.get(cache_key)
         if not force_refresh and cached is not None and (now - cached[0]) < CATALOG_TTL_SECONDS:
@@ -329,11 +331,11 @@ class CodexSeatProfile(ProviderProfile):
         base_url: str | None = None,
         api_key: str | None = None,
     ) -> AccountUsageSnapshot | None:
-        token = (api_key or "").strip()
-        if not token or token.startswith(POINTER_PREFIX):
-            resolved = self.resolve_api_key_secret()
-            token = resolved[0] if resolved else ""
-        if not token:
+        resolved = self.resolve_api_key_secret()
+        if not resolved:
+            return None
+        token = resolved[0]
+        if api_key and not api_key.startswith(POINTER_PREFIX) and api_key != token:
             return None
         identity = extract_account_identity(token)
         identity_id = f"codex:{identity.principal_key}" if identity.principal_key else None
@@ -365,8 +367,8 @@ def _disable_seat_profile(seat_provider_id: str) -> None:
         existing = get_provider_profile(seat_provider_id)
     except Exception:
         existing = None
-    _clear_pointer_rows(seat_provider_id)
-    if isinstance(existing, CodexSeatProfile) and (existing.seat_enabled or not existing.hidden):
+    if isinstance(existing, CodexSeatProfile) and existing.profile_home == get_hermes_home() and (existing.seat_enabled or not existing.hidden):
+        existing.invalidate_catalog_cache()
         existing.seat_enabled = False
         existing.hidden = True
         register_provider(existing)
@@ -395,6 +397,11 @@ def sync_virtual_providers() -> list[str]:
         home = get_hermes_home()
         known_seats = SHARED_RUNTIME.active_seats.get(home, set(state["registered_seat_ids"]) | set(state["retired_seat_ids"]))
         now = time.time()
+
+        rows = read_credential_pool()
+        for seat_id in known_seats | set(state["registered_seat_ids"]) | set(state["retired_seat_ids"]):
+            if any(isinstance(row, dict) and row.get("source") == POINTER_SOURCE for row in rows.get(seat_id) or []):
+                _clear_pointer_rows(seat_id)
 
         if not expose_enabled or not entries:
             for seat_id in known_seats:
@@ -430,11 +437,26 @@ def sync_virtual_providers() -> list[str]:
             plan_suffix = f" ({identity.plan_display})" if identity.plan_display else ""
             email_note = f" - {identity.email}" if identity.email else ""
 
+            name = f"Codex · {display_label}{plan_suffix}"
+            description = f"Pinned ChatGPT Codex seat '{display_label}'{email_note}"
+            existing = get_provider_profile(seat_id)
+            if isinstance(existing, CodexSeatProfile):
+                if (
+                    existing.listed() and existing.entry_id == entry.id and existing.principal == identity.principal_key
+                    and existing.display_name == name and existing.description == description
+                    and existing.static_models == curated_models and existing.fallback_models == curated_models
+                ):
+                    active_seats.append(seat_id)
+                    continue
+                if existing.profile_home == home:
+                    existing.seat_enabled = False
+                    existing.invalidate_catalog_cache()
             profile = CodexSeatProfile(
                 name=seat_id,
                 api_mode="codex_responses",
-                display_name=f"Codex · {display_label}{plan_suffix}",
-                description=f"Pinned ChatGPT Codex seat '{display_label}'{email_note}",
+                display_name=name,
+                description=description,
+                principal=identity.principal_key,
                 hidden=False,
                 env_vars=(build_seat_env_var(seat_id),),
                 base_url="",
@@ -455,7 +477,6 @@ def sync_virtual_providers() -> list[str]:
                 seat_enabled=True,
             )
             profile.picker_catalog = profile._catalog_for_picker
-            _clear_pointer_rows(seat_id)
             register_provider(profile)
             active_seats.append(seat_id)
 
@@ -476,7 +497,8 @@ def deactivate_virtual_providers_in_memory() -> None:
         for seat_id in known_seats:
             try:
                 existing = get_provider_profile(seat_id)
-                if isinstance(existing, CodexSeatProfile):
+                if isinstance(existing, CodexSeatProfile) and existing.profile_home == get_hermes_home():
+                    existing.invalidate_catalog_cache()
                     existing.seat_enabled = False
                     existing.hidden = True
             except Exception:

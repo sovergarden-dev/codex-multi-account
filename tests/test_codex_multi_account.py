@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import importlib
@@ -164,6 +165,50 @@ class CodexMultiAccountSuite(unittest.TestCase):
         renamed = next(a for a in after_rename["accounts"] if a["id"] == id1)
         self.assertEqual(renamed["label"], "Nguyễn Công Việc")
         self.assertEqual(renamed["virtual_provider_id"], "codex-device-code")
+
+    def test_browser_bind_errors_never_request_device_codes(self) -> None:
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        spec = importlib.util.spec_from_file_location("browser_test_api", REPO_ROOT / "dashboard" / "plugin_api.py")
+        api = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = api
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(api)
+        app = FastAPI()
+        app.include_router(api.router)
+        denied = PermissionError(errno.EACCES, "private error")
+        denied.winerror = 10013
+        cases = [
+            (denied, "access_denied", 10013, "denied"),
+            (OSError(errno.EADDRINUSE, "private error"), "address_in_use", errno.EADDRINUSE, "in use"),
+            (OSError(errno.EADDRNOTAVAIL, "private error"), "unavailable", errno.EADDRNOTAVAIL, "unavailable"),
+        ]
+        with (
+            TestClient(app) as client,
+            patch.object(oauth_flow, "_request_device_code", return_value={"ok": False, "error": "unexpected fallback"}) as device,
+        ):
+            for failure, reason, code, message in cases:
+                with self.subTest(reason=reason), patch.object(oauth_flow, "_bind_loopback_server", side_effect=failure):
+                    response = client.post("/oauth/start", json={"flow": "browser", "label": "work"})
+                    device.assert_not_called()
+                    self.assertEqual(response.status_code, 200)
+                    result = response.json()
+                    self.assertEqual(result["flow"], "browser")
+                    self.assertEqual(result["status"], "error")
+                    self.assertEqual(result["callback_error"], {"reason": reason, "port": 1455, "code": code})
+                    self.assertIsNone(result["user_code"])
+                    self.assertIsNone(result["authorize_url"])
+                    self.assertNotIn("private error", response.text)
+                    self.assertEqual(client.get("/oauth/" + result["session_id"]).json()["status"], "error")
+                    self.assertEqual(oauth_flow.OAUTH_MANAGER.active_sessions(), [])
+                    output = commands.handle_slash_command("login --browser")
+                    self.assertIn(message, output)
+                    self.assertIn(str(code), output)
+                    self.assertIn("1455", output)
+                    self.assertIn("Device Code", output)
+                    device.assert_not_called()
+            self.assertEqual(len(load_pool("openai-codex").entries()), 0)
 
     def test_profile_scoped_sign_in_and_cancellation_during_exchange(self) -> None:
         from types import SimpleNamespace
@@ -615,6 +660,90 @@ class CodexMultiAccountSuite(unittest.TestCase):
             self.assertEqual(self._refresh(first, self._usage(100, 18000, banked=1))["updated"], 1)
             self.assertEqual(service.get_pool_overview()["summary"]["next_slot"], 2)
 
+    def test_balance_only_uses_verified_shared_windows(self):
+        first, second = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(80, weekly=80))
+        self._refresh(second, self._usage(95))
+        result = service.balance_least_used()["data"]
+        self.assertFalse(result["changed"])
+        self.assertEqual(result["id"], first)
+        self._refresh(first, self._usage(None, weekly=90))
+        decision = service.balance_least_used()["data"]
+        self.assertFalse(decision["changed"])
+        self.assertEqual(decision["reason"], "incomparable")
+        self.assertIn("comparable", commands.handle_slash_command("balance"))
+        self.assertEqual([e.id for e in load_pool("openai-codex").entries()], [first, second])
+        self.assertIsNone(service.get_pool_overview()["accounts"][0]["quota"]["session_applicable"])
+        weekly_only = replace(self._usage(None, weekly=20), raw={
+            "rate_limit": {"primary_window": {"limit_window_seconds": 604800}, "secondary_window": None},
+        })
+        self._refresh(second, weekly_only)
+        self.assertIs(service.get_pool_overview()["accounts"][1]["quota"]["session_applicable"], False)
+        self.assertEqual(service.balance_least_used()["data"]["id"], second)
+        service.remove_account(second)
+        self.assertIn("fewer", commands.handle_slash_command("balance"))
+
+    def test_unchanged_dashboard_reads_are_quiet_and_rebuild_only_changed_seats(self):
+        first, _ = self._seed_primary_and_secondary()
+        spec = importlib.util.spec_from_file_location("seat_test_api", REPO_ROOT / "dashboard" / "plugin_api.py")
+        api = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = api
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(api)
+        api.api_get_state()
+        previous = get_provider_profile("codex-alice")
+        with (
+            patch.object(virtual_providers, "register_provider", wraps=virtual_providers.register_provider) as register,
+            patch.object(virtual_providers, "_clear_pointer_rows", wraps=virtual_providers._clear_pointer_rows) as clear,
+        ):
+            for _ in range(3):
+                self.assertEqual(api.api_get_state()["summary"]["enabled"], 2)
+            self.assertEqual((register.call_count, clear.call_count), (0, 0))
+            service.rename_account(first, "Alpha")
+            api.api_get_state()
+            self.assertEqual(register.call_count, 1)
+            self.assertIn("Alpha", get_provider_profile("codex-alice").display_name)
+            self.assertIsNone(previous.resolve_api_key_secret())
+            register.reset_mock()
+            with patch.object(virtual_providers, "resolve_available_codex_models", return_value=["new-model"]):
+                api.api_get_state()
+                api.api_get_state()
+                self.assertEqual(register.call_count, 2)
+                self.assertEqual(get_provider_profile("codex-bob").static_models, ("new-model",))
+            api.api_get_state()
+            get_provider_profile("codex-bob").hidden = True
+            api.api_get_state()
+            self.assertTrue(get_provider_profile("codex-bob").listed())
+            self._refresh(first, self._usage(100))
+            self.assertFalse(get_provider_profile("codex-alice").listed())
+            self._refresh(first, self._usage(20))
+            self.assertTrue(get_provider_profile("codex-alice").listed())
+            self.assertTrue(service.park_account(first)["ok"])
+            data = api.api_get_state()
+            self.assertEqual(data["reset_blocked"], "parked")
+            self.assertEqual(data["summary"]["enabled"], 1)
+            self.assertIn("Auto Reset paused", commands.handle_slash_command("status"))
+            self.assertFalse(get_provider_profile("codex-alice").listed())
+
+    def test_cached_seat_cannot_read_quota_with_a_stale_key_after_switching_profiles(self):
+        key, _ = self._seed_primary_and_secondary()
+        virtual_providers.sync_virtual_providers()
+        original = get_provider_profile("codex-alice")
+        token = original.resolve_api_key_secret()[0]
+        other = self.case_dir / "second"
+        other.mkdir()
+        with patch.dict(os.environ, {"HERMES_HOME": str(other)}):
+            self._seed_primary_and_secondary()
+            virtual_providers.sync_virtual_providers()
+            self.assertIsNone(original.resolve_api_key_secret())
+            self.assertEqual(get_provider_profile("codex-alice").entry_id, key)
+        virtual_providers.sync_virtual_providers()
+        current = get_provider_profile("codex-alice")
+        self.assertTrue(service.park_account(key)["ok"])
+        with patch.object(virtual_providers, "fetch_account_usage") as read:
+            self.assertIsNone(current.fetch_account_usage(api_key=token))
+            read.assert_not_called()
+
     def test_unverified_quota_cannot_win_balance_or_break_overview(self) -> None:
         first, second = self._seed_primary_and_secondary()
         self._refresh(first, self._usage(80, weekly=80))
@@ -892,7 +1021,9 @@ class CodexMultiAccountSuite(unittest.TestCase):
         seats_parked = virtual_providers.sync_virtual_providers()
         self.assertEqual(seats_parked, ["codex-bob"])
 
-        unpark_res = service.unpark_account(id1)
+        with patch.object(service, "fetch_account_usage", return_value=self._usage(20)) as fetch:
+            unpark_res = service.unpark_account(id1)
+            fetch.assert_called_once()
         self.assertTrue(unpark_res["ok"])
 
         load_pool("codex-alice").add_entry(
@@ -1199,6 +1330,476 @@ class CodexMultiAccountSuite(unittest.TestCase):
         self.assertEqual({file: file.read_bytes() for file in originals}, originals)
         self.assertEqual(installer.sync_to_hermes(home)["mismatches"], [])
         self.assertEqual(target.read_bytes(), (REPO_ROOT / "desktop" / "plugin.js").read_bytes())
+
+    def test_switch_preserves_pin_and_blocks_forced_refresh(self):
+        first, second = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(25, weekly=50))
+        self.assertTrue(service.activate_chat_model(provider="codex-alice", model="gpt-6-sol")["ok"])
+        with patch.object(service, "notify_state_updated") as notify:
+            for _ in range(2):
+                self.assertTrue(service.park_account(first)["ok"])
+            notify.assert_called_once_with("park")
+        view = service.get_pool_overview()
+        self.assertFalse(view["accounts"][0]["enabled"])
+        self.assertTrue(view["chat_model"]["seat_paused"])
+        self.assertEqual(view["summary"]["enabled"], 1)
+        self.assertEqual(view["summary"]["next_slot"], 2)
+        self.assertEqual(view["summary"]["total"], 2)
+        self.assertIn("1/1 ready", commands.handle_slash_command("status"))
+        with patch.object(service, "fetch_account_usage", return_value=self._usage(10, weekly=30)) as fetch:
+            self.assertEqual(service.refresh_quotas(force=True)["data"]["updated_ids"], [second])
+            self.assertEqual(service.refresh_quotas(entry_id=first, force=True)["data"]["updated"], 0)
+            fetch.assert_called_once()
+        self.assertTrue(service.unpark_account(first)["ok"])
+        self.assertEqual(get_provider_profile("codex-alice").entry_id, first)
+        self.assertEqual(service.get_pool_overview()["summary"]["next_slot"], 1)
+
+    def _ping_setup(self):
+        from codex_multi_account_pkg.codex_pool import auto_ping
+
+        first, second = self._seed_primary_and_secondary()
+        self.addCleanup(patch.stopall)
+        patch.object(auto_ping, "live_models", return_value=["small"]).start()
+        self.assertFalse(auto_ping.configure(first, mode="reset", model="other", consent=True)["ok"])
+        self.assertFalse(auto_ping.configure(first, mode="reset", model="small", consent=False)["ok"])
+        self.assertTrue(auto_ping.configure(first, mode="reset", model="small", consent=True)["ok"])
+        return auto_ping, first, second
+
+    def _sample(self, now, used=0, weekly=30, length=18000):
+        stamp = datetime.fromtimestamp(now, UTC)
+        usage = self._usage(used, weekly=weekly)
+        raw = {"rate_limit": {"primary_window": {"limit_window_seconds": length}, "secondary_window": {"limit_window_seconds": 604800}}}
+        windows = tuple(
+            replace(w, reset_at=stamp + timedelta(seconds=length if w.label == "Session" else 604800))
+            for w in usage.windows
+        )
+        return replace(usage, fetched_at=stamp, windows=windows, raw=raw)
+
+    def test_ping_requires_two_idle_samples_and_checks_the_stream(self):
+        ping, first, second = self._ping_setup()
+        now = int(time.time()) + 1
+        token = load_pool("openai-codex").entries()[0].access_token
+        with (
+            patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._sample(time.time())),
+            patch.object(ping, "send_ping", return_value="answered") as send,
+            patch.object(service, "redeem_codex_reset_credit") as redeem,
+        ):
+            with patch("time.time", return_value=now):
+                ping.tick()
+                send.assert_not_called()
+            with patch("time.time", return_value=now + 61):
+                ping.tick()
+                ping.tick()
+                send.assert_called_once_with(token, "small")
+                self.assertEqual(service.get_pool_overview()["accounts"][0]["auto_ping"]["today"], 1)
+                self.assertTrue(service.rename_account(first, "One")["ok"])
+                self.assertTrue(service.promote_account(second)["ok"])
+            with patch("time.time", return_value=now + 500):
+                ping.tick()
+                send.assert_called_once()
+                self.assertEqual(service.get_pool_overview()["accounts"][1]["auto_ping"]["mode"], "reset")
+                self.assertEqual([e.id for e in load_pool("openai-codex").entries()], [second, first])
+                redeem.assert_not_called()
+        self.assertNotIn(token, json.dumps(service.load_plugin_state()))
+        completed = 'data: {"type":"response.completed","response":{"status":"completed"}}'
+        self.assertEqual(ping.stream_result([completed, ""]), "answered")
+        for lines in (['data: {"type":"response.failed"}', "", completed], ["data: [DONE]"], [], ["data: broken"]):
+            self.assertNotEqual(ping.stream_result(lines), "answered")
+
+    def test_ping_blocks_unsafe_accounts_and_conflicting_updates(self):
+        ping, first, _ = self._ping_setup()
+        moment = int(time.time()) + 1
+        with patch.object(ping, "send_ping") as send:
+            for i, (used, weekly, length) in enumerate(((0, 100, 18000), (0, None, 18000), (0, 30, 7200), (3, 10, 18000))):
+                now = moment + 180 * i
+                self.assertTrue(ping.configure(first, mode="reset", model="small", consent=True)["ok"])
+                with patch("time.time", return_value=now), patch.object(service, "fetch_account_usage", return_value=self._sample(now, used, weekly, length)):
+                    ping.tick()
+                send.assert_not_called()
+            with patch.object(ping, "borrowed_pool_root", return_value=self.case_dir):
+                self.assertFalse(ping.configure(first, mode="reset", model="small", consent=True)["ok"])
+                ping.tick()
+            self.assertTrue(service.park_account(first)["ok"])
+            with patch.object(service, "fetch_account_usage") as usage:
+                ping.tick()
+                usage.assert_not_called()
+            send.assert_not_called()
+
+    def test_ping_short_request_stays_on_the_selected_account_after_a_429(self):
+        ping, first, _ = self._ping_setup()
+        now = int(time.time()) + 2
+        client = unittest.mock.MagicMock()
+        stream = client.__enter__.return_value.stream
+        stream.return_value.__enter__.return_value.status_code = 429
+        with (
+            patch.object(ping.httpx, "Client", return_value=client) as constructor,
+            patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._sample(time.time())),
+            patch.object(service, "redeem_codex_reset_credit") as redeem,
+        ):
+            for seconds in (0, 62, 160, 800):
+                with patch("time.time", return_value=now + seconds):
+                    ping.tick()
+            redeem.assert_not_called()
+            stream.assert_called_once()
+            self.assertFalse(constructor.call_args.kwargs["follow_redirects"])
+            self.assertEqual(stream.call_args.args, ("POST", "https://chatgpt.com/backend-api/codex/responses"))
+            kwargs = stream.call_args.kwargs
+            self.assertEqual(kwargs["headers"]["ChatGPT-Account-ID"], "aaaa1111-1111")
+            self.assertEqual(kwargs["json"]["model"], "small")
+            self.assertFalse(kwargs["json"]["store"])
+            self.assertNotIn("tools", kwargs["json"])
+            self.assertEqual(service.load_plugin_state()["auto_ping"][first]["result"], "limited")
+            self.assertEqual(load_pool("openai-codex").entries()[0].request_count, 0)
+
+    def test_ping_cancellation_in_flight_and_reactivation_preserve_attempt(self):
+        ping, key, _ = self._ping_setup()
+        now = int(time.time()) + 2
+
+        def during_request(*args):
+            self.assertTrue(service.park_account(key)["ok"])
+            return "answered"
+
+        with (
+            patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._sample(time.time())),
+            patch.object(ping, "send_ping", side_effect=during_request) as send,
+        ):
+            with patch("time.time", return_value=now):
+                ping.tick()
+                self.assertTrue(ping.configure(key, mode="off")["ok"])
+            with patch("time.time", return_value=now + 61):
+                ping.tick()
+                self.assertTrue(ping.configure(key, mode="reset", model="small", consent=True)["ok"])
+                ping.tick()
+                send.assert_not_called()
+            with patch("time.time", return_value=now + 122):
+                ping.tick()
+                self.assertEqual(service.get_pool_overview()["accounts"][0]["status"], "parked")
+                self.assertTrue(service.unpark_account(key)["ok"])
+                ping.tick()
+            with patch("time.time", return_value=now + 200):
+                ping.tick()
+                send.assert_called_once()
+                view = service.get_pool_overview()["accounts"][0]["auto_ping"]
+                self.assertEqual(view["result"], "answered")
+                self.assertEqual(view["next"], now + 122 + ping.WINDOW)
+
+    def test_ping_stops_on_usage_change_and_only_confirms_a_new_window(self):
+        ping, key, _ = self._ping_setup()
+        base = int(time.time()) + 1
+
+        def sample(*args, **kwargs):
+            now = time.time()
+            if now <= base + 122:
+                return self._sample(now)
+            snapshot = self._sample(now, used=1)
+            return replace(snapshot, windows=tuple(replace(w, reset_at=w.reset_at - timedelta(seconds=61)) for w in snapshot.windows))
+
+        with patch.object(service, "fetch_account_usage", side_effect=sample), patch.object(ping, "send_ping", return_value="answered") as send:
+            with patch("time.time", return_value=base):
+                ping.tick()
+                rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+                rows[0]["request_count"] = 1
+                persist_pool_entries("openai-codex", rows)
+            with patch("time.time", return_value=base + 61):
+                ping.tick()
+                send.assert_not_called()
+            with patch("time.time", return_value=base + 122):
+                ping.tick()
+                self.assertFalse(service.load_plugin_state()["auto_ping"][key]["confirmed"])
+            with patch("time.time", return_value=base + 183):
+                ping.tick()
+                self.assertTrue(service.load_plugin_state()["auto_ping"][key]["confirmed"])
+                send.assert_called_once()
+            rows[0]["access_token"] = rows[1]["access_token"]
+            persist_pool_entries("openai-codex", rows)
+            self.assertEqual(service.get_pool_overview()["accounts"][0]["auto_ping"]["mode"], "off")
+            self.assertNotIn(key, service.load_plugin_state()["auto_ping"])
+
+    def test_zero_percent_ping_needs_two_fixed_post_request_deadlines(self):
+        ping, key, _ = self._ping_setup()
+        base = int(time.time()) + 1
+        sent_at = base + 61
+
+        def reading(*args, **kwargs):
+            now = time.time()
+            sample = self._sample(now)
+            if now <= sent_at:
+                return sample
+            fixed = datetime.fromtimestamp(sent_at + 18001, UTC)
+            return replace(sample, windows=tuple(replace(w, reset_at=fixed) if w.label == "Session" else w for w in sample.windows))
+
+        with patch.object(service, "fetch_account_usage", side_effect=reading) as fetch, patch.object(ping, "send_ping", return_value="answered") as send:
+            for now in (base, sent_at, sent_at + 61):
+                with patch("time.time", return_value=now):
+                    ping.tick()
+            self.assertFalse(service.load_plugin_state()["auto_ping"][key]["confirmed"])
+            with patch("time.time", return_value=sent_at + 123):
+                ping.tick()
+                ping.tick()
+                view = service.get_pool_overview()
+            self.assertTrue(view["accounts"][0]["auto_ping"]["confirmed"])
+            self.assertEqual(sum(e["kind"] == "ping_confirmed" for e in view["history"]), 1)
+            self.assertEqual(fetch.call_count, 4)
+            send.assert_called_once()
+
+    def test_sliding_deadline_does_not_confirm_an_idle_window(self):
+        ping, key, _ = self._ping_setup()
+        base = int(time.time()) + 1
+        with (
+            patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._sample(time.time())) as fetch,
+            patch.object(ping, "send_ping", return_value="answered") as send,
+        ):
+            for offset in (0, 61, 122, 184, 245):
+                with patch("time.time", return_value=base + offset):
+                    ping.tick()
+            self.assertFalse(service.load_plugin_state()["auto_ping"][key]["confirmed"])
+            self.assertEqual(fetch.call_count, 3)
+            send.assert_called_once()
+
+    def test_ping_claim_survives_a_process_exit_and_a_competing_gateway(self):
+        import subprocess
+
+        ping, key, _ = self._ping_setup()
+        base = int(time.time()) + 2
+        with patch("time.time", return_value=base), patch.object(service, "fetch_account_usage", return_value=self._sample(base)):
+            ping.tick()
+        with patch("time.time", return_value=base + 61):
+            self._refresh(key, self._sample(base + 61))
+        script = """
+import importlib.util,sys,time
+from pathlib import Path
+from unittest.mock import patch
+spec = importlib.util.spec_from_file_location("ping_fixture", Path("codex_pool/__init__.py").resolve())
+pkg = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = pkg
+spec.loader.exec_module(pkg)
+from ping_fixture import auto_ping as ping
+def block(event, args):
+    if event in ("socket.connect", "socket.getaddrinfo", "socket.sendto"):
+        raise AssertionError("Network in offline claim test")
+sys.addaudithook(block)
+def stop(token, model):
+    print("claimed", flush=True)
+    raise SystemExit(0)
+with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "send_ping", side_effect=stop):
+    ping.tick()
+"""
+        command = [sys.executable, "-B", "-c", script, str(base + 61)]
+        def check_process():
+            return subprocess.run(command, cwd=REPO_ROOT, text=True, capture_output=True, check=True, timeout=45).stdout.count("claimed")
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = [executor.submit(check_process) for _ in range(2)]
+            self.assertEqual(sum(task.result() for task in results), 1)
+        self.assertEqual(check_process(), 0)
+        cfg = service.load_plugin_state()["auto_ping"][key]
+        self.assertEqual(cfg["count"], 1)
+        self.assertEqual(cfg["result"], "unknown")
+
+    def test_schedule_preview_midnight_dst_and_sleep(self):
+        from codex_multi_account_pkg.codex_pool import ping_schedule
+
+        zone = "Asia/Ho_Chi_Minh"
+        start = datetime(2026, 12, 12, 23, tzinfo=UTC).timestamp()
+        schedule = {"start": "09:30", "count": 3, "timezone": zone, "catch_up": False}
+        moments = ping_schedule.upcoming(schedule, start)
+        self.assertEqual([datetime.fromtimestamp(ts, ping_schedule.ZoneInfo(zone)).strftime("%H:%M") for ts in moments], ["09:30", "14:30", "19:30"])
+        wrap = ping_schedule.upcoming({**schedule, "start": "22:30"}, start + 13 * 3600)
+        self.assertEqual([datetime.fromtimestamp(ts, ping_schedule.ZoneInfo(zone)).strftime("%d %H:%M") for ts in wrap], ["13 22:30", "14 03:30", "14 08:30"])
+        cfg = {"schedule": schedule, "armed": start}
+        slot = moments[1]
+        self.assertEqual(ping_schedule.target(cfg, slot + 70), moments[2])
+        schedule["catch_up"] = True
+        self.assertEqual(ping_schedule.target(cfg, slot + 1799), slot)
+        self.assertEqual(ping_schedule.target(cfg, slot + 1801), moments[2])
+        self.assertEqual(ping_schedule.target({**cfg, "armed": slot + 1}, slot + 70), moments[2])
+        self.assertEqual(ping_schedule.target({**cfg, "last_slot": slot}, slot - 1), moments[2])
+
+        ny = {**schedule, "count": 1, "timezone": "America/New_York", "start": "02:30"}
+        spring = datetime(2026, 3, 8, tzinfo=UTC)
+        self.assertEqual(ping_schedule.upcoming(ny, spring.timestamp()), [datetime(2026, 3, 9, 6, 30, tzinfo=UTC).timestamp()])
+        fall = datetime(2026, 11, 1, tzinfo=UTC)
+        ny["start"] = "01:30"
+        self.assertEqual(ping_schedule.upcoming(ny, fall.timestamp()), [datetime(2026, 11, 1, 5, 30, tzinfo=UTC).timestamp()])
+        self.assertEqual(ping_schedule.upcoming(ny, fall.timestamp() + 6 * 3600), [datetime(2026, 11, 2, 6, 30, tzinfo=UTC).timestamp()])
+
+    def test_scheduled_ping_preflight_and_pool_pause(self):
+        ping, first, second = self._ping_setup()
+        slot = (int(time.time()) // 60 + 5) * 60
+        schedule = {"start": datetime.fromtimestamp(slot, UTC).strftime("%H:%M"), "count": 3, "timezone": "UTC", "catch_up": True}
+        for key in (first, second):
+            self.assertTrue(ping.configure(key, mode="schedule", schedule=schedule, model="small", consent=True)["ok"])
+        self.assertEqual(service.get_pool_overview()["ping_pool"]["daily_max"], 6)
+        with (
+            patch.object(ping, "send_ping", return_value="answered") as send,
+            patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._sample(time.time())) as usage,
+        ):
+            with patch("time.time", return_value=slot - 100):
+                ping.tick()
+                usage.assert_not_called()
+            with patch("time.time", return_value=slot - 60):
+                ping.tick()
+                self.assertEqual(usage.call_count, 2)
+                send.assert_not_called()
+                self.assertTrue(ping.pause(True)["ok"])
+            with patch("time.time", return_value=slot + 2):
+                ping.tick()
+                self.assertTrue(ping.pause(False)["ok"])
+                ping.tick()
+                send.assert_not_called()
+                self.assertEqual(usage.call_count, 2)
+                later = {**schedule, "start": datetime.fromtimestamp(slot + 300, UTC).strftime("%H:%M")}
+                self.assertTrue(ping.configure(first, mode="schedule", schedule=later, model="small", consent=True)["ok"])
+            for offset in (240, 300, 330, 400):
+                with patch("time.time", return_value=slot + offset):
+                    ping.tick()
+            send.assert_called_once_with(load_pool("openai-codex").entries()[0].access_token, "small")
+            self.assertEqual(service.load_plugin_state()["auto_ping"][first]["last_slot"], slot + 300)
+
+    def test_schedule_handles_two_consecutive_slots_even_with_preflight(self):
+        ping, key, _ = self._ping_setup()
+        start = (int(time.time()) // 60 + 4) * 60
+        schedule = {"start": datetime.fromtimestamp(start, UTC).strftime("%H:%M"), "count": 2, "timezone": "UTC", "catch_up": False}
+        self.assertTrue(ping.configure(key, mode="schedule", schedule=schedule, model="small", consent=True)["ok"])
+        with (
+            patch.object(ping, "send_ping", return_value="answered") as send,
+            patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._sample(time.time())),
+            patch.object(ping, "_prepared_token", side_effect=lambda pool, e: e.runtime_api_key),
+        ):
+            for offset in (-60, 3, 80, 17940, 18001, 18004):
+                with patch("time.time", return_value=start + offset):
+                    ping.tick()
+            self.assertEqual(send.call_count, 2)
+
+    def test_ping_api_rejects_ambiguous_schedules_and_preserves_disabled_defaults(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        first, _ = self._seed_primary_and_secondary()
+        spec = importlib.util.spec_from_file_location("schedule_test_api", REPO_ROOT / "dashboard" / "plugin_api.py")
+        api = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = api
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(api)
+        app = FastAPI()
+        app.include_router(api.router)
+        schedule = {"start": "09:30", "count": 3, "timezone": "Asia/Ho_Chi_Minh", "catch_up": False}
+        url = f"/accounts/{first}/auto-ping"
+        with TestClient(app) as client, patch.object(api._ping, "live_models", return_value=["small"]) as live:
+            self.assertEqual(client.get("/state").json()["accounts"][0]["auto_ping"]["mode"], "off")
+            for fields in ({"mode": "reset", "schedule": schedule}, {"mode": "schedule"}, {"mode": "off", "schedule": schedule}, {"mode": "schedule", "schedule": {**schedule, "timezone": "../UTC"}}):
+                self.assertIn(client.post(url, json={**fields, "model": "small", "consent": True}).status_code, (400, 422))
+            live.assert_not_called()
+            self.assertEqual(client.post(url, json={"mode": "reset", "model": "small", "consent": "false"}).status_code, 422)
+            preview = client.post("/ping-preview", json={"entry_id": first, "schedule": schedule}).json()
+            self.assertEqual(len(preview["times"]), 3)
+            self.assertEqual(preview["daily_max"], 3)
+            self.assertEqual(client.get(f"/accounts/{first}/ping-models").json()["models"], ["small"])
+            data = client.post(url, json={"mode": "schedule", "model": "small", "consent": True, "schedule": schedule}).json()
+            self.assertEqual(data["accounts"][0]["auto_ping"]["schedule"], schedule)
+            self.assertTrue(client.post("/ping-pause", json={"paused": True}).json()["ping_pool"]["paused"])
+            self.assertFalse(client.post("/ping-pause", json={"paused": False}).json()["ping_pool"]["paused"])
+            self.assertEqual(client.post(url, json={"mode": "off"}).json()["accounts"][0]["auto_ping"]["mode"], "off")
+
+    def test_malformed_ping_state_and_blocked_accounts_fail_closed(self):
+        ping, key, _ = self._ping_setup()
+        cfg = service.load_plugin_state()["auto_ping"][key]
+        for changed in ({"model": 123}, {"next": "12345"}, {"consent": 1}, {"last": -1}, {"verify": True}, {"sample": time.time()}):
+            self.assertEqual(ping.read_configs({key: {**cfg, **changed}}), {})
+        now = int(time.time()) + 2
+        with patch.object(ping, "send_ping") as send, patch.object(service, "fetch_account_usage") as usage:
+            with patch("time.time", return_value=now), patch.object(oauth_flow.OAUTH_MANAGER, "active_sessions", return_value=[{"status": "pending"}]):
+                ping.tick()
+                self.assertEqual(service.load_plugin_state()["auto_ping"][key]["reason"], "login")
+            with patch("time.time", return_value=now + 901), patch.object(ping, "model_cooldown_until", return_value=now + 999):
+                ping.tick()
+                self.assertEqual(service.load_plugin_state()["auto_ping"][key]["reason"], "restricted")
+            with patch("time.time", return_value=now + 1802), patch.object(service, "_redemption_pending", return_value=True):
+                ping.tick()
+                self.assertEqual(service.load_plugin_state()["auto_ping"][key]["reason"], "reset_pending")
+            rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+            rows[0]["base_url"] = "https://other.example.invalid"
+            persist_pool_entries("openai-codex", rows)
+            with patch("time.time", return_value=now + 2703):
+                ping.tick()
+                self.assertEqual(service.load_plugin_state()["auto_ping"][key]["reason"], "endpoint")
+            usage.assert_not_called()
+            send.assert_not_called()
+
+    def test_ping_uses_the_latest_account_state_before_sending(self):
+        ping, key, _ = self._ping_setup()
+        now = int(time.time()) + 1
+        with (
+            patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._sample(time.time())),
+            patch.object(ping, "send_ping") as send,
+        ):
+            with patch("time.time", return_value=now):
+                ping.tick()
+            with patch("time.time", return_value=now + 61):
+                revision = service.load_plugin_state()["auto_ping"][key]["revision"]
+                claim = ping._check(key, revision, lambda: True)
+                self.assertIsNotNone(claim)
+                self.assertTrue(service.park_account(key)["ok"])
+                ping._dispatch(key, revision, *claim, lambda: True)
+                send.assert_not_called()
+
+    def test_gateway_hook_verifies_ownership_and_draining(self):
+        from codex_multi_account_pkg.codex_pool import auto_ping
+        from gateway import status
+
+        record = {"pid": os.getpid(), "gateway_state": "starting"}
+        with patch.object(status, "read_runtime_status", return_value=record), patch.object(status, "get_running_pid", return_value=os.getpid()) as pid:
+            self.assertTrue(auto_ping.gateway_process(startup=True))
+            self.assertFalse(auto_ping.gateway_process())
+            record["gateway_state"] = "running"
+            self.assertTrue(auto_ping.gateway_process())
+            pid.return_value = os.getpid() + 1
+            self.assertFalse(auto_ping.gateway_process())
+            pid.return_value = os.getpid()
+            record["gateway_state"] = "draining"
+            self.assertFalse(auto_ping.gateway_process())
+
+    def test_ping_binds_the_owner_for_an_unscoped_multiplex_gateway(self):
+        from agent.secret_scope import current_secret_scope, current_secret_scope_home, reset_multiplex_context, set_multiplex_context
+
+        ping, first, _ = self._ping_setup()
+        homes = []
+
+        def usage(*args, **kwargs):
+            homes.append(current_secret_scope_home())
+            return self._sample(time.time())
+
+        marker = set_multiplex_context(True)
+        try:
+            with patch.object(service, "fetch_account_usage", side_effect=usage), patch.object(ping, "send_ping", return_value="answered") as send:
+                now = int(time.time()) + 1
+                for offset in (0, 61):
+                    with patch("time.time", return_value=now + offset):
+                        ping.tick()
+                    self.assertIsNone(current_secret_scope())
+                self.assertEqual(homes, [str(self.hermes_home)] * 2)
+                send.assert_called_once()
+                self.assertEqual(service.load_plugin_state()["auto_ping"][first]["result"], "answered")
+        finally:
+            reset_multiplex_context(marker)
+
+    def test_ping_worker_is_gateway_scoped_and_stops_on_unload(self):
+        from codex_multi_account_pkg.codex_pool import auto_ping
+
+        ctx = unittest.mock.Mock(plugin_id="codex-multi-account")
+        ran = threading.Event()
+        with patch.object(auto_ping, "tick", side_effect=lambda *a, **kw: ran.set()), patch.object(auto_ping, "gateway_process", return_value=False):
+            self.assertIsNone(auto_ping.start_worker(ctx))
+            self.assertFalse(ran.is_set())
+        with patch.object(auto_ping, "gateway_process", return_value=True), patch.object(auto_ping, "tick", side_effect=lambda *a, **kw: ran.set()):
+            worker = auto_ping.start_worker(ctx)
+            try:
+                self.assertTrue(ran.wait(4))
+                self.assertIs(auto_ping.start_worker(ctx), worker)
+            finally:
+                ctx.on_unload.call_args.args[0]()
+                worker.join(4)
+            self.assertFalse(worker.is_alive())
 
     def test_hermes_plugin_validator_passes_with_zero_errors_and_zero_warnings(self) -> None:
         from hermes_cli.plugin_validate import validate_plugin_dir
