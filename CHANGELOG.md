@@ -26,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Recommend the top-ranked live Codex model in `codex_pool.service._recommended_codex_model()` instead of preferring `gpt-6-sol` when newer models lead the catalog.
 
 ### Fixed
+- Validate an existing Desktop package marker before replacing runtime files.
 - Match Desktop account actions by exact ID. Refresh the list when an account disappears, even if another account has the old ID as its label.
 - Preserve pending quota checks and scheduled times when saving unchanged Auto-ping settings.
 - Use the same off label on account cards and in history. Apply the same cutoff when selecting a scheduled time and sending a ping.

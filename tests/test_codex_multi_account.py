@@ -1345,6 +1345,34 @@ class CodexMultiAccountSuite(unittest.TestCase):
         self.assertEqual(len(service.load_plugin_state()["registered_seat_ids"]), 4)
         self.assertEqual(len(virtual_providers.sync_virtual_providers()), 4)
 
+    def test_sync_validates_the_desktop_marker_before_replacing_either_copy(self):
+        spec = importlib.util.spec_from_file_location("sync_live", REPO_ROOT / "scripts" / "sync_live.py")
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        home = self.case_dir / "marker"
+        report = installer.sync_to_hermes(home)
+        desktop = Path(report["desktop_target"])
+        marker = desktop / ".hermes-package.json"
+        self.assertEqual(json.loads(marker.read_text(encoding="utf-8")), {"package": "codex-multi-account"})
+        agent = Path(report["agent_target"]) / "plugin.yaml"
+        target = desktop / "plugin.js"
+        for file in (agent, target):
+            file.write_bytes(b"old")
+        for bad in (b"{", b"[]", b"{}", b'{"package":"other"}', b"\xff"):
+            with self.subTest(bad=bad):
+                marker.write_bytes(bad)
+                with patch.object(os, "replace", wraps=os.replace) as write, self.assertRaisesRegex(ValueError, "hermes-package"):
+                    installer.sync_to_hermes(home)
+                write.assert_not_called()
+                self.assertEqual(marker.read_bytes(), bad)
+                self.assertEqual((agent.read_bytes(), target.read_bytes()), (b"old", b"old"))
+        valid = b'{"package":"codex-multi-account","channel":"local"}\n'
+        marker.write_bytes(valid)
+        self.assertEqual(installer.sync_to_hermes(home)["mismatches"], [])
+        self.assertEqual(marker.read_bytes(), valid)
+        self.assertEqual(target.read_bytes(), (REPO_ROOT / "desktop" / "plugin.js").read_bytes())
+        self.assertEqual(agent.read_bytes(), (REPO_ROOT / "plugin.yaml").read_bytes())
+
     def test_sync_recovers_from_locked_destination_and_missing_source(self) -> None:
         spec = importlib.util.spec_from_file_location("sync_live", REPO_ROOT / "scripts" / "sync_live.py")
         installer = importlib.util.module_from_spec(spec)

@@ -53,7 +53,16 @@ def _stage_and_install(home: Path, agent: Path, desktop: Path) -> None:
     files = {agent / rel: REPO_ROOT / rel for rel in RUNTIME_REL_PATHS}
     files[desktop / "plugin.js"] = REPO_ROOT / "desktop" / "plugin.js"
     marker = desktop / ".hermes-package.json"
-    if not marker.exists():
+    if marker.is_symlink() or not marker.resolve().is_relative_to(home):
+        raise ValueError(f"Invalid Desktop package marker: {marker}")
+    if marker.exists():
+        try:
+            metadata = json.loads(marker.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Cannot read Desktop package marker {marker}: {exc}") from exc
+        if not isinstance(metadata, dict) or metadata.get("package") != PLUGIN_ID:
+            raise ValueError(f"Expected package '{PLUGIN_ID}' in {marker}. Check the Desktop plugin folder.")
+    else:
         files[marker] = None
     for dest, source in files.items():
         if source and not source.is_file():

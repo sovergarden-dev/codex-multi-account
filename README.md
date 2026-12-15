@@ -27,7 +27,7 @@ Requires Hermes Agent **1.0.1 or later** for credential updates that preserve th
    ```powershell
    python scripts/sync_live.py
    ```
-2. The installer stages and checks the runtime files before replacing them. It restores previous files if a replacement fails. For a locked file, close the process holding the file and rerun the command. If restoration also fails, the error lists the files and the recovery directory. After a forced shutdown, rerun the installer before starting Hermes.
+2. The installer stages and checks the runtime files before replacing them. It restores previous files if a replacement fails. For a locked file, close the process holding the file and rerun the command. If restoration also fails, the error lists the files and the recovery directory. After a forced shutdown, rerun the installer before starting Hermes. An existing Desktop marker (`.hermes-package.json`) must contain valid JSON with `"package": "codex-multi-account"`. If validation fails, check the target folder and recover the correct marker before retrying.
 3. Start the Gateway and reopen Desktop. Under **Settings → Plugins → Manage plugins**, enable both **Agent** and **Desktop** for `codex-multi-account`.
 
 ## Account switches and Auto-ping
