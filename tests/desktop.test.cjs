@@ -55,7 +55,7 @@ async function mount(t, state = fixture(), respond = () => state) {
   }
   const ctx = {
     os: { openExternal: async url => opened.push(url) },
-    onEvent() {},
+    onEvent(name, listener) { widgets[name] = listener },
     register(widget) { widgets[widget.id] = widget },
     registerSettingsPage(widget) { widgets.settings = widget },
     registerMany(items) { for (const item of items) widgets[item.id] = item },
@@ -429,6 +429,37 @@ test('a stale removal refreshes the list and closes the outdated confirmation', 
   assert.deepEqual(notices, ['This account is no longer in the list. Check the updated accounts.'])
 })
 
+for (const delayed of ['read', 'write']) {
+  test('a late ' + delayed + ' cannot replace a newer pool snapshot', async t => {
+    const current = fixture()
+    current.snapshot_us = 1
+    const late = Promise.withResolvers()
+    const next = fixture()
+    next.snapshot_us = 3
+    next.accounts[1].status = 'parked'
+    Object.assign(next.summary, { eligible: 1, enabled: 1 })
+    const { client, text } = await mount(t, current, url => {
+      const isDelayed = delayed === 'read' ? url === '/state' : url.endsWith('/park')
+      return isDelayed ? late.promise : next
+    })
+    const toggle = document.querySelectorAll('[role=switch]')[1]
+    const key = ['plugin', 'codex-multi-account', 'state', 'default']
+    let read
+    if (delayed === 'read') await act(async () => { read = client.invalidateQueries() })
+    await act(async () => toggle.click())
+    if (delayed === 'write') await act(async () => client.invalidateQueries())
+    assert.equal(client.getQueryData(key).snapshot_us, 3)
+    await act(async () => {
+      late.resolve({ ...current, snapshot_us: 2 })
+      await read
+    })
+    await waitForUi(() => !client.isFetching() && !client.isMutating() && toggle.getAttribute('aria-checked') === 'false')
+    assert.equal(client.getQueryData(key).snapshot_us, 3)
+    assert.match(text(), /Off · slot #2/)
+    assert.match(text(), /GPT 1\/1 · → #1/)
+  })
+}
+
 async function selectPing(name, value) {
   await act(async () => {
     const el = document.querySelector('select[name=' + name + ']')
@@ -436,6 +467,39 @@ async function selectPing(name, value) {
     el.dispatchEvent(new window.Event('change', { bubbles: true }))
   })
 }
+
+test('the schedule draft follows pool pause, resume and changes to other accounts', async t => {
+  const data = fixture()
+  data.accounts[0].auto_ping = { mode: 'off', revision: '' }
+  data.ping_pool = { configured: 2, paused: false, daily_max: 6 }
+  let latest = data
+  const delayed = Promise.withResolvers()
+  let reads = 0
+  const { client } = await mount(t, data, url => {
+    if (url.endsWith('/ping-models')) return { models: ['small'], suggested_model: 'small' }
+    if (url !== '/ping-preview') return latest
+    if (++reads === 1) return delayed.promise
+    const { paused, daily_max } = latest.ping_pool
+    return { times: [1700010000], earliest: paused ? null : 1700016000, reason: paused ? 'paused' : null, daily_max }
+  })
+  await act(async () => document.querySelector('button[aria-label^="Auto-ping"]').click())
+  await selectPing('ping-mode', 'schedule')
+  const update = async (paused, daily_max) => {
+    const previous = reads
+    latest = { ...latest, ping_pool: { configured: 2, paused, daily_max } }
+    await act(async () => client.invalidateQueries())
+    await waitForUi(() => reads > previous && document.querySelector('[data-schedule-preview]'))
+    return document.querySelector('[data-schedule-preview]').textContent
+  }
+  assert.match(await update(true, 6), /Paused for all accounts/)
+  await act(async () => delayed.resolve({ times: [1700010000], earliest: 1700016000, daily_max: 1 }))
+  const preview = document.querySelector('[data-schedule-preview]').textContent
+  assert.match(preview, /Paused for all accounts/)
+  assert.doesNotMatch(preview, /Earliest possible ping/)
+  assert.match(await update(false, 6), /Earliest possible ping/)
+  assert.match(await update(false, 8), /up to 8 attempts/)
+  assert.equal(document.querySelector('[name=ping-mode]').value, 'schedule')
+})
 
 test('a second window turns ping off while the first draft is open', async t => {
   const data = fixture()
@@ -446,10 +510,7 @@ test('a second window turns ping off while the first draft is open', async t => 
     url.endsWith('/ping-models') ? { models: ['small'], suggested_model: 'small' } : latest)
   await act(async () => document.querySelector('button[aria-label="Auto-ping · alice"]').click())
   await act(async () => client.invalidateQueries())
-  const deadline = Date.now() + 2500
-  while (!text().includes('Auto-ping settings changed') && Date.now() < deadline) {
-    await act(async () => new Promise(resolve => setImmediate(resolve)))
-  }
+  await waitForUi(() => text().includes('Auto-ping settings changed'))
   assert.match(text(), /Auto-ping settings changed/)
   await click('Save')
   assert.equal(calls.filter(c => c.method === 'POST').length, 0)
@@ -474,6 +535,61 @@ test('a revision conflict blocks resubmission until the latest settings are revi
   await click('Save')
   assert.equal(calls.filter(c => c.url.endsWith('/auto-ping')).length, 1)
 })
+
+for (const situation of ['complete', 'partial', 'lost', 'in-progress', 'newer event']) {
+  test('background quota refresh with settings and chip · ' + situation, async t => {
+    const data = fixture()
+    data.snapshot_us = 10
+    data.quota_stale = true
+    const next = fixture()
+    next.snapshot_us = 20
+    next.quota_stale = false
+    next.accounts[0].quota.session_used_pct = 75
+    const delayed = Promise.withResolvers()
+    const { calls, client, text, widgets } = await mount(t, data, url => url === '/state' ? next : delayed.promise)
+    const emit = widgets['plugin.codex-multi-account.updated']
+    assert.deepEqual(calls.map(c => c.url), ['/refresh-quota'])
+    const observed = situation === 'newer event' ? 25 : 15
+    await act(async () => {
+      emit({ payload: { reason: 'quota', observed_us: observed } })
+      if (situation === 'lost') delayed.reject(new Error('disconnected'))
+      else if (situation === 'partial') delayed.resolve({ accounts: [] })
+      else delayed.resolve({ ...next, refresh_result: { updated: 1, in_progress: situation === 'in-progress' ? 1 : 0 } })
+    })
+    await waitForUi(() => !client.isFetching() && text().includes('25%/85%'))
+    if (situation === 'complete') await act(async () => emit({ payload: { reason: 'quota', observed_us: 15 } }))
+    const paths = calls.map(c => c.url)
+    assert.deepEqual(paths, situation === 'complete' ? ['/refresh-quota'] : ['/refresh-quota', '/state'])
+    assert.equal(client.getQueryData(['plugin', 'codex-multi-account', 'state', 'default']).snapshot_us, 20)
+    assert.match(text(), /GPT 2\/2 · → #1 · 25%\/85%/)
+  })
+}
+
+for (const [lang, refresh, save, message, modelHint] of [
+  ['vi', 'Làm mới hạn mức', 'Lưu', 'Đã cập nhật 2 · Đang kiểm tra 1', 'Đang dùng small. Khi lưu sẽ chuyển sang large.'],
+  ['en', 'Refresh All Quotas', 'Save', 'Updated: 2 · Still checking: 1', 'Saved model: small. Saving will switch to large.']
+]) {
+  test('mixed quota counts and changed Auto suggestion in ' + lang, async t => {
+    const data = fixture()
+    data.settings.ui_language = lang
+    data.accounts[0].auto_ping = { mode: 'reset', model: 'small', auto_selected: true, today: 0, revision: 'old' }
+    const { calls, notices, click, text } = await mount(t, data, url => {
+      if (url.endsWith('/ping-models')) return { models: ['large', 'small'], suggested_model: 'large' }
+      if (url === '/refresh-quota') return { ...data, refresh_result: { updated: 2, in_progress: 1 } }
+      return data
+    })
+    await click(refresh)
+    assert.deepEqual(notices, [message])
+    await act(async () => document.querySelector('button[aria-label^="Auto-ping"]').click())
+    assert.ok(text().includes(modelHint))
+    assert.equal(calls.filter(c => c.url.endsWith('/auto-ping')).length, 0)
+    await selectPing('ping-model', 'small')
+    assert.ok(!text().includes(modelHint))
+    await selectPing('ping-model', 'auto')
+    await click(save)
+    assert.equal(calls.find(c => c.url.endsWith('/auto-ping')).body.expected_model, 'large')
+  })
+}
 
 test('auto-ping previews Auto and only enables on save without an extra checkbox', async t => {
   const data = fixture()

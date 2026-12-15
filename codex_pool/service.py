@@ -71,6 +71,9 @@ def _clean_cached_quota(raw: Any) -> dict[str, Any]:
     for key in ("fetched_at", "started_at", "last_attempt_at", "invalidated_at"):
         if key in data:
             value = timestamp(data[key])
+            # Usage snapshots round to datetime microseconds. Other fields come from time.time().
+            if key == "fetched_at" and value and value > now and value == round(now, 6):
+                value = now
             if value is None or value > now:
                 data.pop(key)
                 invalid = True
@@ -747,6 +750,7 @@ def _pool_snapshot() -> dict[str, Any]:
     if history_changed or changed or seats_changed:
         save_plugin_state(state)
     return {
+        "snapshot_us": time.monotonic_ns() // 1000,
         "history": state["history"],
         "ping_pool": auto_ping.pool_info(state),
         "next_check_at": min(deadlines, default=None),
@@ -1358,6 +1362,8 @@ def notify_state_updated(reason: str = "updated") -> None:
     if "tui_gateway.server" not in sys.modules:
         return
     try:
-        broadcast_plugin_event(PLUGIN_ID, "updated", {"reason": reason, "ts": time.time()})
+        broadcast_plugin_event(PLUGIN_ID, "updated", {
+            "reason": reason, "ts": time.time(), "observed_us": time.monotonic_ns() // 1000,
+        })
     except Exception:
         logger.debug("Could not broadcast codex-multi-account event", exc_info=True)

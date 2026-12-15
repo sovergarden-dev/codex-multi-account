@@ -944,6 +944,24 @@ class CodexMultiAccountSuite(unittest.TestCase):
         self.assertFalse(service.balance_least_used()["ok"])
         self.assertEqual([r.id for r in load_pool("openai-codex").entries()], [first, second])
 
+    def test_quota_accepts_source_rounding_but_rejects_future_readings(self):
+        first, _ = self._seed_primary_and_secondary()
+        now = int(time.time()) + 0.0000007152557373
+        with patch("time.time", return_value=now):
+            for offset in (0, -0.000001, 0.000001, 60):
+                with self.subTest(offset=offset):
+                    snapshot = self._sample(now + offset)
+                    state = service.load_plugin_state()
+                    state["quota_cache"][first] = {"fetched_at": snapshot.fetched_at.timestamp(), "session_used_pct": 25}
+                    service.save_plugin_state(state)
+                    quota = service.get_pool_overview()["accounts"][0]["quota"]
+                    if offset <= 0:
+                        self.assertFalse(quota["uncertain"])
+                        self.assertLessEqual(quota["fetched_at"], now)
+                    else:
+                        self.assertTrue(quota["uncertain"])
+                        self.assertIsNone(quota["fetched_at"])
+
     def test_corrupt_quota_fields_stay_isolated_and_can_be_refreshed(self) -> None:
         first, second = self._seed_primary_and_secondary()
         self._refresh(first, self._usage(12))
@@ -1673,6 +1691,52 @@ class CodexMultiAccountSuite(unittest.TestCase):
             for w in usage.windows
         )
         return replace(usage, fetched_at=stamp, windows=windows, raw=raw)
+
+    def test_ping_retries_only_the_failed_account_and_stops_on_shared_write_failure(self):
+        ping, first, second = self._ping_setup()
+        self.assertTrue(ping.configure(second, mode="reset", model="small")["ok"])
+        base = int(time.time()) + 1
+        prepare = ping._prepared_token
+
+        def fail_first(pool, entry):
+            if entry.id == first:
+                raise OSError("one account")
+            return prepare(pool, entry)
+
+        with (
+            patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._sample(time.time())),
+            patch.object(ping, "send_ping", return_value="answered") as send,
+            patch.object(ping, "_prepared_token", side_effect=fail_first),
+        ):
+            with patch.object(service, "save_plugin_state", side_effect=OSError("shared state")), self.assertRaises(OSError):
+                ping.tick()
+            send.assert_not_called()
+            with self.assertLogs(ping.logger, level="WARNING") as logged:
+                for elapsed in (0, 15, 30, 61, 75):
+                    with patch("time.time", return_value=base + elapsed):
+                        ping.tick()
+            self.assertEqual(len(logged.records), 1)
+            configs = service.load_plugin_state()["auto_ping"]
+            self.assertEqual(configs[first]["reason"], "preparation_failed")
+            self.assertGreater(configs[first]["next"], base + 75)
+            self.assertNotIn("last", configs[first])
+            self.assertEqual(configs[second]["count"], 1)
+            send.assert_called_once_with(load_pool("openai-codex").entries()[1].runtime_api_key, "small")
+
+        with (
+            patch("time.time", return_value=base + 901),
+            patch.object(service, "fetch_account_usage", return_value=self._sample(base + 901)),
+            patch.object(ping, "_observe", side_effect=ValueError("bad window")),
+            patch.object(ping, "send_ping") as send,
+            self.assertLogs(ping.logger, level="WARNING") as logged,
+        ):
+            ping.tick()
+            send.assert_not_called()
+        self.assertEqual(len(logged.records), 1)
+        configs = service.load_plugin_state()["auto_ping"]
+        self.assertGreater(configs[first]["next"], base + 901)
+        self.assertNotIn("last", configs[first])
+        self.assertNotIn("verify", configs[second])
 
     def test_ping_requires_two_idle_samples_and_checks_the_stream(self):
         ping, first, second = self._ping_setup()

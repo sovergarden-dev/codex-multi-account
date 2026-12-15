@@ -50,6 +50,7 @@ const REFRESH_INTERVAL_PRESETS = [1, 3, 5, 10, 15, 30, 60]
 const LOW_QUOTA_WARN_PCT = 10
 const PREFETCH_COOLDOWN_MS = 30_000
 const lastPrefetchByProfile = new Map()
+const quotaChecks = new Map()
 
 const MESSAGES = {
   en: {
@@ -178,6 +179,7 @@ const MESSAGES = {
     moreActions: 'More actions',
     reconnectPrimary: 'Reconnect in Settings → Providers → Accounts.',
     pingModel: 'Model for this account',
+    autoChange: (saved, next) => 'Saved model: ' + saved + '. Saving will switch to ' + next + '.',
     checkingModels: 'Checking available models…',
     unavailableModel: 'This model is unavailable. Choose another model or Auto.',
     modelChanged: 'The model list changed. Refresh it before saving.',
@@ -191,6 +193,7 @@ const MESSAGES = {
       interval: 'Waiting for the next window', quota: 'Missing fresh 5-hour or weekly quota', weekly: 'Weekly quota exhausted',
       active: 'Window already active', parked: 'Account off', cooldown: 'Cooling down', restricted: 'Model restricted',
       login: 'Sign-in in progress', borrowed: 'Open the profile that owns this pool', reconnect: 'Reconnect this account',
+      preparation_failed: 'Account check failed. Will retry automatically.',
       endpoint: 'Requires the official Codex endpoint', reset_pending: 'Reset pending', catalog: 'Could not verify models for this account.',
       attempt: 'Attempt recorded', answered: 'Model replied', confirmed: 'New window confirmed', unknown: 'Unconfirmed', failed: 'Request failed', limited: 'Rate limited'
     },
@@ -251,6 +254,7 @@ const MESSAGES = {
       en: 'English'
     },
     refreshedToast: 'Refreshed ChatGPT 5h / 7d usage windows.',
+    refreshMixed: (updated, pending) => 'Updated: ' + updated + ' · Still checking: ' + pending,
     addModalTitle: 'Add ChatGPT / Codex Account',
     reauthModalTitle: label => `Re-authenticate "${label}"`,
     addModalDesc: 'Adds an independent OAuth credential directly into Hermes credential_pool["openai-codex"] without overwriting existing accounts.',
@@ -448,6 +452,7 @@ const MESSAGES = {
     moreActions: 'Thêm thao tác',
     reconnectPrimary: 'Kết nối lại trong Cài đặt → Nhà cung cấp → Tài khoản.',
     pingModel: 'Model cho tài khoản này',
+    autoChange: (saved, next) => 'Đang dùng ' + saved + '. Khi lưu sẽ chuyển sang ' + next + '.',
     checkingModels: 'Đang kiểm tra model…',
     unavailableModel: 'Model này chưa khả dụng. Hãy chọn model khác hoặc Auto.',
     modelChanged: 'Danh sách model đã thay đổi. Hãy tải lại trước khi lưu.',
@@ -461,6 +466,7 @@ const MESSAGES = {
       interval: 'Chờ cửa sổ tiếp theo', quota: 'Thiếu số liệu mới của 5 giờ hoặc tuần', weekly: 'Hết hạn mức tuần',
       active: 'Cửa sổ đang hoạt động', parked: 'Tài khoản đang tắt', cooldown: 'Đang chờ hồi', restricted: 'Model bị giới hạn',
       login: 'Đang đăng nhập', borrowed: 'Mở hồ sơ sở hữu pool', reconnect: 'Đăng nhập lại tài khoản',
+      preparation_failed: 'Kiểm tra tài khoản thất bại. Gateway sẽ tự thử lại.',
       endpoint: 'Cần kết nối trực tiếp với Codex', reset_pending: 'Chờ xác nhận Reset', catalog: 'Chưa xác minh được model của tài khoản này.',
       attempt: 'Đã ghi nhận lượt thử', answered: 'Model đã trả lời', confirmed: 'Đã xác nhận cửa sổ mới', unknown: 'Chưa xác nhận', failed: 'Yêu cầu thất bại', limited: 'Bị giới hạn lượt gọi'
     },
@@ -529,6 +535,7 @@ const MESSAGES = {
       en: 'English'
     },
     refreshedToast: 'Đã cập nhật số liệu hạn mức 5 giờ / 7 ngày từ OpenAI.',
+    refreshMixed: (updated, pending) => 'Đã cập nhật ' + updated + ' · Đang kiểm tra ' + pending,
     addModalTitle: 'Thêm tài khoản ChatGPT / Codex',
     reauthModalTitle: label => `Đăng nhập lại "${label}"`,
     addModalDesc: 'Thêm tài khoản OAuth độc lập trực tiếp vào kho credential_pool["openai-codex"] mà không ghi đè các tài khoản đang có.',
@@ -609,8 +616,11 @@ function errorText(error, fallback) {
 
 function notifyRefresh(result, copy) {
   const failed = Object.keys(result?.errors || {}).length
+  const mixed = result?.updated > 0 && result.in_progress > 0
+  if (mixed) host.notify(copy.refreshMixed(result.updated, result.in_progress))
   if (failed) host.notifyError(copy.partial(failed))
-  else if (result?.updated > 0) host.notify(copy.refreshedToast)
+  if (failed || mixed) return
+  if (result?.updated > 0) host.notify(copy.refreshedToast)
   else host.notify(result?.in_progress ? copy.refreshBusy : copy.refreshSkipped)
 }
 
@@ -1625,7 +1635,7 @@ function RedeemResetDialog({ account, open, onClose, onRedeem, copy }) {
   )
 }
 
-function PingDialog({ account, initial, ctx, copy, lang, onClose, onSaved, onReview }) {
+function PingDialog({ account, initial, pool, ctx, copy, lang, onClose, onSaved, onReview }) {
   const current = initial.auto_ping || { mode: 'off' }
   const revision = current.revision || ''
   const [conflict, setConflict] = useState(false)
@@ -1675,7 +1685,7 @@ function PingDialog({ account, initial, ctx, copy, lang, onClose, onSaved, onRev
       if (!cancelled) setInvalid(true)
     })
     return () => { cancelled = true }
-  }, [mode, schedule, allowed, account.id, account.auto_ping?.last, account.auto_ping?.slot, account.auto_ping?.reason, ctx, zones])
+  }, [mode, schedule, allowed, account.id, account.auto_ping?.last, account.auto_ping?.slot, account.auto_ping?.reason, pool?.paused, pool?.daily_max, pool?.configured, ctx, zones])
 
   useEffect(() => {
     if (!active || !allowed) return
@@ -1799,6 +1809,8 @@ function PingDialog({ account, initial, ctx, copy, lang, onClose, onSaved, onRev
               ...models.map(slug => h('option', { key: slug, value: slug }, slug))
             )
           ),
+          model === 'auto' && current.model && suggested && current.model !== suggested &&
+            h('p', { role: 'status', className: 'break-all text-xs text-muted-foreground' }, copy.autoChange(current.model, suggested)),
           !catalog && !error && h('span', { role: 'status' }, copy.checkingModels),
           !catalog && error && h(Button, { size: 'sm', variant: 'outline', onClick: () => setReload(n => n + 1) }, copy.retryBtn),
           catalog && !available && h('span', { role: 'alert' }, copy.unavailableModel),
@@ -2112,9 +2124,54 @@ function AccountCard({
   )
 }
 
+function newestPoolState(current, incoming) {
+  return current?.snapshot_us > incoming?.snapshot_us ? current : incoming
+}
+
+function applyPoolState(client, queryKey, next) {
+  if (!Array.isArray(next?.accounts)) {
+    void client.invalidateQueries({ queryKey, exact: true })
+    return client.getQueryData(queryKey)
+  }
+  // Older protocol 7 servers cannot order reads and writes by snapshot time.
+  if (next.snapshot_us == null) void client.cancelQueries({ queryKey, exact: true })
+  return client.setQueryData(queryKey, current => newestPoolState(current, next))
+}
+
+async function refreshStaleQuota(ctx, queryKey) {
+  const profile = queryKey.at(-1)
+  const previous = queryClient.getQueryState(queryKey)
+  const check = { observed: 0 }
+  quotaChecks.set(profile, check)
+  let next
+  try {
+    next = await ctx.rest('/refresh-quota', { method: 'POST', body: { force: false } })
+  } catch {
+    // A lost reply can still follow a successful quota update.
+    next = null
+  } finally {
+    quotaChecks.delete(profile)
+  }
+  const current = queryClient.getQueryState(queryKey)
+  const result = next?.refresh_result
+  const complete = Array.isArray(next?.accounts) && next.accounts.length === next.summary?.total &&
+    next.diagnostics?.protocol === PROTOCOL && next.settings && next.chat_model && next.quota_stale === false &&
+    Number.isInteger(result?.updated) && result.updated >= 0 && !result.in_progress && !Object.keys(result.errors || {}).length
+  const concurrent = previous?.dataUpdateCount !== current?.dataUpdateCount ||
+    current?.fetchStatus === 'fetching' || queryClient.isMutating() > 0 ||
+    check.observed > (next?.snapshot_us || 0) || previous?.data?.snapshot_us > next?.snapshot_us
+  if (complete && !concurrent) {
+    applyPoolState(queryClient, queryKey, next)
+  } else {
+    await queryClient.invalidateQueries({ queryKey, exact: true })
+  }
+  return true
+}
+
 function usePoolState(ctx, queryKey) {
   const query = useQuery({
     queryKey,
+    structuralSharing: newestPoolState,
     queryFn: () => ctx.rest('/state'),
     staleTime: 15_000,
     refetchInterval: current => {
@@ -2129,11 +2186,7 @@ function usePoolState(ctx, queryKey) {
       queryKey: [...queryKey, 'refresh'],
       staleTime: 10_000,
       retry: false,
-      queryFn: async () => {
-        await ctx.rest('/refresh-quota', { method: 'POST', body: { force: false } })
-        await queryClient.invalidateQueries({ queryKey, exact: true })
-        return true
-      }
+      queryFn: () => refreshStaleQuota(ctx, queryKey)
     }).catch(() => queryClient.invalidateQueries({ queryKey, exact: true, refetchType: 'none' }))
   }, [ctx, queryKey, due, query.dataUpdatedAt])
   return query
@@ -2221,12 +2274,9 @@ function ProfileSettings({ ctx, activeProfile }) {
   const copy = MESSAGES[lang] || MESSAGES.en
 
   const refreshPoolState = (nextData, triggerReadinessCheck = false) => {
-    if (nextData && typeof nextData === 'object' && Array.isArray(nextData.accounts)) {
-      qc.setQueryData(queryKey, nextData)
-    } else {
-      qc.invalidateQueries({ queryKey: QUERY_ROOT })
-    }
+    const latest = applyPoolState(qc, queryKey, nextData)
     invalidateModelAndReadinessCaches(qc, triggerReadinessCheck)
+    return latest
   }
 
   const runAction = useMutation({
@@ -2629,10 +2679,10 @@ function ProfileSettings({ ctx, activeProfile }) {
     }),
     pingAccount && data.diagnostics?.protocol === PROTOCOL && !data.diagnostics?.restart_required && h(PingDialog, {
       key: pingAccount.id + ':' + (pingTarget.auto_ping?.revision || ''),
-      initial: pingTarget, account: pingAccount, ctx, copy, lang, onSaved: refreshPoolState, onClose: () => setPingTarget(null),
+      initial: pingTarget, account: pingAccount, pool: data.ping_pool, ctx, copy, lang, onSaved: refreshPoolState, onClose: () => setPingTarget(null),
       onReview: updated => {
-        refreshPoolState(updated)
-        setPingTarget(updated.accounts.find(a => a.id === pingAccount.id) || null)
+        const latest = refreshPoolState(updated)
+        setPingTarget(latest?.accounts?.find(a => a.id === pingAccount.id) || null)
       }
     }),
     h(ConfirmDialog, {
@@ -2736,6 +2786,7 @@ function decorateCodexModelMenuRow(ctx, row) {
       lastPrefetchByProfile.set(profileKey, now)
       void queryClient.prefetchQuery({
         queryKey: key,
+        structuralSharing: newestPoolState,
         queryFn: () => ctx.rest('/state'),
         staleTime: 60_000
       })
@@ -2769,8 +2820,20 @@ export default {
   id: PLUGIN_ID,
   name: 'Codex Multi-Account',
   register(ctx) {
-    const syncUiCaches = () => {
-      queryClient.invalidateQueries({ queryKey: QUERY_ROOT })
+    const syncUiCaches = event => {
+      const observed = event?.payload?.reason === 'quota' && event.payload.observed_us
+      queryClient.invalidateQueries({
+        queryKey: QUERY_ROOT,
+        predicate: query => {
+          if (query.queryKey.length !== QUERY_ROOT.length + 1) return false
+          if (!observed) return true
+          if (query.state.data?.snapshot_us >= observed) return false
+          const check = quotaChecks.get(query.queryKey.at(-1))
+          if (!check) return true
+          check.observed = Math.max(check.observed, observed)
+          return false
+        }
+      })
       invalidateModelAndReadinessCaches(queryClient, false)
     }
 

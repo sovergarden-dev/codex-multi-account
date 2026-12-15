@@ -414,6 +414,32 @@ def confirm_from_usage(state, entry, previous, quota):
     _record(state, entry.id, "confirmed")
 
 
+def _check_window(entry, cfg, quota, now, token):
+    scheduled = cfg["mode"] == "schedule"
+    if cfg.get("verify"):
+        if cfg["verify"] is True and _matches_attempt(cfg, entry, quota) and quota["session_used_pct"] == 0:
+            cfg.update(verify="second", next=now + SAMPLE)
+            return
+        cfg.pop("verify")
+        _wait(cfg, "interval", cfg["last"] + WINDOW)
+    elif not scheduled and now < cfg.get("last", 0) + WINDOW:
+        _wait(cfg, "interval", cfg["last"] + WINDOW)
+    elif _observe(entry, cfg, quota, now):
+        if scheduled:
+            earliest = ping_schedule.earliest(cfg, cfg["slot"])
+            if now < earliest:
+                cfg["next"] = earliest
+                return
+        return token, cfg["model"], entry.request_count, quota
+    if scheduled:
+        if cfg.get("sample"):
+            cfg["next"] = max(ping_schedule.earliest(cfg, cfg["slot"]), cfg["sample"] + 30)
+        elif cfg.get("reason") == "active" and now < cfg["next"] <= cfg["slot"] + 15:
+            cfg["next"] = max(cfg["slot"], cfg["next"] + 1)
+        else:
+            _queue_slot(cfg, now, skip=True)
+
+
 def _check(key, revision, running):
     snap = _snapshot(key, revision)
     if not snap:
@@ -434,7 +460,11 @@ def _check(key, revision, running):
     reason = _blocked(entry, state, now, cfg["model"])
     if reason in ("parked", "borrowed") or not running():
         return
-    token = None if reason else _prepared_token(pool, entry)
+    try:
+        token = None if reason else _prepared_token(pool, entry)
+    except Exception as exc:
+        logger.warning("Auto-ping account preparation failed (%s)", type(exc).__name__)
+        token, reason = None, "preparation_failed"
     if token and running():
         fresh = _snapshot(key, revision)
         if not fresh or fresh[3].runtime_api_key != token or _blocked(fresh[3], fresh[0], time.time(), cfg["model"]):
@@ -459,29 +489,19 @@ def _check(key, revision, running):
             return
         if reason or not token or entry.runtime_api_key != token:
             _wait(cfg, reason or "reconnect", now + RETRY)
-        elif cfg.get("verify"):
-            if cfg.pop("verify") is True and _matches_attempt(cfg, entry, quota) and quota["session_used_pct"] == 0:
-                cfg.update(verify="second", next=now + SAMPLE)
-                service.save_plugin_state(state)
-                return
-            _wait(cfg, "interval", cfg["last"] + WINDOW)
-        elif not scheduled and now < cfg.get("last", 0) + WINDOW:
-            _wait(cfg, "interval", cfg["last"] + WINDOW)
-        elif _observe(entry, cfg, quota, now):
-            if scheduled:
-                earliest = ping_schedule.earliest(cfg, cfg["slot"])
-                if now < earliest:
-                    cfg["next"] = earliest
-                    service.save_plugin_state(state)
-                    return
-            return token, cfg["model"], entry.request_count, quota
-        if scheduled:
-            if cfg.get("sample"):
-                cfg["next"] = max(ping_schedule.earliest(cfg, cfg["slot"]), cfg["sample"] + 30)
-            elif cfg.get("reason") == "active" and now < cfg["next"] <= cfg["slot"] + 15:
-                cfg["next"] = max(cfg["slot"], cfg["next"] + 1)
-            else:
+            if scheduled and not cfg.get("verify"):
                 _queue_slot(cfg, now, skip=True)
+        else:
+            candidate = cfg.copy()
+            try:
+                claim = _check_window(entry, candidate, quota, now, token)
+            except Exception as exc:
+                logger.warning("Auto-ping window check failed (%s)", type(exc).__name__)
+                _wait(cfg, "preparation_failed", now + RETRY)
+            else:
+                if claim:
+                    return claim
+                state["auto_ping"][key] = candidate
         service.save_plugin_state(state)
     return None
 
@@ -517,7 +537,8 @@ def _dispatch(key, revision, token, model, requests, quota, running):
         service.save_plugin_state(state)
     try:
         result = send_ping(token, model)
-    except (OSError, httpx.HTTPError, ValueError):
+    except Exception as exc:
+        logger.warning("Auto-ping response unavailable (%s)", type(exc).__name__)
         result = "unknown"
     with locked_pool():
         state = service.load_plugin_state()
