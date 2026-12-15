@@ -31,6 +31,8 @@ from .service import (
 
 def _format_pct(value: Any) -> str:
     if isinstance(value, (int, float)):
+        if 0 < value < 1:
+            return "<1%"
         if 99 < value < 100:
             return ">99%"
         return f"{round(float(value))}%"
@@ -91,7 +93,7 @@ def format_pool_status_text(overview: dict[str, Any]) -> str:
         banked_part = f" · resets_banked:{banked}" if banked > 0 else ""
         lines.append(
             f"  #{acc['index']} {acc['label']}{plan_part}{email_part} · {status_label} · "
-            f"5h:{session} 7d:{weekly}{banked_part} · "
+            f"Used 5h:{session} 7d:{weekly}{banked_part} · "
             f"reqs:{acc['request_count']} (id:{acc['id']}){seat_part}"
         )
         ping = acc.get("auto_ping", {})

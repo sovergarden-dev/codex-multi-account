@@ -92,7 +92,7 @@ async function mount(t, state = fixture(), respond = () => state) {
       return h('div', null, ...choices.map(item => h('button', { key: item, onClick: () => onValueChange(item) }, item)))
     },
     SelectContent: box, SelectItem: box, SelectTrigger: box, SelectValue: box, Separator: box, StatusDot: box,
-    Textarea: box, Tip: box, ToggleRow: box, cn: (...args) => args.filter(Boolean).join(' '),
+    Textarea: box, Tip: ({ label, children }) => h('div', { 'data-tip': label }, children), ToggleRow: box, cn: (...args) => args.filter(Boolean).join(' '),
     host: { state: { profile: { get: () => 'default' }, model: { get: () => 'model-a' } }, notify: message => notices.push(message), notifyError: message => notices.push(message) },
     icons: {}, isSubmitEnter: () => false, pluginSettingsHref: s => s, relativeTime: () => 'now',
     queryClient: client, useI18n: () => ({ locale: state.settings.ui_language }), useQuery, useQueryClient,
@@ -277,6 +277,34 @@ test('Vietnamese diagnostics flag an old backend and show model-specific availab
   assert.match(document.querySelector('[role=alert]:last-child').textContent, /khởi động lại Hermes Gateway/)
 })
 
+for (const [lang, priority, pinned, left] of [
+  ['en', 'Pool priority #1', 'Main chat pinned to #2', '84% left'],
+  ['vi', 'Ưu tiên nhóm #1', 'Chat chính ghim #2', 'Còn 84%']
+]) {
+  test('the GPT tooltip distinguishes a pinned chat from pool priority in ' + lang, async t => {
+    const data = fixture()
+    data.settings.ui_language = lang
+    data.accounts[0].quota = { weekly_used_pct: 16 }
+    data.accounts[1].assigned_seat_id = 'codex-bob'
+    Object.assign(data.chat_model, { provider: 'codex-bob', using_codex_seat: true, using_codex_pool: false, pinned_account_label: 'bob' })
+    await mount(t, data)
+    const chip = [...document.querySelectorAll('button')].find(b => b.textContent.startsWith('GPT '))
+    assert.equal(chip.textContent, 'GPT 2/2 · → #1 · 84%')
+    const tip = chip.closest('[data-tip]').getAttribute('data-tip')
+    assert.ok(tip.includes(priority))
+    assert.ok(tip.includes(pinned))
+    assert.ok(tip.includes(left))
+  })
+}
+
+test('the tooltip identifies a chat provider outside the shared pool', async t => {
+  const data = fixture()
+  Object.assign(data.chat_model, { using_any_codex: false, using_codex_pool: false, provider: 'other' })
+  await mount(t, data)
+  const chip = [...document.querySelectorAll('button')].find(b => b.textContent.startsWith('GPT '))
+  assert.match(chip.closest('[data-tip]').getAttribute('data-tip'), /Main chat uses other/)
+})
+
 for (const [quota, expected] of [
   [{ session_used_pct: 75, weekly_used_pct: 16 }, '25%/84%'],
   [{ session_used_pct: 0, weekly_used_pct: 16 }, '100%/84%'],
@@ -293,6 +321,27 @@ for (const [quota, expected] of [
     assert.equal(chip?.textContent, 'GPT 2/2 · → #1' + (expected ? ' · ' + expected : ''))
   })
 }
+
+test('quota actions report skipped, concurrent, removed and updated accounts accurately', async t => {
+  const data = fixture()
+  const results = [{ updated: 0, skipped: 2 }, { updated: 0, in_progress: 1 }, null, { updated: 1 }]
+  const { click, notices, widgets } = await mount(t, data, url => {
+    if (url !== '/refresh-quota') return data
+    const result = results.shift()
+    if (!result) throw new Error('400: account_not_found')
+    return { ...data, refresh_result: result }
+  })
+  await click('Refresh All Quotas')
+  await act(async () => widgets['refresh-quotas'].data.run())
+  await click('Check Quota')
+  await click('Check Quota')
+  assert.deepEqual(notices, [
+    'No quota updates were needed or available.',
+    'A quota check is already in progress.',
+    'This account is no longer in the list. Check the updated accounts.',
+    'Refreshed ChatGPT 5h / 7d usage windows.'
+  ])
+})
 
 test('an overdue Reset identifies the account to re-enable and refresh', async t => {
   const data = fixture()

@@ -84,6 +84,8 @@ const MESSAGES = {
     switchFailed: 'Could not switch chat. Check account and model availability.',
     switchDone: 'Main chat now uses the Codex pool.',
     quotaFailed: 'Could not update quota. Check your connection and retry.',
+    refreshBusy: 'A quota check is already in progress.',
+    refreshSkipped: 'No quota updates were needed or available.',
     balanceFailed: 'Could not balance the pool. Check for an account with verified quota.',
     balanceDone: 'Updated the preferred account.',
     incomparable: 'Priority kept. These accounts have no shared quota window to compare.',
@@ -123,7 +125,10 @@ const MESSAGES = {
     autoResetDesc: 'Only after the default Codex pool returns HTTP 429 for a request and every account is confirmed exhausted. Other cases require manual confirmation.',
     reviewOrder: 'Use the arrows to set priority, even while an account is out of quota.',
     partial: count => `Could not update ${count} account(s). Last known values are shown.`,
-    expected: (slot, label) => `Next priority #${slot} · ${label}`,
+    expected: (slot, label) => 'Pool priority #' + slot + ' · ' + label,
+    pinnedChat: slot => 'Main chat pinned to #' + slot,
+    pinUnavailable: 'The pinned account is unavailable.',
+    externalChat: provider => 'Main chat uses ' + provider + '. Quotas refer to the Codex pool.',
     resetTime: when => `Resets ${when}`,
     emptyQuota: 'No eligible account',
     clearLimit: 'Clear restriction',
@@ -348,6 +353,8 @@ const MESSAGES = {
     switchFailed: 'Chưa chuyển được cuộc trò chuyện. Hãy kiểm tra tài khoản và model.',
     switchDone: 'Chat mặc định đã chuyển sang Codex Pool.',
     quotaFailed: 'Chưa cập nhật được hạn mức. Hãy kiểm tra kết nối rồi thử lại.',
+    refreshBusy: 'Đang có lượt kiểm tra hạn mức.',
+    refreshSkipped: 'Chưa có hạn mức nào cần cập nhật hoặc đủ điều kiện để kiểm tra.',
     balanceFailed: 'Chưa thể cân bằng. Hãy kiểm tra lại hạn mức các tài khoản.',
     balanceDone: 'Đã cập nhật tài khoản ưu tiên.',
     incomparable: 'Giữ thứ tự vì các tài khoản thiếu dữ liệu cùng cửa sổ hạn mức để so sánh.',
@@ -387,7 +394,10 @@ const MESSAGES = {
     autoResetDesc: 'Chỉ dùng vé khi yêu cầu qua Codex Pool mặc định gặp lỗi 429 và tất cả tài khoản đều đã xác nhận hết hạn mức. Trường hợp khác cần bạn xác nhận.',
     reviewOrder: 'Dùng mũi tên để đặt thứ tự ưu tiên, kể cả khi tài khoản đang hết hạn mức.',
     partial: count => `Chưa cập nhật được ${count} tài khoản. Đang hiển thị số liệu gần nhất.`,
-    expected: (slot, label) => `Ưu tiên tiếp theo #${slot} · ${label}`,
+    expected: (slot, label) => 'Ưu tiên nhóm #' + slot + ' · ' + label,
+    pinnedChat: slot => 'Chat chính ghim #' + slot,
+    pinUnavailable: 'Tài khoản đã ghim hiện chưa dùng được.',
+    externalChat: provider => 'Chat chính dùng ' + provider + '. Hạn mức hiển thị thuộc nhóm Codex.',
     resetTime: when => `Hồi lúc ${when}`,
     emptyQuota: 'Chưa có tài khoản phù hợp',
     clearLimit: 'Gỡ giới hạn',
@@ -593,6 +603,13 @@ const MESSAGES = {
 function errorText(error, fallback) {
   const detail = error?.message
   return detail && detail !== fallback ? fallback + ' ' + detail : fallback
+}
+
+function notifyRefresh(result, copy) {
+  const failed = Object.keys(result?.errors || {}).length
+  if (failed) host.notifyError(copy.partial(failed))
+  else if (result?.updated > 0) host.notify(copy.refreshedToast)
+  else host.notify(result?.in_progress ? copy.refreshBusy : copy.refreshSkipped)
 }
 
 function balanceMessage(result, copy) {
@@ -2239,16 +2256,14 @@ function ProfileSettings({ ctx, activeProfile }) {
       }).then(res => ({ res, silent })),
     onSuccess: ({ res, silent }) => {
       refreshPoolState(res, false)
-      if (!silent) {
-        const failed = Object.keys(res?.refresh_result?.errors || {}).length
-        if (failed) host.notifyError(copy.partial(failed))
-        else host.notify(copy.refreshedToast)
-      }
+      if (!silent) notifyRefresh(res?.refresh_result, copy)
     },
     onError: (err, vars) => {
-      if (!vars?.silent) {
-        host.notifyError(errorText(err, copy.quotaFailed))
+      if (err?.message?.includes('account_not_found')) {
+        host.notifyError(copy.accountGone)
+        return qc.invalidateQueries({ queryKey })
       }
+      if (!vars?.silent) host.notifyError(errorText(err, copy.quotaFailed))
     }
   })
 
@@ -2657,13 +2672,17 @@ function CodexPoolStatusbarChip({ ctx }) {
   const low = windows.some(({ left }) => left <= LOW_QUOTA_WARN_PCT)
   const tone = healthy === 0 ? 'bad' : low || preferred?.quota?.uncertain ? 'warn' : 'good'
   const primary = accounts[0]
+  const chat = data.chat_model
+  const pinned = chat?.using_codex_seat && accounts.find(a => a.assigned_seat_id === chat.provider)
   const tipText = [
     copy.poolCounts(data.summary.total, total, healthy),
     preferred ? copy.expected(preferred.index, preferred.label) : copy.readyBadge(healthy, total),
-    ...windows.map(({ label }, i) => copy[label] + ' ' + percentages[i]),
+    ...windows.map(({ label, left }) => copy[label] + ' · ' + copy.quotaLeft(displayPercent(left))),
     preferred?.index > 1 && '#1 ' + statusMeta(primary, data.summary.next_slot, copy, lang).text,
     data.summary.model,
-    data.chat_model?.provider && copy.defaultProvider + ' · ' + data.chat_model.provider,
+    pinned && copy.pinnedChat(pinned.index),
+    chat?.seat_paused && copy.pinUnavailable,
+    chat?.provider && !chat.using_codex_seat && !chat.using_codex_pool && copy.externalChat(chat.provider),
     primary?.status === 'quota_exhausted' && primary.cooldown_remaining_seconds &&
       copy.resetTime(formatExactResetWallClock(Date.now() + primary.cooldown_remaining_seconds * 1000, lang)),
     preferred?.quota?.uncertain && copy.unknown
@@ -2835,9 +2854,7 @@ export default {
               .then(res => {
                 syncUiCaches()
                 const copy = MESSAGES[resolveUiLang(res.settings?.ui_language, 'en')] || MESSAGES.en
-                const failed = Object.keys(res.refresh_result?.errors || {}).length
-                if (failed) host.notifyError(copy.partial(failed))
-                else host.notify(copy.refreshedToast)
+                notifyRefresh(res.refresh_result, copy)
               })
               .catch(err => host.notifyError(errorText(err, paletteCopy().quotaFailed)))
           }

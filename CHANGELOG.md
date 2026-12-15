@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Changed
 - Show when Auto-ping can next run, with the five-hour minimum and skipped slots reflected in the preview.
+- Label CLI percentages as used and distinguish pool priority, pinned chats and external providers in the Desktop quota tooltip.
 - Default new Auto-ping configurations to Auto, show the verified model in the picker and enable with Save. Preserve existing manual selections.
 - Highlight enabled accounts in green and active Auto-ping in amber. Show shorter quota labels, remaining allowances and relative times in the selected language.
 - Show remaining five-hour and weekly quota side by side in the GPT status bar, with window labels on hover and a single percentage when only one window is reported.
@@ -30,6 +31,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Reject conflicting Auto-ping edits from stale windows and preserve pending checks on identical retries. Update Desktop and Gateway together for protocol 7.
 - Keep uncertain Reset credits on hold while letting other accounts resume eligible pings after the old window expires.
 - Count Auto-ping attempts at dispatch and preserve the five-hour hold if a reply is lost.
+- Serialize plugin configuration updates and use the same model eligibility in Balance and the dashboard.
+- Distinguish skipped and concurrent quota checks from successful reads. Reject empty or missing target IDs.
 - Validate an existing Desktop package marker before replacing runtime files.
 - Match Desktop account actions by exact ID. Refresh the list when an account disappears, even if another account has the old ID as its label.
 - Preserve pending quota checks and scheduled times when saving unchanged Auto-ping settings.

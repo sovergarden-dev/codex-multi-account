@@ -226,44 +226,45 @@ def read_plugin_settings() -> dict[str, Any]:
 
 
 def update_plugin_settings(updates: dict[str, Any]) -> dict[str, Any]:
-    cfg = load_config()
-    plugins_block = cfg.setdefault("plugins", {})
-    if not isinstance(plugins_block, dict):
-        plugins_block = {}
-        cfg["plugins"] = plugins_block
-    entries_block = plugins_block.setdefault("entries", {})
-    if not isinstance(entries_block, dict):
-        entries_block = {}
-        plugins_block["entries"] = entries_block
-    plugin_block = entries_block.setdefault(PLUGIN_ID, {})
-    if not isinstance(plugin_block, dict):
-        plugin_block = {}
-        entries_block[PLUGIN_ID] = plugin_block
-    settings_block = plugin_block.setdefault("settings", {})
-    if not isinstance(settings_block, dict):
-        settings_block = {}
-        plugin_block["settings"] = settings_block
+    with locked_pool():
+        cfg = load_config()
+        plugins_block = cfg.setdefault("plugins", {})
+        if not isinstance(plugins_block, dict):
+            plugins_block = {}
+            cfg["plugins"] = plugins_block
+        entries_block = plugins_block.setdefault("entries", {})
+        if not isinstance(entries_block, dict):
+            entries_block = {}
+            plugins_block["entries"] = entries_block
+        plugin_block = entries_block.setdefault(PLUGIN_ID, {})
+        if not isinstance(plugin_block, dict):
+            plugin_block = {}
+            entries_block[PLUGIN_ID] = plugin_block
+        settings_block = plugin_block.setdefault("settings", {})
+        if not isinstance(settings_block, dict):
+            settings_block = {}
+            plugin_block["settings"] = settings_block
 
-    if "expose_account_providers" in updates and updates["expose_account_providers"] is not None:
-        settings_block["expose_account_providers"] = bool(updates["expose_account_providers"])
-    if "auto_redeem_reset" in updates:
-        settings_block["auto_redeem_reset"] = updates["auto_redeem_reset"] is True
-    if "auto_promote_least_used" in updates and updates["auto_promote_least_used"] is not None:
-        settings_block["auto_promote_least_used"] = bool(updates["auto_promote_least_used"])
-    if "quota_refresh_minutes" in updates and updates["quota_refresh_minutes"] is not None:
-        try:
-            minutes = max(1, min(int(updates["quota_refresh_minutes"]), 120))
-            settings_block["quota_refresh_minutes"] = minutes
-        except (TypeError, ValueError):
-            return {"ok": False, "error": "quota_refresh_minutes must be an integer between 1 and 120."}
-    if "ui_language" in updates and updates["ui_language"] is not None:
-        lang = str(updates["ui_language"]).strip().lower()
-        if lang not in SUPPORTED_UI_LANGUAGES:
-            allowed = ", ".join(sorted(SUPPORTED_UI_LANGUAGES))
-            return {"ok": False, "error": f"ui_language must be one of: {allowed}."}
-        settings_block["ui_language"] = lang
+        if "expose_account_providers" in updates and updates["expose_account_providers"] is not None:
+            settings_block["expose_account_providers"] = bool(updates["expose_account_providers"])
+        if "auto_redeem_reset" in updates:
+            settings_block["auto_redeem_reset"] = updates["auto_redeem_reset"] is True
+        if "auto_promote_least_used" in updates and updates["auto_promote_least_used"] is not None:
+            settings_block["auto_promote_least_used"] = bool(updates["auto_promote_least_used"])
+        if "quota_refresh_minutes" in updates and updates["quota_refresh_minutes"] is not None:
+            try:
+                minutes = max(1, min(int(updates["quota_refresh_minutes"]), 120))
+                settings_block["quota_refresh_minutes"] = minutes
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "quota_refresh_minutes must be an integer between 1 and 120."}
+        if "ui_language" in updates and updates["ui_language"] is not None:
+            lang = str(updates["ui_language"]).strip().lower()
+            if lang not in SUPPORTED_UI_LANGUAGES:
+                allowed = ", ".join(sorted(SUPPORTED_UI_LANGUAGES))
+                return {"ok": False, "error": f"ui_language must be one of: {allowed}."}
+            settings_block["ui_language"] = lang
 
-    save_config(cfg)
+        save_config(cfg)
     from .virtual_providers import sync_virtual_providers
 
     sync_virtual_providers()
@@ -276,13 +277,14 @@ def set_pool_strategy(strategy: str) -> dict[str, Any]:
     if clean not in SUPPORTED_POOL_STRATEGIES:
         allowed = ", ".join(sorted(SUPPORTED_POOL_STRATEGIES))
         return {"ok": False, "error": f"Unsupported strategy '{strategy}'. Expected one of: {allowed}."}
-    cfg = load_config()
-    strategies = cfg.setdefault("credential_pool_strategies", {})
-    if not isinstance(strategies, dict):
-        strategies = {}
-        cfg["credential_pool_strategies"] = strategies
-    strategies[CODEX_PROVIDER_ID] = clean
-    save_config(cfg)
+    with locked_pool():
+        cfg = load_config()
+        strategies = cfg.setdefault("credential_pool_strategies", {})
+        if not isinstance(strategies, dict):
+            strategies = {}
+            cfg["credential_pool_strategies"] = strategies
+        strategies[CODEX_PROVIDER_ID] = clean
+        save_config(cfg)
     notify_state_updated("strategy")
     return {"ok": True, "data": {"strategy": clean}}
 
@@ -426,18 +428,6 @@ def _fetch_single_entry_quota(entry: PooledCredential) -> dict:
     return {"ok": True, "data": data}
 
 
-def _comparable_windows(entries, cache, now):
-    shared = []
-    for name in ("weekly", "session"):
-        if all(
-            valid_percent(cache[entry.id].get(f"{name}_used_pct"))
-            and not inspect_quota(cache[entry.id], now)[f"{name}_reset_passed"]
-            for entry in entries
-        ):
-            shared.append(f"{name}_used_pct")
-    return shared
-
-
 def _read_current_main_model(cfg: dict[str, Any]) -> tuple[str, str]:
     model_block = cfg.get("model")
     if isinstance(model_block, str):
@@ -497,19 +487,19 @@ def _build_chat_model_status(accounts: list[dict[str, Any]], retired: list[str])
     }
 
 
-def _refresh_one(entry: PooledCredential, ttl: int, force: bool) -> tuple[bool, str | None]:
+def _refresh_one(entry: PooledCredential, ttl: int, force: bool) -> tuple[str, str | None]:
     key = (_state_file_path(), entry.id)
     with _STATE_LOCK:
         if key in SHARED_RUNTIME.refreshing:
-            return False, None
+            return "in_progress", None
         SHARED_RUNTIME.refreshing.add(key)
     try:
         state = load_plugin_state()
         if is_entry_parked(entry, set(state["parked_ids"])):
-            return False, None
+            return "skipped", None
         previous = state["quota_cache"].get(entry.id, {})
         if not force and not inspect_quota(previous, time.time(), ttl)["is_stale"]:
-            return False, None
+            return "skipped", None
         started = time.time()
         try:
             result = _fetch_single_entry_quota(entry)
@@ -522,16 +512,16 @@ def _refresh_one(entry: PooledCredential, ttl: int, force: bool) -> tuple[bool, 
             current = cache.get(entry.id, {})
             live = next((e for e in load_pool(CODEX_PROVIDER_ID).entries() if e.id == entry.id), None)
             if live is None or live.access_token != entry.access_token or live.last_status == STATUS_DEAD or is_entry_parked(live, set(latest["parked_ids"])):
-                return False, None
+                return "skipped", None
             if max(current.get("started_at", 0), current.get("invalidated_at", 0)) > started:
-                return False, None
+                return "skipped", None
             if current != previous and current.get("started_at", 0) >= started:
-                return False, None
+                return "skipped", None
             error = result.get("error")
             if result["ok"]:
                 data = result["data"]
                 if data["fetched_at"] < (current.get("fetched_at") or 0):
-                    return False, None
+                    return "skipped", None
                 for name in ("weekly", "session"):
                     field = f"{name}_used_pct"
                     if field not in data and current.get(field) == 100:
@@ -549,14 +539,16 @@ def _refresh_one(entry: PooledCredential, ttl: int, force: bool) -> tuple[bool, 
                 cache[entry.id] = {**data, "started_at": started}
                 auto_ping.confirm_from_usage(latest, live, current, cache[entry.id])
             save_plugin_state(latest)
-            return not error, error
+            return ("error" if error else "updated"), error
     finally:
         with _STATE_LOCK:
             SHARED_RUNTIME.refreshing.discard(key)
 
 
 def refresh_quotas(*, entry_id: str | None = None, force: bool = False) -> dict[str, Any]:
-    targets = {entry_id} if entry_id else None
+    if entry_id is not None and not entry_id.strip():
+        return {"ok": False, "error": "account_not_found"}
+    targets = {entry_id} if entry_id is not None else None
     return _refresh_accounts(targets, force=force, reason="quota")
 
 
@@ -564,17 +556,26 @@ def _refresh_accounts(targets: set[str] | None, *, force: bool, reason: str) -> 
     ttl = read_plugin_settings()["quota_refresh_minutes"] * 60
     updated = []
     errors = {}
+    in_progress = skipped = 0
     parked = set(load_plugin_state()["parked_ids"])
-    for entry in load_pool(CODEX_PROVIDER_ID).entries():
-        if entry.last_status == STATUS_DEAD or (targets is not None and entry.id not in targets):
+    entries = load_pool(CODEX_PROVIDER_ID).entries()
+    if targets is not None:
+        entries = [entry for entry in entries if entry.id in targets]
+        if not entries and reason == "quota":
+            return {"ok": False, "error": "account_not_found"}
+    for entry in entries:
+        if entry.last_status == STATUS_DEAD or is_entry_parked(entry, parked):
+            skipped += 1
             continue
-        if is_entry_parked(entry, parked):
-            continue
-        changed, error = _refresh_one(entry, ttl, force)
-        if changed:
-            updated.append(entry.id)
+        outcome, error = _refresh_one(entry, ttl, force)
         if error:
             errors[entry.id] = error
+        elif outcome == "updated":
+            updated.append(entry.id)
+        elif outcome == "in_progress":
+            in_progress += 1
+        else:
+            skipped += 1
     with locked_pool():
         state = load_plugin_state()
         benches_changed = reconcile_pauses(state)
@@ -589,6 +590,7 @@ def _refresh_accounts(targets: set[str] | None, *, force: bool, reason: str) -> 
         "ok": True,
         "data": {
             "updated": len(updated), "updated_ids": updated, "benches_changed": benches_changed,
+            "in_progress": in_progress, "skipped": skipped,
             "leader_rotated": False, "errors": errors,
         },
     }
@@ -1141,70 +1143,45 @@ def balance_least_used(*, refresh_if_stale: bool = False) -> dict[str, Any]:
 
 
 def _balance_locked():
-    pool = load_pool(CODEX_PROVIDER_ID)
-    entries = pool.entries()
-    if len(entries) <= 1:
+    accounts = _pool_snapshot()["accounts"]
+    if len(accounts) <= 1:
         return {"ok": True, "data": {"changed": False, "reason": "single", "message": "Pool has fewer than 2 accounts."}}
 
-    state = load_plugin_state()
-    parked_ids = set(state["parked_ids"])
-    quota_cache = state["quota_cache"]
-    overrides = state["label_overrides"]
-    provider, model = _read_current_main_model(load_config())
-    now = time.time()
-
-    ttl = read_plugin_settings()["quota_refresh_minutes"] * 60
-    healthy: list[PooledCredential] = [
-        e
-        for e in entries
-        if account_status(
-            e,
-            parked_ids,
-            now,
-            cached_q=quota_cache.get(e.id),
-            sole_credential=False,
-        )[0]
-        == "ok"
-        and not inspect_quota(quota_cache.get(e.id), now, ttl)["uncertain"]
-        and (provider != CODEX_PROVIDER_ID or not model_cooldown_until(e, model))
-    ]
+    healthy = [a for a in accounts if a["eligible"] and not a["quota"]["uncertain"]]
     if not healthy:
         return {
             "ok": False,
             "error": "No eligible account has verified quota. Refresh quota and retry.",
         }
 
-    windows = _comparable_windows(healthy, quota_cache, now)
+    windows = [
+        field for field in ("weekly_used_pct", "session_used_pct")
+        if all(valid_percent(account["quota"][field]) for account in healthy)
+    ]
     if not windows:
         return {"ok": True, "data": {
             "changed": False, "reason": "incomparable",
             "message": "Priority kept. These accounts have no comparable quota window.",
         }}
 
-    def score(entry):
-        usage = tuple(quota_cache[entry.id][key] for key in windows)
-        return usage, entry.request_count, entry.priority
+    def score(account):
+        usage = tuple(account["quota"][field] for field in windows)
+        return usage, account["request_count"], account["priority"]
 
     winner = min(healthy, key=score)
-    winner_idx = next((i for i, e in enumerate(entries, start=1) if e.id == winner.id), 1)
-    winner_label = resolve_display_label(
-        winner.label,
-        overrides.get(winner.id),
-        extract_account_identity(winner.access_token),
-        fallback_index=winner_idx,
-    )
-    if winner.priority == 0:
+    winner_label = winner["label"]
+    if winner["priority"] == 0:
         return {
             "ok": True,
             "data": {
                 "changed": False,
-                "id": winner.id,
+                "id": winner["id"],
                 "label": winner_label,
                 "message": f"'{winner_label}' is already at priority #1.",
             },
         }
 
-    moved = pool.move_entry(winner.id, 0)
+    moved = load_pool(CODEX_PROVIDER_ID).move_entry(winner["id"], 0)
     if moved is None:
         return {"ok": False, "error": "Could not update pool priority."}
     return {
@@ -1252,19 +1229,20 @@ def activate_chat_model(*, provider: str = CODEX_PROVIDER_ID, model: str = "") -
             "error": f"Model '{target_model}' is not a valid OpenAI Codex model slug.",
         }
     try:
-        cfg = load_config()
-        prev_block = cfg.get("model")
-        next_block = dict(prev_block) if isinstance(prev_block, dict) else {}
-        prev_provider = str(next_block.get("provider") or "").strip().lower()
-        for stale_key in ("model", "base_url", "api_key", "api", "key_env", "api_key_env"):
-            next_block.pop(stale_key, None)
-        if prev_provider != target_provider:
-            next_block.pop("context_length", None)
-        next_block["default"] = target_model
-        next_block["provider"] = target_provider
-        next_block["api_mode"] = "codex_responses"
-        cfg["model"] = next_block
-        save_config(cfg)
+        with locked_pool():
+            cfg = load_config()
+            prev_block = cfg.get("model")
+            next_block = dict(prev_block) if isinstance(prev_block, dict) else {}
+            prev_provider = str(next_block.get("provider") or "").strip().lower()
+            for stale_key in ("model", "base_url", "api_key", "api", "key_env", "api_key_env"):
+                next_block.pop(stale_key, None)
+            if prev_provider != target_provider:
+                next_block.pop("context_length", None)
+            next_block["default"] = target_model
+            next_block["provider"] = target_provider
+            next_block["api_mode"] = "codex_responses"
+            cfg["model"] = next_block
+            save_config(cfg)
     except Exception as exc:
         return {"ok": False, "error": f"Could not update main chat model: {exc}"}
 

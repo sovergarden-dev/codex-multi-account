@@ -574,6 +574,27 @@ class CodexMultiAccountSuite(unittest.TestCase):
         self.assertEqual(load_pool("openai-codex").select(model=other).id, second)
         self.assertEqual(load_pool("openai-codex").select(model=model).id, first)
 
+    def test_targeted_refresh_distinguishes_missing_empty_parked_and_all_accounts(self):
+        first, second = self._seed_primary_and_secondary()
+        _, client = self._dashboard_client()
+        with client, patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._usage(25)) as fetch:
+            for invalid in ("", "  ", "missing"):
+                response = client.post("/refresh-quota", json={"entry_id": invalid})
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json()["detail"], "account_not_found")
+            fetch.assert_not_called()
+            one = client.post("/refresh-quota", json={"entry_id": second}).json()["refresh_result"]
+            self.assertEqual(one["updated_ids"], [second])
+            fetch.assert_called_once()
+            both = client.post("/refresh-quota", json={"entry_id": None}).json()["refresh_result"]
+            self.assertEqual(both["updated_ids"], [first, second])
+            for key in (first, second):
+                self.assertTrue(service.park_account(key)["ok"])
+            fetch.reset_mock()
+            disabled = client.post("/refresh-quota", json={}).json()["refresh_result"]
+            self.assertEqual((disabled["updated"], disabled["skipped"], disabled["in_progress"]), (0, 2, 0))
+            fetch.assert_not_called()
+
     def test_overlapping_refreshes_merge_only_their_own_accounts(self) -> None:
         first, second = self._seed_primary_and_secondary()
         self._refresh(second, self._usage(15))
@@ -593,7 +614,8 @@ class CodexMultiAccountSuite(unittest.TestCase):
             try:
                 self.assertTrue(started.wait(10))
                 service.refresh_quotas(entry_id=second, force=True)
-                service.refresh_quotas(entry_id=first, force=True)
+                concurrent = service.refresh_quotas(entry_id=first, force=True)["data"]
+                self.assertEqual((concurrent["updated"], concurrent["in_progress"]), (0, 1))
             finally:
                 resume.set()
             self.assertEqual(future.result(10)["data"]["updated"], 1)
@@ -735,6 +757,31 @@ class CodexMultiAccountSuite(unittest.TestCase):
             self.assertEqual(account["quota"]["banked_resets"], 1)
             self.assertEqual(self._refresh(first, self._usage(100, 18000, banked=1))["updated"], 1)
             self.assertEqual(service.get_pool_overview()["summary"]["next_slot"], 2)
+
+    def test_balance_uses_the_same_eligible_accounts_as_the_dashboard_for_every_provider(self):
+        first, second = self._seed_primary_and_secondary()
+        self.assertTrue(service.set_pool_strategy("fill_first")["ok"])
+        self._refresh(first, self._usage(72, weekly=81))
+        self._refresh(second, self._usage(10, weekly=5))
+        api, client = self._dashboard_client()
+        with client, patch.object(virtual_providers, "model_catalog", return_value=(["small"], "hermes")):
+            rows = [entry.to_dict() for entry in load_pool("openai-codex").entries()]
+            rows[1]["model_cooldowns"] = {"small": time.time() + 600}
+            persist_pool_entries("openai-codex", rows)
+            for provider in ("external", "codex-alice", "openai-codex"):
+                with self.subTest(provider=provider):
+                    config = api._service.load_config()
+                    config["model"] = {"provider": provider, "default": "other" if provider == "external" else "small"}
+                    api._service.save_config(config)
+                    data = client.post("/balance", json={}).json()
+                    self.assertEqual(data["summary"]["model"], "small")
+                    self.assertEqual(data["balance_result"]["id"], first)
+                    self.assertEqual([row["id"] for row in data["accounts"]], [first, second])
+                    self.assertTrue(data["accounts"][0]["eligible"])
+                    self.assertFalse(data["accounts"][1]["eligible"])
+                    self.assertIn("already at priority #1", commands.handle_slash_command("balance"))
+            self.assertTrue(service.reset_account_cooldown(second, model="small")["ok"])
+            self.assertEqual(client.post("/balance", json={}).json()["balance_result"]["id"], second)
 
     def test_balance_only_uses_verified_shared_windows(self):
         first, second = self._seed_primary_and_secondary()
@@ -1082,6 +1129,31 @@ class CodexMultiAccountSuite(unittest.TestCase):
         self.assertIsNone(reauthed_entry.model_cooldowns)
         self.assertIsNone(reauthed_entry.model_cooldown_kinds)
 
+    def test_concurrent_settings_and_strategy_updates_keep_both_fields(self):
+        self._seed_primary_and_secondary()
+
+        def update(fields, gate):
+            gate.wait(timeout=10)
+            return service.update_plugin_settings(fields)
+
+        for left, right in (({"ui_language": "en"}, {"quota_refresh_minutes": 30}), ({"quota_refresh_minutes": 30}, {"ui_language": "en"})):
+            self.assertTrue(service.update_plugin_settings({"ui_language": "vi", "quota_refresh_minutes": 5})["ok"])
+            gate = threading.Barrier(2)
+            with ThreadPoolExecutor(2) as workers:
+                requests = [workers.submit(update, fields, gate) for fields in (left, right)]
+                self.assertTrue(all(job.result(timeout=15)["ok"] for job in requests))
+            saved = service.read_plugin_settings()
+            self.assertEqual((saved["ui_language"], saved["quota_refresh_minutes"]), ("en", 30))
+        with ThreadPoolExecutor(2) as workers:
+            strategy = workers.submit(service.set_pool_strategy, "round_robin")
+            model = workers.submit(service.activate_chat_model, provider="openai-codex", model="gpt-6-sol")
+            self.assertTrue(strategy.result(timeout=15)["ok"])
+            self.assertTrue(model.result(timeout=15)["ok"])
+        view = service.get_pool_overview()
+        self.assertEqual(view["strategy"], "round_robin")
+        self.assertEqual(view["chat_model"]["model"], "gpt-6-sol")
+        self.assertEqual(view["settings"]["ui_language"], "en")
+
     def test_settings_update_and_park_unpark_preserve_virtual_provider_lifecycle(self) -> None:
         from hermes_cli.model_retirement import model_retirement
         from hermes_cli.runtime_provider import _is_other_provider_inference_host, resolve_runtime_provider
@@ -1350,13 +1422,18 @@ class CodexMultiAccountSuite(unittest.TestCase):
         self.assertEqual(len(load_pool("openai-codex").entries()), 5)
 
     def test_cli_status_matches_model_eligibility_and_documents_targeted_reset(self) -> None:
-        self._seed_primary_and_secondary()
+        first, second = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(75, weekly=16))
+        self._refresh(second, self._usage(None, weekly=13))
         self.assertTrue(service.activate_chat_model(model="gpt-6-sol")["ok"])
         rows = [entry.to_dict() for entry in load_pool("openai-codex").entries()]
         rows[0]["model_cooldowns"] = {"gpt-6-sol": time.time() + 60}
         persist_pool_entries("openai-codex", rows)
         self.assertEqual(service.get_pool_overview()["summary"]["eligible"], 1)
-        self.assertIn("1/2 ready", commands.handle_slash_command("status"))
+        cli = commands.handle_slash_command("status")
+        self.assertIn("1/2 ready", cli)
+        self.assertIn("Used 5h:75% 7d:16%", cli)
+        self.assertIn("Used 5h:n/a 7d:13%", cli)
         self.assertIn("reset [id|label|#] [model]", commands.handle_slash_command("help"))
 
     def test_import_coalesces_updates_and_rename_keeps_registry_bounded(self) -> None:

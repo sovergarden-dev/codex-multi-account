@@ -44,11 +44,11 @@ Turn an account off to pause new selections, pinned access, quota checks and Aut
 
 ## Priority and recovery
 
-- After an upgrade, select **Fill First** and use the arrows to restore the order you want, including exhausted accounts. Earlier releases could replace the saved first slot. **Balance** compares verified windows shared by eligible accounts, weekly first and then five-hour usage. It preserves priority when the readings have no comparable window. If none qualifies, refresh quota and try again. Automatic promotion only applies to the other strategies.
+- After an upgrade, select **Fill First** and use the arrows to restore the order you want, including exhausted accounts. Earlier releases could replace the saved first slot. **Balance** compares verified windows shared by accounts eligible for the model shown on the dashboard, weekly first and then five-hour usage. It preserves priority when the readings have no comparable window. If none qualifies, refresh quota and try again. Automatic promotion only applies to the other strategies.
 - Choose **Use for Main Chat** with `openai-codex` to route new chats through the shared pool. A session can have its own provider. Use an individual seat to pin a separate model or agent.
 - Renaming or moving an account keeps its provider ID for main chat, True-MoA and subagents. For duplicate labels, select a slot number or ID. Removing an account retires that ID. After importing it again, explicitly pin the new seat where needed.
 - Reconnect the same workspace and member. To change identities, add the replacement as a separate account and move it to the desired position.
-- The status bar shows the next account’s remaining five-hour and weekly allowances in that order, for example **GPT 4/4 · → #1 · 25%/84%**. When only one window is available, the chip shows that percentage. Hover for window labels. The bars show remaining quota. Hover for usage and reset details. The model picker and low-quota warning use the smaller remaining allowance. When both windows are exhausted the later deadline controls eligibility. A full window without a deadline is rechecked and its last observation holds for up to one hour.
+- The status bar shows the next account’s remaining five-hour and weekly allowances in that order, for example **GPT 4/4 · → #1 · 25%/84%**. When only one window is available, the chip shows that percentage. Hover to see the pool priority, remaining quotas and any separate main-chat pin or external provider. The CLI labels its percentages as **Used**. The bars show remaining quota. Hover for usage and reset details. The model picker and low-quota warning use the smaller remaining allowance. When both windows are exhausted the later deadline controls eligibility. A full window without a deadline is rechecked and its last observation holds for up to one hour.
 - Automatic redemption defaults to off. When enabled, the plugin requires a Hermes HTTP 429 event identifying the session, request, shared `openai-codex` provider and default model. The shared pool must be the default provider. Opening a session, viewing settings and checking quota only refresh data.
 - Before spending one credit in priority order, the owning profile checks every account again. Parked, disconnected, unverified or cooling accounts suspend automation. If all accounts are exhausted and a credit is available, Desktop can suggest **Redeem Reset** for manual confirmation.
 - If a Reset response is lost, the plugin holds further redemptions and shows the account number. To verify it, re-enable or reconnect that account when ready and refresh its quota. After the previous window deadline and the two-minute check period have both passed, other accounts can resume Auto-ping with fresh readings while redemption stays on hold. A damaged receipt requires a valid state record before automation can resume.
@@ -70,6 +70,7 @@ Turn an account off to pause new selections, pinned access, quota checks and Aut
   ```
 - **Chat Slash Command:**
   - `/codex-pool status [--refresh]`
+  - `/codex-pool refresh [id|label|#]` updates one account or all enabled accounts when the target is omitted.
   - `/codex-pool login [--browser|--device] [--label <name>] [--reauth <target>]`
   - `/codex-pool import-json <path.json> [--label <name>]`
   - `/codex-pool balance`
@@ -80,6 +81,7 @@ Turn an account off to pause new selections, pinned access, quota checks and Aut
   - `/codex-pool reset [id|label|#] [model]` clears just the specified model when both arguments are given. A bare reset clears all cooldowns on eligible accounts.
   - `/codex-pool redeem-reset <id|label|#> [--force]`
   - `/codex-pool rename <id|label|#> <new-label>`
+  - `/codex-pool remove <id|label|#>` removes a secondary account. Use its exact ID from `status` when labels overlap. Use `park` for a temporary pause.
   - `/codex-pool strategy <fill_first|least_used|round_robin|random>`
   - `/codex-pool providers <on|off>`
 
