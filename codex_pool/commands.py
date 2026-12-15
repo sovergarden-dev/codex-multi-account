@@ -55,7 +55,11 @@ def format_pool_status_text(overview: dict[str, Any]) -> str:
     if overview.get("reset_blocked") == "parked":
         lines.append("  Auto Reset paused while an account is off.")
     if overview.get("reset_pending"):
-        lines.append("  Reset pending. Check quota before redeeming again.")
+        owner = overview.get("reset_owner_slot")
+        if owner:
+            lines.append(f"  Reset pending for #{owner}. Re-enable or reconnect it if needed, then refresh its quota.")
+        else:
+            lines.append("  Reset pending. Check quota before redeeming again.")
     accounts = overview["accounts"]
     if not accounts:
         lines.append("  No ChatGPT/Codex accounts connected yet. Run `hermes codex-pool login` or open Settings > Plugins > Codex Multi-Account.")

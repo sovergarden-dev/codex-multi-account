@@ -731,6 +731,8 @@ def _pool_snapshot() -> dict[str, Any]:
         acc["eligible"] = acc["enabled"] and acc["status"] == "ok" and not acc["model_blocked"]
     eligible = [a for a in accounts if a["eligible"]]
     reset_target, reset_blocked = _reset_choice(entries, state, model, now)
+    reset_pending = reset_blocked == "reset_pending"
+    owner_id = state["redemption"].get("id") if reset_pending else None
     preferred = eligible[0] if eligible and strategy == STRATEGY_FILL_FIRST else None
     history_changed = _record_availability(state, accounts, preferred, strategy)
     if history_changed or changed or seats_changed:
@@ -739,12 +741,13 @@ def _pool_snapshot() -> dict[str, Any]:
         "history": state["history"],
         "ping_pool": auto_ping.pool_info(state),
         "next_check_at": min(deadlines, default=None),
-        "reset_pending": _redemption_pending(state, now),
+        "reset_pending": reset_pending,
+        "reset_owner_slot": next((a["index"] for a in accounts if a["id"] == owner_id), None),
         "reset_blocked": reset_blocked,
         "reset_target": reset_target,
         "reset_status": state["redemption"].get("status"),
         "diagnostics": {
-            "backend_version": PLUGIN_VERSION, "protocol": 6,
+            "backend_version": PLUGIN_VERSION, "protocol": 7,
             "restart_required": any(not p.exists() or p.stat().st_mtime_ns != stamp for p, stamp in _LOADED_STAMPS.items()),
             "last_quota_at": max((a["quota"]["fetched_at"] or 0 for a in accounts), default=0),
         },
@@ -943,7 +946,7 @@ def _reset_choice(entries, state, model, now):
     return candidate, None if candidate else "no_credit"
 
 
-def _redemption_pending(state, now):
+def _redemption_pending(state, now, *, ping_entry_id=None):
     receipt = state.get("redemption") or {}
     if not receipt:
         return False
@@ -952,6 +955,8 @@ def _redemption_pending(state, now):
     latest = state["quota_cache"].get(receipt["id"], {})
     if now < receipt["at"] + 120:
         return True
+    if ping_entry_id and receipt["id"] and ping_entry_id != receipt["id"] and now >= receipt["until"]:
+        return False
     if not latest and receipt["id"] not in state["seat_slugs"]:
         return now < receipt["until"]
     if latest.get("last_error") or (latest.get("fetched_at") or 0) <= receipt["at"]:

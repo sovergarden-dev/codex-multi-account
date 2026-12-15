@@ -42,7 +42,7 @@ import {
 } from '@hermes/plugin-sdk'
 
 const PLUGIN_ID = 'codex-multi-account'
-const PROTOCOL = 6
+const PROTOCOL = 7
 const DESKTOP_VERSION = '1.3.0'
 const SETTINGS_PAGE_ID = 'accounts'
 const QUERY_ROOT = ['plugin', PLUGIN_ID, 'state']
@@ -115,6 +115,10 @@ const MESSAGES = {
     selection: model => `Pool priority for ${model}`,
     resetDone: 'Reset redeemed. Confirming the new quota.',
     resetPending: 'Reset pending. Refresh quota before redeeming again.',
+    resetOwner: slot => 'Waiting for Reset verification on account #' + slot + '.',
+    resetParked: 'To verify, re-enable this account when ready and refresh its quota.',
+    resetReconnect: 'Reconnect this account and refresh its quota.',
+    resetRefresh: 'Refresh its quota before redeeming again.',
     autoReset: 'Automatically redeem one reset',
     autoResetDesc: 'Only after the default Codex pool returns HTTP 429 for a request and every account is confirmed exhausted. Other cases require manual confirmation.',
     reviewOrder: 'Use the arrows to set priority, even while an account is out of quota.',
@@ -155,7 +159,11 @@ const MESSAGES = {
     slotCount: 'Times per day',
     timeZone: 'Time zone',
     catchUp: 'Allow the latest missed slot for up to 30 minutes',
-    upcoming: 'Next times',
+    upcoming: 'Scheduled times',
+    earliestPing: 'Earliest possible ping',
+    previewInterval: 'At least 5 hours between attempts.',
+    previewSkipped: 'The previous check skipped a slot.',
+    previewCurrent: 'The current slot is still open.',
     poolMaximum: n => `Pool limit · up to ${n} attempts per day`,
     scheduleError: 'Check the time and time zone.',
     scheduleHelp: 'Slots are 5 hours apart. The Gateway skips active windows. Schedule each account in one app to avoid duplicate pings from 9Router.',
@@ -167,6 +175,8 @@ const MESSAGES = {
     checkingModels: 'Checking available models…',
     unavailableModel: 'This model is unavailable. Choose another model or Auto.',
     modelChanged: 'The model list changed. Refresh it before saving.',
+    pingChanged: 'Auto-ping settings changed in another window. Reload them before saving.',
+    reloadPing: 'Reload settings',
     lastPing: 'Last attempt',
     checkNext: 'Next check',
     pingToday: n => `Attempts today · ${n}`,
@@ -369,6 +379,10 @@ const MESSAGES = {
     selection: model => `Ưu tiên trong Pool cho ${model}`,
     resetDone: 'Đã dùng vé Reset. Đang kiểm tra hạn mức mới.',
     resetPending: 'Đang xác minh vé Reset. Hãy làm mới hạn mức trước khi dùng tiếp.',
+    resetOwner: slot => 'Đang chờ xác minh vé Reset của tài khoản #' + slot + '.',
+    resetParked: 'Bật lại tài khoản này khi sẵn sàng rồi làm mới hạn mức.',
+    resetReconnect: 'Đăng nhập lại tài khoản này rồi làm mới hạn mức.',
+    resetRefresh: 'Làm mới hạn mức của tài khoản này trước khi dùng vé tiếp.',
     autoReset: 'Tự động dùng một vé Reset',
     autoResetDesc: 'Chỉ dùng vé khi yêu cầu qua Codex Pool mặc định gặp lỗi 429 và tất cả tài khoản đều đã xác nhận hết hạn mức. Trường hợp khác cần bạn xác nhận.',
     reviewOrder: 'Dùng mũi tên để đặt thứ tự ưu tiên, kể cả khi tài khoản đang hết hạn mức.',
@@ -409,7 +423,11 @@ const MESSAGES = {
     slotCount: 'Số mốc mỗi ngày',
     timeZone: 'Múi giờ',
     catchUp: 'Cho phép bù mốc gần nhất trong vòng 30 phút',
-    upcoming: 'Các mốc tiếp theo',
+    upcoming: 'Các giờ đã đặt',
+    earliestPing: 'Sớm nhất có thể ping',
+    previewInterval: 'Mỗi lượt cách nhau ít nhất 5 giờ.',
+    previewSkipped: 'Lần kiểm tra trước đã bỏ qua một mốc.',
+    previewCurrent: 'Vẫn còn trong thời gian cho phép của mốc hiện tại.',
     poolMaximum: n => `Tối đa ${n} lượt thử mỗi ngày cho cả pool`,
     scheduleError: 'Kiểm tra lại giờ và múi giờ.',
     scheduleHelp: 'Các mốc cách nhau 5 giờ. Gateway bỏ qua cửa sổ đang hoạt động. Chỉ đặt lịch ở một ứng dụng để tránh ping trùng với 9Router.',
@@ -421,6 +439,8 @@ const MESSAGES = {
     checkingModels: 'Đang kiểm tra model…',
     unavailableModel: 'Model này chưa khả dụng. Hãy chọn model khác hoặc Auto.',
     modelChanged: 'Danh sách model đã thay đổi. Hãy tải lại trước khi lưu.',
+    pingChanged: 'Cấu hình Auto-ping đã thay đổi ở nơi khác. Hãy tải lại trước khi lưu.',
+    reloadPing: 'Tải lại cấu hình',
     lastPing: 'Lần thử cuối',
     checkNext: 'Kiểm tra tiếp',
     pingToday: n => `Hôm nay · ${n} lượt`,
@@ -1586,8 +1606,11 @@ function RedeemResetDialog({ account, open, onClose, onRedeem, copy }) {
   )
 }
 
-function PingDialog({ account, ctx, copy, lang, onClose, onSaved }) {
-  const current = account.auto_ping || { mode: 'off' }
+function PingDialog({ account, initial, ctx, copy, lang, onClose, onSaved, onReview }) {
+  const current = initial.auto_ping || { mode: 'off' }
+  const revision = current.revision || ''
+  const [conflict, setConflict] = useState(false)
+  const stale = conflict || revision !== (account.auto_ping?.revision || '')
   const [mode, setMode] = useState(current.mode)
   const [model, setModel] = useState(current.auto_selected || !current.model ? 'auto' : current.model)
   const [catalog, setCatalog] = useState(null)
@@ -1633,7 +1656,7 @@ function PingDialog({ account, ctx, copy, lang, onClose, onSaved }) {
       if (!cancelled) setInvalid(true)
     })
     return () => { cancelled = true }
-  }, [mode, schedule, allowed, account.id, ctx, zones])
+  }, [mode, schedule, allowed, account.id, account.auto_ping?.last, account.auto_ping?.slot, account.auto_ping?.reason, ctx, zones])
 
   useEffect(() => {
     if (!active || !allowed) return
@@ -1650,19 +1673,36 @@ function PingDialog({ account, ctx, copy, lang, onClose, onSaved }) {
     return () => { cancelled = true }
   }, [active, allowed, path, ctx, copy, reload])
 
-  const canSave = !saving && (!active || (allowed && available && (mode !== 'schedule' || preview)))
+  async function review() {
+    setSaving(true)
+    setError('')
+    try {
+      onReview(await ctx.rest('/state'))
+    } catch {
+      setError(copy.actionFailed)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const canSave = !saving && !stale && (!active || (allowed && available && (mode !== 'schedule' || preview)))
   async function save() {
     if (!canSave) return
     setSaving(true)
     setError('')
     try {
-      const body = active ? { mode, model } : { mode }
+      const body = { mode, expected_revision: revision }
+      if (active) body.model = model
       if (active && model === 'auto') body.expected_model = suggested
       if (mode === 'schedule') body.schedule = schedule
       const updated = await ctx.rest(path + '/auto-ping', { method: 'POST', body })
       onSaved(updated)
       onClose()
     } catch (err) {
+      if (err?.message?.includes('ping_changed')) {
+        setConflict(true)
+        return
+      }
       const changed = /catalog_changed|\bcatalog\b/.test(err?.message || '')
       if (changed) setCatalog(null)
       setError(changed ? copy.modelChanged : copy.actionFailed)
@@ -1671,6 +1711,9 @@ function PingDialog({ account, ctx, copy, lang, onClose, onSaved }) {
     }
   }
 
+  const previewClock = preview && new Intl.DateTimeFormat(lang === 'vi' ? 'vi-VN' : 'en-US', {
+    timeZone: schedule.timezone, weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+  })
   const fieldClass = 'w-full min-w-0 rounded-md border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary) px-2 py-2 text-sm'
   return h(Dialog, { open: true, onOpenChange: shown => !shown && !saving && onClose() },
     h(DialogContent, { className: 'max-h-[90vh] max-w-sm overflow-y-auto' },
@@ -1716,10 +1759,14 @@ function PingDialog({ account, ctx, copy, lang, onClose, onSaved }) {
             h('strong', null, copy.upcoming + ' · ' + schedule.timezone),
             ...preview.times.map(value => {
               const date = new Date(value * 1000)
-              return h('time', { key: value, dateTime: date.toISOString() }, new Intl.DateTimeFormat(lang === 'vi' ? 'vi-VN' : 'en-US', {
-                timeZone: schedule.timezone, weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
-              }).format(date))
+              return h('time', { key: value, dateTime: date.toISOString() }, previewClock.format(date))
             }),
+            preview.reason && h('span', null, {
+              interval: copy.previewInterval, skipped: copy.previewSkipped, current: copy.previewCurrent, paused: copy.ping.paused
+            }[preview.reason]),
+            preview.earliest && preview.earliest !== preview.times[0] && h('strong', null,
+              copy.earliestPing + ' · ' + previewClock.format(preview.earliest * 1000)
+            ),
             h('span', null, copy.poolMaximum(preview.daily_max))
           )
         ),
@@ -1739,6 +1786,10 @@ function PingDialog({ account, ctx, copy, lang, onClose, onSaved }) {
           h('p', { className: 'text-xs text-muted-foreground' }, copy.pingCost)
         ),
         !allowed && h('p', { role: 'status' }, account.status === 'dead' ? copy.ping.reconnect : copy.ping.parked),
+        stale && h('div', { className: 'grid gap-2', role: 'alert' },
+          copy.pingChanged,
+          h(Button, { size: 'sm', variant: 'outline', onClick: review, disabled: saving }, copy.reloadPing)
+        ),
         error && h('p', { role: 'alert', className: 'text-destructive' }, error)
       ),
       h(DialogFooter, null,
@@ -1927,7 +1978,7 @@ function AccountCard({
           className: cn('inline-flex size-8 shrink-0 items-center justify-center rounded-md border transition-colors disabled:opacity-50',
             pingActive ? 'bg-amber-400 text-black' : 'border-(--ui-stroke-secondary) text-(--ui-text-secondary)'),
           'aria-label': pingLabel, 'aria-pressed': pingActive, title: pingLabel + ' · ' + copy.ping[ping?.mode || 'off'],
-          onClick: () => onPing(account.id)
+          onClick: onPing
         }, icons.Zap ? h(icons.Zap, { className: 'size-4' }) : '⚡'),
         h('button', {
           type: 'button', role: 'switch', 'aria-label': copy.enableAccount(account.label), 'aria-checked': enabled,
@@ -2250,8 +2301,9 @@ function ProfileSettings({ ctx, activeProfile }) {
     activateModelMutation.isPending
   const activeSeatIds = accounts.map(a => a.virtual_provider_id).filter(Boolean)
   const resetOption = accounts.find(a => a.id === data.reset_target)
+  const resetOwner = accounts.find(a => a.index === data.reset_owner_slot)
   const redeemAccount = accounts.find(a => a.id === redeemTarget)
-  const pingAccount = accounts.find(a => a.id === pingTarget)
+  const pingAccount = accounts.find(a => a.id === pingTarget?.id)
   const parkAccount = accounts.find(a => a.id === parkTarget && a.status !== 'parked')
   const parkWarning = account => {
     if (!account) return ''
@@ -2360,8 +2412,11 @@ function ProfileSettings({ ctx, activeProfile }) {
     accounts.length > 0 && h('div', { className: 'grid gap-1 text-xs text-muted-foreground' },
       summary.model && h('span', null, copy.selection(summary.model)),
       strategy === 'fill_first' && accounts.length > 1 && h('span', null, copy.reviewOrder),
-      data.reset_pending && data.reset_status !== 'reset' && h('span', { role: 'status' }, copy.resetPending),
-      data.reset_pending && data.reset_status === 'reset' && summary.unknown > 0 && h('span', { role: 'status' }, copy.resetDone),
+      data.reset_pending && h('span', { role: 'status' },
+        resetOwner
+          ? [copy.resetOwner(resetOwner.index), ({ parked: copy.resetParked, dead: copy.resetReconnect })[resetOwner.status] || copy.resetRefresh].join(' ')
+          : data.reset_status === 'reset' ? copy.resetDone : copy.resetPending
+      ),
       !data.reset_pending && resetOption && h('span', { role: 'status' }, copy.resetSuggestion(resetOption.index))
     ),
     accounts.length === 0
@@ -2390,7 +2445,7 @@ function ProfileSettings({ ctx, activeProfile }) {
                 runAction.mutate({ path: `/accounts/${encodeURIComponent(id)}/promote`, body: { priority } }),
               compatible: data.diagnostics?.protocol === PROTOCOL && !data.diagnostics?.restart_required,
               onToggle: account => parkWarning(account) ? setParkTarget(account.id) : toggle(account),
-              onPing: setPingTarget,
+              onPing: () => setPingTarget(acc),
               onReset: (id, model) => runAction.mutate({ path: `/accounts/${encodeURIComponent(id)}/reset`, body: { model } }),
               onRedeemClick: target => setRedeemTarget(target),
               onReauth: target => {
@@ -2541,9 +2596,13 @@ function ProfileSettings({ ctx, activeProfile }) {
         host.notify(copy.resetSuccess)
       }
     }),
-    pingAccount && h(PingDialog, {
-      key: pingAccount.id,
-      account: pingAccount, ctx, copy, lang, onSaved: refreshPoolState, onClose: () => setPingTarget(null)
+    pingAccount && data.diagnostics?.protocol === PROTOCOL && !data.diagnostics?.restart_required && h(PingDialog, {
+      key: pingAccount.id + ':' + (pingTarget.auto_ping?.revision || ''),
+      initial: pingTarget, account: pingAccount, ctx, copy, lang, onSaved: refreshPoolState, onClose: () => setPingTarget(null),
+      onReview: updated => {
+        refreshPoolState(updated)
+        setPingTarget(updated.accounts.find(a => a.id === pingAccount.id) || null)
+      }
     }),
     h(ConfirmDialog, {
       open: Boolean(parkAccount),

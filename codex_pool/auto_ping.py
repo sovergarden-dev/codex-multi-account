@@ -59,7 +59,7 @@ def read_configs(raw):
             continue
         if cfg["mode"] != "off" and (cfg.get("consent") is not True or not _MODEL.fullmatch(model)):
             continue
-        times = ("armed", "last", "next", "sample", "deadline", "last_slot", "slot")
+        times = ("armed", "last", "next", "sample", "deadline", "last_slot", "skipped_slot", "slot")
         if any(type(cfg[k]) not in (int, float) or not timestamp(cfg[k]) for k in times if k in cfg):
             continue
         if cfg.get("verify") and not cfg.get("last"):
@@ -98,8 +98,8 @@ def rearm(cfg):
 
 
 def _queue_slot(cfg, now, *, skip=False):
-    if skip:
-        cfg["last_slot"] = max(cfg.get("last_slot", 0), cfg.get("slot", 0))
+    if skip and cfg.get("slot") != cfg.get("last_slot"):
+        cfg["skipped_slot"] = cfg["slot"]
     slot = ping_schedule.target(cfg, now)
     _wait(cfg, cfg.get("reason", "scheduled"), slot - ping_schedule.PREFLIGHT)
     cfg["slot"] = slot
@@ -127,10 +127,26 @@ def pool_info(state, *, exclude=None):
 def preview(key, schedule):
     if not ping_schedule.valid(schedule):
         return {"ok": False, "error": "schedule"}
-    maximum = pool_info(service.load_plugin_state(), exclude=key)["daily_max"]
+    state = service.load_plugin_state()
+    maximum = pool_info(state, exclude=key)["daily_max"]
+    now = time.time()
+    cfg = state["auto_ping"].get(key, {})
+    if cfg.get("schedule") != schedule:
+        cfg = {"armed": now, "schedule": schedule, "last": cfg.get("last", 0)}
+    times = ping_schedule.upcoming(schedule, now)
+    slot = ping_schedule.target(cfg, now)
+    earliest = ping_schedule.earliest(cfg, max(now, slot))
+    reason = None
+    if state["pings_paused"]:
+        earliest, reason = None, "paused"
+    elif ping_schedule.earliest(cfg, times[0]) > times[0]:
+        reason = "interval"
+    elif slot > times[0]:
+        reason = "skipped"
+    elif slot < times[0]:
+        reason = "current"
     return {"ok": True, "data": {
-        "times": ping_schedule.upcoming(schedule, time.time()),
-        "daily_max": maximum + schedule["count"],
+        "times": times, "earliest": earliest, "reason": reason, "daily_max": maximum + schedule["count"],
     }}
 
 
@@ -141,7 +157,7 @@ def _today(cfg, now):
 def describe(state, entry, now):
     cfg = state["auto_ping"].get(entry.id, {})
     public = {k: cfg[k] for k in ("model", "last", "next", "reason", "result", "confirmed", "schedule", "slot") if k in cfg}
-    public.update(mode=cfg.get("mode", "off"), today=_today(cfg, now), auto_selected=cfg.get("auto_selected") is True)
+    public.update(revision=cfg.get("revision", ""), mode=cfg.get("mode", "off"), today=_today(cfg, now), auto_selected=cfg.get("auto_selected") is True)
     if public["mode"] != "off":
         reason = "paused" if state["pings_paused"] else _blocked(entry, state, now, cfg["model"])
         if reason:
@@ -166,7 +182,7 @@ def _blocked(entry, state, now, model=None):
         return "endpoint"
     if OAUTH_MANAGER.active_sessions():
         return "login"
-    if service._redemption_pending(state, now):
+    if service._redemption_pending(state, now, ping_entry_id=entry.id):
         return "reset_pending"
     if model and model_cooldown_until(entry, model):
         return "restricted"
@@ -211,7 +227,7 @@ def catalog(key):
     return {"ok": True, "data": {"models": models, "suggested_model": suggested}}
 
 
-def configure(key, *, mode, model="", expected_model=None, consent=None, schedule=None):
+def configure(key, *, mode, model="", expected_model=None, expected_revision=None, consent=None, schedule=None):
     if mode == "schedule":
         if not ping_schedule.valid(schedule):
             return {"ok": False, "error": "schedule"}
@@ -256,6 +272,15 @@ def configure(key, *, mode, model="", expected_model=None, consent=None, schedul
             if pruned:
                 service.save_plugin_state(state)
             return {"ok": True}
+
+        if expected_revision is not None and expected_revision != cfg.get("revision", ""):
+            return {"ok": False, "error": "ping_changed"}
+
+        if cfg.get("schedule") != schedule:
+            cfg.pop("skipped_slot", None)
+            # Older versions also used last_slot for slots skipped during preflight.
+            if cfg.get("last_slot", 0) > cfg.get("last", 0):
+                cfg.pop("last_slot", None)
 
         # Persist the verified slug so a background tick cannot switch models after Save.
         cfg.update(owner=expected, mode=mode, model=model, auto_selected=automatic, consent=mode != "off")
@@ -444,21 +469,15 @@ def _check(key, revision, running):
             _wait(cfg, "interval", cfg["last"] + WINDOW)
         elif _observe(entry, cfg, quota, now):
             if scheduled:
-                earliest = max(cfg["slot"], cfg.get("last", 0) + WINDOW)
+                earliest = ping_schedule.earliest(cfg, cfg["slot"])
                 if now < earliest:
                     cfg["next"] = earliest
                     service.save_plugin_state(state)
                     return
-                cfg["last_slot"] = cfg["slot"]
-            cfg.update(last=now, result="unknown", confirmed=False, verify=True, sent_requests=entry.request_count,
-                       count=_today(cfg, now) + 1, day=datetime.fromtimestamp(now).date().isoformat())
-            _wait(cfg, "checking", now + SAMPLE)
-            _record(state, key, "attempt")
-            service.save_plugin_state(state)
-            return token, cfg["model"], now, quota
+            return token, cfg["model"], entry.request_count, quota
         if scheduled:
             if cfg.get("sample"):
-                cfg["next"] = max(cfg["slot"], cfg["sample"] + 30, cfg.get("last", 0) + WINDOW)
+                cfg["next"] = max(ping_schedule.earliest(cfg, cfg["slot"]), cfg["sample"] + 30)
             elif cfg.get("reason") == "active" and now < cfg["next"] <= cfg["slot"] + 15:
                 cfg["next"] = max(cfg["slot"], cfg["next"] + 1)
             else:
@@ -467,18 +486,35 @@ def _check(key, revision, running):
     return None
 
 
-def _dispatch(key, revision, token, model, claim, quota, running):
-    snap = _snapshot(key, revision)
-    if not snap:
-        return
-    state, cfg, _, entry = snap
-    if (
-        cfg.get("last") != claim or entry.request_count != cfg["sent_requests"]
-        or entry.runtime_api_key != token or _blocked(entry, state, time.time(), model)
-        or quota != state["quota_cache"].get(key) or inspect_quota(quota, time.time(), SAMPLE)["uncertain"]
-        or (cfg["mode"] == "schedule" and not ping_schedule.in_slot(cfg, time.time())) or not running()
-    ):
-        return
+def _dispatch(key, revision, token, model, requests, quota, running):
+    # The worker holds the profile's leader lock from observation through dispatch.
+    with locked_pool():
+        snap = _snapshot(key, revision)
+        if not snap:
+            return
+        state, cfg, _, entry = snap
+        now = time.time()
+        if cfg.get("next", 0) > now or cfg.get("verify") or not running():
+            return
+        if entry.runtime_api_key != token or _blocked(entry, state, now, model):
+            return
+        if cfg["mode"] == "schedule" and not ping_schedule.in_slot(cfg, now):
+            return
+        if entry.request_count != requests or quota != state["quota_cache"].get(key) or inspect_quota(quota, now, SAMPLE)["uncertain"]:
+            _wait(cfg, "quota", now)
+            service.save_plugin_state(state)
+            return
+
+        # A process exit after this write leaves an uncertain attempt, never an immediate retry.
+        if cfg["mode"] == "schedule":
+            cfg["last_slot"] = cfg["slot"]
+        cfg.update(
+            last=now, result="unknown", confirmed=False, verify=True, sent_requests=requests,
+            count=_today(cfg, now) + 1, day=datetime.fromtimestamp(now).date().isoformat(),
+        )
+        _wait(cfg, "checking", now + SAMPLE)
+        _record(state, key, "attempt")
+        service.save_plugin_state(state)
     try:
         result = send_ping(token, model)
     except (OSError, httpx.HTTPError, ValueError):
@@ -486,7 +522,7 @@ def _dispatch(key, revision, token, model, claim, quota, running):
     with locked_pool():
         state = service.load_plugin_state()
         current = state["auto_ping"].get(key)
-        if current and current["owner"] == cfg["owner"] and current.get("last") == claim:
+        if current and current["owner"] == cfg["owner"] and current.get("last") == now:
             current["result"] = result
             _record(state, key, result)
             service.save_plugin_state(state)

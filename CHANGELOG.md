@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Clear a single model restriction from an account card or with `codex-pool reset <target> <model>`.
 
 ### Changed
+- Show when Auto-ping can next run, with the five-hour minimum and skipped slots reflected in the preview.
 - Default new Auto-ping configurations to Auto, show the verified model in the picker and enable with Save. Preserve existing manual selections.
 - Highlight enabled accounts in green and active Auto-ping in amber. Show shorter quota labels, remaining allowances and relative times in the selected language.
 - Show remaining five-hour and weekly quota side by side in the GPT status bar, with window labels on hover and a single percentage when only one window is reported.
@@ -26,6 +27,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Recommend the top-ranked live Codex model in `codex_pool.service._recommended_codex_model()` instead of preferring `gpt-6-sol` when newer models lead the catalog.
 
 ### Fixed
+- Reject conflicting Auto-ping edits from stale windows and preserve pending checks on identical retries. Update Desktop and Gateway together for protocol 7.
+- Keep uncertain Reset credits on hold while letting other accounts resume eligible pings after the old window expires.
+- Count Auto-ping attempts at dispatch and preserve the five-hour hold if a reply is lost.
 - Validate an existing Desktop package marker before replacing runtime files.
 - Match Desktop account actions by exact ID. Refresh the list when an account disappears, even if another account has the old ID as its label.
 - Preserve pending quota checks and scheduled times when saving unchanged Auto-ping settings.

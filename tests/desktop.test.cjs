@@ -35,7 +35,7 @@ function fixture() {
     summary: { healthy: 2, eligible: 2, total: 2, next_slot: 1, model: 'model-a' },
     chat_model: { provider: 'openai-codex', model: 'model-a', using_any_codex: true, using_codex_pool: true,
       recommended_model: 'model-a', available_models: ['model-a', 'model-b'] },
-    diagnostics: { backend_version: version, protocol: 6 }
+    diagnostics: { backend_version: version, protocol: 7 }
   }
 }
 
@@ -117,7 +117,7 @@ async function mount(t, state = fixture(), respond = () => state) {
   await act(async () => {
     root.render(h(QueryClientProvider, { client }, widgets.settings.render(), widgets['statusbar-chip'].render()))
   })
-  return { text, click, calls, widgets, notices, polls, opened }
+  return { client, text, click, calls, widgets, notices, polls, opened }
 }
 
 test('a failed file selection discards the previous import and ignores a late read', async t => {
@@ -253,7 +253,7 @@ test('pinning only submits an eligible model and the chosen seat', async t => {
 test('Vietnamese diagnostics flag an old backend and show model-specific availability', async t => {
   const data = fixture()
   data.settings.ui_language = 'vi'
-  data.diagnostics.protocol = 2
+  data.diagnostics.protocol = 6
   data.accounts[1].quota.last_error = 'Invalid quota record'
   data.accounts[0].model_blocked = true
   data.accounts[0].model_cooldowns = [{ model: 'model-a', until: Date.now() / 1000 + 3600, kind: 'window' }]
@@ -261,6 +261,8 @@ test('Vietnamese diagnostics flag an old backend and show model-specific availab
   data.summary.next_slot = 2
   const { text, widgets, click, calls } = await mount(t, data)
   assert.match(text(), /khởi động lại Hermes Gateway/)
+  assert.equal(document.querySelector('button[aria-label="Auto-ping · alice"]').disabled, true)
+  assert.equal(document.querySelector('[role=switch]').disabled, true)
   assert.match(text(), /Dữ liệu hạn mức bị lỗi/)
   assert.doesNotMatch(text(), /Invalid quota record/)
   assert.match(text(), /GPT 1\/2 · → #2 · 90%\/85%/)
@@ -291,6 +293,18 @@ for (const [quota, expected] of [
     assert.equal(chip?.textContent, 'GPT 2/2 · → #1' + (expected ? ' · ' + expected : ''))
   })
 }
+
+test('an overdue Reset identifies the account to re-enable and refresh', async t => {
+  const data = fixture()
+  data.settings.ui_language = 'vi'
+  data.reset_pending = true
+  data.reset_status = 'unknown'
+  data.reset_owner_slot = 2
+  data.accounts[1].status = 'parked'
+  const { text, calls } = await mount(t, data)
+  assert.match(text(), /Reset.*#2.*[Bb]ật lại.*làm mới hạn mức/)
+  assert.equal(calls.length, 0)
+})
 
 for (const [locale, label, card] of [['vi', 'Đã tắt', 'Đã tắt · giữ vị trí #2'], ['en', 'Off', 'Off · slot #2']]) {
   test('disabled account history and card agree in ' + locale, async t => {
@@ -344,6 +358,44 @@ async function selectPing(name, value) {
   })
 }
 
+test('a second window turns ping off while the first draft is open', async t => {
+  const data = fixture()
+  data.accounts[0].auto_ping = { mode: 'reset', model: 'small', revision: 'A', today: 1 }
+  const latest = structuredClone(data)
+  latest.accounts[0].auto_ping = { mode: 'off', revision: 'B', today: 1 }
+  const { text, calls, click, client } = await mount(t, data, url =>
+    url.endsWith('/ping-models') ? { models: ['small'], suggested_model: 'small' } : latest)
+  await act(async () => document.querySelector('button[aria-label="Auto-ping · alice"]').click())
+  await act(async () => client.invalidateQueries())
+  const deadline = Date.now() + 2500
+  while (!text().includes('Auto-ping settings changed') && Date.now() < deadline) {
+    await act(async () => new Promise(resolve => setImmediate(resolve)))
+  }
+  assert.match(text(), /Auto-ping settings changed/)
+  await click('Save')
+  assert.equal(calls.filter(c => c.method === 'POST').length, 0)
+  await click('Reload settings')
+  assert.equal(document.querySelector('[name=ping-mode]').value, 'off')
+  await selectPing('ping-mode', 'reset')
+  await click('Save')
+  assert.equal(calls.find(c => c.url.endsWith('/auto-ping')).body.expected_revision, 'B')
+})
+
+test('a revision conflict blocks resubmission until the latest settings are reviewed', async t => {
+  const data = fixture()
+  const { calls, click, text } = await mount(t, data, url => {
+    if (url.endsWith('/ping-models')) return { models: ['small'], suggested_model: 'small' }
+    if (url.endsWith('/auto-ping')) throw new Error('409: ping_changed')
+    return data
+  })
+  await act(async () => document.querySelector('button[aria-label="Auto-ping · alice"]').click())
+  await selectPing('ping-mode', 'reset')
+  await click('Save')
+  assert.match(text(), /Auto-ping settings changed/)
+  await click('Save')
+  assert.equal(calls.filter(c => c.url.endsWith('/auto-ping')).length, 1)
+})
+
 test('auto-ping previews Auto and only enables on save without an extra checkbox', async t => {
   const data = fixture()
   const catalog = { models: ['large', 'small'], suggested_model: 'small' }
@@ -359,13 +411,13 @@ test('auto-ping previews Auto and only enables on save without an extra checkbox
   assert.equal(calls.filter(c => c.method === 'POST').length, 0)
   await click('Save')
   assert.deepEqual(calls.filter(c => c.url.endsWith('/auto-ping')), [
-    { url: '/accounts/alice/auto-ping', method: 'POST', body: { mode: 'reset', model: 'auto', expected_model: 'small' } }
+    { url: '/accounts/alice/auto-ping', method: 'POST', body: { mode: 'reset', model: 'auto', expected_model: 'small', expected_revision: '' } }
   ])
 })
 
 test('a saved manual model stays selected and can be changed explicitly', async t => {
   const data = fixture()
-  data.accounts[0].auto_ping = { mode: 'reset', model: 'chosen', today: 0 }
+  data.accounts[0].auto_ping = { mode: 'reset', model: 'chosen', today: 0, revision: 'manual' }
   const { calls, click } = await mount(t, data, url => url.endsWith('/ping-models') ? { models: ['small', 'chosen'], suggested_model: 'small' } : data)
   const ping = document.querySelector('button[aria-label="Auto-ping · alice"]')
   assert.equal(ping.getAttribute('aria-pressed'), 'true')
@@ -373,12 +425,12 @@ test('a saved manual model stays selected and can be changed explicitly', async 
   assert.equal(document.querySelector('select[name=ping-model]').value, 'chosen')
   await selectPing('ping-model', 'small')
   await click('Save')
-  assert.deepEqual(calls.find(c => c.url.endsWith('/auto-ping')).body, { mode: 'reset', model: 'small' })
+  assert.deepEqual(calls.find(c => c.url.endsWith('/auto-ping')).body, { mode: 'reset', model: 'small', expected_revision: 'manual' })
 })
 
 test('an unavailable catalog blocks activation but still allows turning ping off', async t => {
   const data = fixture()
-  data.accounts[0].auto_ping = { mode: 'reset', model: 'small', today: 0 }
+  data.accounts[0].auto_ping = { mode: 'reset', model: 'small', today: 0, revision: 'active' }
   const { calls, click } = await mount(t, data, url => {
     if (url.endsWith('/ping-models')) throw new Error('offline')
     return data
@@ -388,7 +440,7 @@ test('an unavailable catalog blocks activation but still allows turning ping off
   assert.equal(calls.filter(c => c.method === 'POST').length, 0)
   await selectPing('ping-mode', 'off')
   await click('Save')
-  assert.deepEqual(calls.find(c => c.url.endsWith('/auto-ping')).body, { mode: 'off' })
+  assert.deepEqual(calls.find(c => c.url.endsWith('/auto-ping')).body, { mode: 'off', expected_revision: 'active' })
 })
 
 test('Vietnamese quota times follow the plugin locale and expose remaining percentages', async t => {
@@ -417,7 +469,7 @@ for (const [locale, count] of [['vi', 1], ['en', 3], ['vi', 6]]) {
     data.summary = { ...data.summary, enabled: count, total: count, eligible: count }
     data.ping_pool = { configured: count, paused: false, daily_max: count * 3 }
     const { calls, text } = await mount(t, data, url => {
-      if (url === '/ping-preview') return { times: [1700010000, 1700028000, 1700046000], daily_max: 3 * count }
+      if (url === '/ping-preview') return { times: [1700010000, 1700028000, 1700046000], reason: 'interval', earliest: 1700028000, daily_max: 3 * count }
       return url.endsWith('/ping-models') ? { models: ['gpt-5.6-terra', 'large'], suggested_model: 'gpt-5.6-terra' } : data
     })
     const toggles = document.querySelectorAll('button[role=switch]')
@@ -436,6 +488,7 @@ for (const [locale, count] of [['vi', 1], ['en', 3], ['vi', 6]]) {
     assert.equal(document.querySelector('input[name=ping-catchup]').checked, false)
     assert.equal(calls.find(c => c.url === '/ping-preview').body.entry_id, 'id-0')
     assert.equal(document.querySelectorAll('[data-schedule-preview] time').length, 3)
+    assert.match(document.querySelector('[data-schedule-preview]').textContent, /5 hours|5 giờ/)
     assert.match(text(), /9Router/)
     assert.equal(calls.filter(c => c.url.endsWith('/auto-ping')).length, 0)
   })

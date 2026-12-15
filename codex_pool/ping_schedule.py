@@ -45,9 +45,16 @@ def _grace_seconds(schedule):
     return 30 * 60 if schedule["catch_up"] else 60
 
 
+def earliest(cfg, slot):
+    return max(slot, cfg.get("last", 0) + WINDOW)
+
+
 def target(cfg, now):
     schedule = cfg["schedule"]
-    after = max(cfg["armed"], cfg.get("last_slot", 0), now - _grace_seconds(schedule))
+    after = max(
+        cfg["armed"], cfg.get("last_slot", 0), cfg.get("skipped_slot", 0),
+        earliest(cfg, now) - _grace_seconds(schedule),
+    )
     return upcoming(schedule, after)[0]
 
 

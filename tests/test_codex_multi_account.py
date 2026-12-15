@@ -613,6 +613,40 @@ class CodexMultiAccountSuite(unittest.TestCase):
             refresh.assert_not_called()
         self.assertEqual(load_pool("openai-codex").entries()[1], previous)
 
+    def test_overdue_reset_only_holds_owner_ping_and_still_blocks_another_credit(self):
+        ping, other, owner = self._ping_setup()
+        self._refresh(owner, self._usage(100, seconds=300, weekly=40, banked=1))
+        with (
+            patch.object(service, "redeem_codex_reset_credit", return_value=None) as redeem,
+            patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._sample(time.time())) as usage,
+            patch.object(ping, "send_ping", return_value="answered") as send,
+            patch.object(ping, "_prepared_token", side_effect=lambda pool, entry: entry.runtime_api_key),
+        ):
+            self.assertFalse(service.redeem_account_reset(owner)["ok"])
+            self.assertTrue(service.park_account(owner)["ok"])
+            now = int(time.time()) + 2
+            with patch("time.time", return_value=now):
+                ping.tick()
+                self.assertEqual(service.load_plugin_state()["auto_ping"][other]["reason"], "reset_pending")
+                usage.assert_not_called()
+            with patch("time.time", return_value=now + 86401):
+                view = service.get_pool_overview()
+                self.assertEqual(view["reset_owner_slot"], 2)
+                self.assertTrue(view["reset_pending"])
+                self.assertEqual(view["accounts"][1]["status"], "parked")
+                self.assertFalse(service.redeem_account_reset(other)["ok"])
+                self.assertEqual(service.refresh_quotas(force=True)["data"]["updated_ids"], [other])
+                ping.tick()
+                send.assert_not_called()
+            with patch("time.time", return_value=now + 86462):
+                ping.tick()
+                send.assert_called_once()
+                self.assertEqual(usage.call_count, 2)
+                self.assertTrue(service.get_pool_overview()["reset_pending"])
+                self.assertTrue(service.unpark_account(owner)["ok"])
+                self.assertFalse(service.get_pool_overview()["reset_pending"])
+            redeem.assert_called_once()
+
     def test_confirmed_reset_survives_failed_followup_and_blocks_duplicate(self) -> None:
         first, _ = self._seed_primary_and_secondary()
         self._refresh(first, self._usage(100, banked=2))
@@ -1731,6 +1765,40 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
         self.assertEqual(ping_schedule.upcoming(ny, fall.timestamp()), [datetime(2026, 11, 1, 5, 30, tzinfo=UTC).timestamp()])
         self.assertEqual(ping_schedule.upcoming(ny, fall.timestamp() + 6 * 3600), [datetime(2026, 11, 2, 6, 30, tzinfo=UTC).timestamp()])
 
+    def test_schedule_preview_tracks_skips_and_five_hour_minimum_after_edits(self):
+        ping, key, _ = self._ping_setup()
+        slot = (int(time.time()) // 60 + 4) * 60
+        schedule = {"start": datetime.fromtimestamp(slot, UTC).strftime("%H:%M"), "count": 3, "timezone": "UTC", "catch_up": True}
+        self.assertTrue(ping.configure(key, mode="schedule", model="small", schedule=schedule)["ok"])
+        with patch.object(service, "fetch_account_usage", return_value=None), patch("time.time", return_value=slot - 60):
+            ping.tick()
+        with patch("time.time", return_value=slot - 49):
+            self.assertEqual(ping.preview(key, schedule)["data"]["earliest"], slot + 18000)
+            changed = {**schedule, "count": 2}
+            preview = ping.preview(key, changed)["data"]
+            self.assertEqual(preview["earliest"], slot)
+            self.assertTrue(ping.configure(key, mode="schedule", model="small", schedule=changed)["ok"])
+            self.assertEqual(service.load_plugin_state()["auto_ping"][key]["slot"], slot)
+        with (
+            patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._sample(time.time())),
+            patch.object(ping, "send_ping", return_value="answered") as send,
+        ):
+            for offset in (-45, 1):
+                with patch("time.time", return_value=slot + offset):
+                    ping.tick()
+            send.assert_called_once()
+            with patch("time.time", return_value=slot + 5):
+                early = {**schedule, "start": datetime.fromtimestamp(slot + 300, UTC).strftime("%H:%M")}
+                proposed = ping.preview(key, early)["data"]
+                self.assertEqual(proposed["times"][0], slot + 300)
+                self.assertEqual(proposed["earliest"], slot + 18300)
+                self.assertEqual(proposed["reason"], "interval")
+                self.assertTrue(ping.configure(key, mode="schedule", model="small", schedule=early)["ok"])
+                saved = service.load_plugin_state()["auto_ping"][key]
+                self.assertEqual(saved["slot"], proposed["earliest"])
+                self.assertEqual(saved["next"], slot + 18240)
+                self.assertEqual(saved["count"], 1)
+
     def test_scheduled_ping_preflight_and_pool_pause(self):
         ping, first, second = self._ping_setup()
         slot = (int(time.time()) // 60 + 5) * 60
@@ -1779,6 +1847,31 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
                     ping.tick()
             self.assertEqual(send.call_count, 2)
 
+    def test_ping_api_rejects_stale_drafts_and_accepts_identical_retries(self):
+        first, _ = self._seed_primary_and_secondary()
+        api, client = self._dashboard_client()
+        url = f"/accounts/{first}/auto-ping"
+        with client, patch.object(api._ping, "live_models", return_value=["small"]):
+            initial = client.get("/state").json()
+            self.assertEqual(initial["diagnostics"]["protocol"], 7)
+            self.assertEqual(initial["accounts"][0]["auto_ping"]["revision"], "")
+            enable = {"mode": "reset", "model": "small", "expected_revision": ""}
+            current = client.post(url, json=enable).json()["accounts"][0]["auto_ping"]
+            revision = current["revision"]
+            self.assertTrue(revision)
+            repeat = client.post(url, json=enable)
+            self.assertEqual(repeat.json()["accounts"][0]["auto_ping"]["revision"], revision)
+            disable = {"mode": "off", "expected_revision": revision}
+            off = client.post(url, json=disable).json()["accounts"][0]["auto_ping"]
+            self.assertNotEqual(off["revision"], revision)
+            for draft in (enable, {**enable, "expected_revision": revision}, {"mode": "reset", "model": "small"}):
+                with self.subTest(draft=draft):
+                    stale = client.post(url, json=draft)
+                    self.assertEqual(stale.status_code, 409)
+                    self.assertEqual(stale.json()["detail"], "ping_changed")
+            self.assertEqual(client.post(url, json=disable).json()["accounts"][0]["auto_ping"], off)
+            self.assertEqual(client.get("/state").json()["accounts"][0]["auto_ping"]["mode"], "off")
+
     def test_ping_api_rejects_ambiguous_schedules_and_preserves_disabled_defaults(self):
         first, _ = self._seed_primary_and_secondary()
         api, client = self._dashboard_client()
@@ -1813,19 +1906,22 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
                 live.return_value = ["small"]
                 self.assertEqual(client.post(url, json={"mode": "reset", "model": "small", "consent": False}).status_code, 400)
                 send.assert_not_called()
-            data = client.post(url, json={"mode": "schedule", "model": "small", "consent": True, "schedule": schedule}).json()
+            schedule_body = {"mode": "schedule", "model": "small", "consent": True, "schedule": schedule, "expected_revision": result["revision"]}
+            data = client.post(url, json=schedule_body).json()
             self.assertEqual(data["accounts"][0]["auto_ping"]["schedule"], schedule)
             saved = service.load_plugin_state()["auto_ping"][first]
-            repeat = client.post(url, json={"mode": "schedule", "model": "small", "schedule": schedule})
+            repeat = client.post(url, json=schedule_body)
             self.assertEqual(repeat.status_code, 200)
             self.assertEqual(service.load_plugin_state()["auto_ping"][first], saved)
             later = {**schedule, "start": "10:30"}
-            updated = client.post(url, json={"mode": "schedule", "model": "small", "schedule": later})
+            updated = client.post(url, json={**schedule_body, "schedule": later, "expected_revision": saved["revision"]})
             self.assertEqual(updated.json()["accounts"][0]["auto_ping"]["schedule"], later)
             self.assertNotEqual(service.load_plugin_state()["auto_ping"][first]["revision"], saved["revision"])
             self.assertTrue(client.post("/ping-pause", json={"paused": True}).json()["ping_pool"]["paused"])
             self.assertFalse(client.post("/ping-pause", json={"paused": False}).json()["ping_pool"]["paused"])
-            self.assertEqual(client.post(url, json={"mode": "off"}).json()["accounts"][0]["auto_ping"]["mode"], "off")
+            latest = client.get("/state").json()["accounts"][0]["auto_ping"]["revision"]
+            disabled = client.post(url, json={"mode": "off", "expected_revision": latest})
+            self.assertEqual(disabled.json()["accounts"][0]["auto_ping"]["mode"], "off")
 
     def test_malformed_ping_state_and_blocked_accounts_fail_closed(self):
         ping, key, _ = self._ping_setup()
@@ -1857,7 +1953,7 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
         now = int(time.time()) + 1
         with (
             patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._sample(time.time())),
-            patch.object(ping, "send_ping") as send,
+            patch.object(ping, "send_ping", return_value="answered") as send,
         ):
             with patch("time.time", return_value=now):
                 ping.tick()
@@ -1868,6 +1964,48 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
                 self.assertTrue(service.park_account(key)["ok"])
                 ping._dispatch(key, revision, *claim, lambda: True)
                 send.assert_not_called()
+                view = service.get_pool_overview()
+                self.assertEqual(view["accounts"][0]["auto_ping"]["today"], 0)
+                self.assertFalse(any(e["kind"] == "ping_attempt" for e in view["history"]))
+                self.assertTrue(service.unpark_account(key)["ok"])
+                ping.tick()
+                send.assert_not_called()
+            with patch("time.time", return_value=now + 122):
+                ping.tick()
+                send.assert_called_once()
+
+    def test_new_quota_before_dispatch_rechecks_before_counting_an_uncertain_send(self):
+        ping, key, _ = self._ping_setup()
+        start = int(time.time()) + 2
+        dispatch = ping._dispatch
+
+        def concurrent_read(*args):
+            self._refresh(key, self._sample(time.time(), used=1))
+            dispatch(*args)
+
+        with (
+            patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._sample(time.time())),
+            patch.object(ping, "send_ping", side_effect=OSError("lost reply")) as send,
+        ):
+            with patch("time.time", return_value=start):
+                ping.tick()
+            with patch("time.time", return_value=start + 61), patch.object(ping, "_dispatch", side_effect=concurrent_read):
+                ping.tick()
+                send.assert_not_called()
+                self.assertEqual(service.get_pool_overview()["accounts"][0]["auto_ping"]["today"], 0)
+            with patch("time.time", return_value=start + 91):
+                ping.tick()
+                send.assert_not_called()
+            with patch("time.time", return_value=start + 152):
+                ping.tick()
+                ping.tick()
+                cfg = service.load_plugin_state()["auto_ping"][key]
+                self.assertEqual((cfg["count"], cfg["result"]), (1, "unknown"))
+                self.assertEqual(cfg["last"], start + 152)
+            with patch("time.time", return_value=start + 214):
+                ping.tick()
+                self.assertEqual(service.load_plugin_state()["auto_ping"][key]["next"], start + 152 + 18000)
+                send.assert_called_once()
 
     def test_gateway_hook_verifies_ownership_and_draining(self):
         from codex_multi_account_pkg.codex_pool import auto_ping

@@ -93,6 +93,7 @@ class PingBody(BaseModel, extra="forbid"):
     schedule: PingSchedule | None = None
     model: str = Field(default="", max_length=128)
     expected_model: str | None = Field(default=None, max_length=128)
+    expected_revision: str = Field(default="", max_length=128)
     consent: bool | None = Field(default=None, strict=True)
 
 
@@ -235,7 +236,10 @@ def api_ping_models(entry_id: str) -> dict[str, Any]:
 
 @router.post("/accounts/{entry_id}/auto-ping")
 def api_configure_ping(entry_id: str, body: PingBody) -> dict[str, Any]:
-    _unwrap_or_400(_ping.configure(entry_id, **body.model_dump()))
+    result = _ping.configure(entry_id, **body.model_dump())
+    if result.get("error") == "ping_changed":
+        raise HTTPException(status_code=409, detail="ping_changed")
+    _unwrap_or_400(result)
     return get_pool_overview()
 
 
