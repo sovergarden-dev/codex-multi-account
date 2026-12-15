@@ -162,14 +162,15 @@ def account_status(entry: PooledCredential, parked_ids: set[str], now: float, *,
 def _clear_pause(entry: PooledCredential, now: float) -> PooledCredential:
     return replace(
         entry, last_status=None, last_status_at=None, last_error_code=None, last_error_reason=None,
-        last_error_message=None, last_error_reset_at=None, status_cleared_at=now,
+        last_error_message=None, last_error_reset_at=None, status_cleared_at=max(now, (entry.last_status_at or 0) + 0.001),
         extra={k: v for k, v in entry.extra.items() if k != "failure_reason"},
     )
 
 
 def _paused(entry: PooledCredential, reason: str, message: str, until: float, now: float):
     return replace(
-        entry, last_status=STATUS_EXHAUSTED, last_status_at=max(now, (entry.status_cleared_at or 0) + 0.001),
+        entry, last_status=STATUS_EXHAUSTED,
+        last_status_at=max(now, max(entry.status_cleared_at or 0, entry.last_status_at or 0) + 0.001),
         last_error_code=503, last_error_reason=reason, last_error_message=message, last_error_reset_at=until,
         extra={k: v for k, v in entry.extra.items() if k != "failure_reason"},
     )

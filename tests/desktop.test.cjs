@@ -381,6 +381,36 @@ test('turning off the last ready account asks once and uses its ID', async t => 
   assert.deepEqual(calls.filter(c => c.method === 'POST').map(c => c.url), ['/accounts/alice/park'])
 })
 
+async function waitForUi(condition) {
+  const deadline = Date.now() + 2500
+  while (!condition() && Date.now() < deadline) {
+    await act(async () => new Promise(resolve => setImmediate(resolve)))
+  }
+  assert.ok(condition(), 'Expected UI update did not arrive')
+}
+
+test('a parked main-chat pin can be enabled and only asks for confirmation when switched off', async t => {
+  const data = fixture()
+  data.chat_model.provider = 'codex-bob'
+  Object.assign(data.accounts[1], { assigned_seat_id: 'codex-bob', status: 'parked', virtual_provider_id: null })
+  const enabled = structuredClone(data)
+  Object.assign(enabled.accounts[1], { status: 'ok', virtual_provider_id: 'codex-bob' })
+  const { calls, click, text } = await mount(t, data, url => url.endsWith('/unpark') ? enabled : data)
+  const toggle = document.querySelectorAll('[role=switch]')[1]
+  const controls = toggle.parentElement
+  await act(async () => toggle.click())
+  await waitForUi(() => toggle.getAttribute('aria-checked') === 'true')
+  assert.equal(toggle.parentElement, controls)
+  assert.equal(controls.querySelectorAll('button').length, 2)
+  assert.ok(controls.querySelector('[aria-label^="Auto-ping"]'))
+  assert.match(text(), /Use Next/)
+  await act(async () => toggle.click())
+  assert.match(text(), /Main chat is pinned/)
+  assert.equal(calls.length, 1)
+  await click('Turn off')
+  assert.deepEqual(calls.map(c => c.url), ['/accounts/bob/unpark', '/accounts/bob/park'])
+})
+
 test('a stale removal refreshes the list and closes the outdated confirmation', async t => {
   const data = fixture()
   data.accounts[1].can_remove = true

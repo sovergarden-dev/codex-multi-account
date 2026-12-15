@@ -355,6 +355,43 @@ class CodexMultiAccountSuite(unittest.TestCase):
         self.assertEqual([e.id for e in remaining], [first])
         self.assertNotEqual(remaining[0].last_status, "exhausted")
 
+    def test_park_and_retry_preserve_a_runtime_limit_across_partial_writes(self):
+        from codex_multi_account_pkg.codex_pool import availability
+
+        first, _ = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(0, weekly=20))
+        deadline = time.time() + 1800
+        load_pool("openai-codex").mark_exhausted_and_rotate(
+            status_code=429, credential_id=first, failure_reason="rate_limit",
+            error_context={"message": "rate limit", "reset_at": deadline},
+        )
+        save = service.save_plugin_state
+        for failure in ("before", "native", "after"):
+            with self.subTest(failure=failure):
+                if failure == "native":
+                    fault = patch.object(availability, "persist_pool_entries", side_effect=OSError("native write"))
+                else:
+                    writes = [OSError("state write")] if failure == "before" else [None, OSError("state write")]
+
+                    def fail_write(state, writes=writes):
+                        error = writes.pop(0)
+                        if error:
+                            raise error
+                        save(state)
+
+                    fault = patch.object(service, "save_plugin_state", side_effect=fail_write)
+                with fault, self.assertRaises(OSError):
+                    service.park_account(first)
+                self.assertEqual(service.get_pool_overview()["summary"]["next_slot"], 2)
+                self.assertTrue(service.park_account(first)["ok"])
+                self.assertIn(first, service.load_plugin_state()["parked_ids"])
+                self.assertAlmostEqual(service.load_plugin_state()["runtime_until"][first], deadline, delta=1)
+                with patch.object(service, "save_plugin_state", side_effect=OSError("unpark write")), self.assertRaises(OSError):
+                    service.unpark_account(first)
+                self.assertTrue(service.unpark_account(first)["ok"])
+                self.assertEqual(service.get_pool_overview()["summary"]["next_slot"], 2)
+                self.assertAlmostEqual(load_pool("openai-codex").entries()[0].last_error_reset_at, deadline, delta=1)
+
     def test_native_removal_during_park_retires_the_missing_account(self) -> None:
         from codex_multi_account_pkg.codex_pool import availability
 
@@ -962,6 +999,65 @@ class CodexMultiAccountSuite(unittest.TestCase):
         self.assertFalse(workers[0].is_alive())
         self.assertEqual([e.id for e in load_pool("openai-codex").entries()], [first, second])
         self.assertEqual(service.get_pool_overview()["summary"]["next_slot"], 2)
+
+    def test_reset_rechecks_the_current_pool_after_preparation(self):
+        first, second = self._seed_primary_and_secondary()
+        model = "gpt-6-sol"
+        self.assertTrue(service.activate_chat_model(model=model)["ok"])
+        self.assertTrue(service.update_plugin_settings({"auto_redeem_reset": True})["ok"])
+        prepare = service._prepare_entry_token
+
+        def set_model(value):
+            config = service.load_config()
+            config["model"]["default"] = value
+            service.save_config(config)
+
+        def during_preparation(change):
+            def prepare_then_change(pool, entry):
+                result = prepare(pool, entry)
+                change()
+                return result
+
+            return patch.object(service, "_prepare_entry_token", side_effect=prepare_then_change)
+
+        def replace_receipt():
+            state = service.load_plugin_state()
+            state["redemption"]["attempt"] = "other"
+            service.save_plugin_state(state)
+
+        with patch.object(service, "redeem_codex_reset_credit") as send:
+            for name, change in (
+                ("pause", lambda: service.park_account(first)),
+                ("disable", lambda: service.update_plugin_settings({"auto_redeem_reset": False})),
+                ("model", lambda: set_model("gpt-6-luna")),
+                ("recovery", lambda: self._refresh(second, self._usage(20))),
+                ("credit", lambda: self._refresh(first, self._usage(100, banked=0))),
+                ("priority", lambda: service.promote_account(second)),
+            ):
+                with self.subTest(change=name):
+                    for key in (first, second):
+                        self._refresh(key, self._usage(100, banked=1))
+                    with during_preparation(change) as preparing:
+                        result = service.redeem_account_reset(first, automatic_model=model)
+                    preparing.assert_called_once()
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(service.load_plugin_state()["redemption"], {})
+                    send.assert_not_called()
+                    self.assertTrue(service.unpark_account(first)["ok"])
+                    self.assertTrue(service.update_plugin_settings({"auto_redeem_reset": True})["ok"])
+                    set_model(model)
+
+            with patch.object(service, "_prepare_entry_token", side_effect=OSError("interrupted preparation")):
+                self.assertFalse(service.redeem_account_reset(first)["ok"])
+            self.assertEqual(service.load_plugin_state()["redemption"], {})
+            send.assert_not_called()
+
+            for target, change in ((second, lambda: service.remove_account(second)), (first, replace_receipt)):
+                with during_preparation(change) as preparing:
+                    self.assertFalse(service.redeem_account_reset(target)["ok"])
+                preparing.assert_called_once()
+                send.assert_not_called()
+            self.assertEqual(service.load_plugin_state()["redemption"]["attempt"], "other")
 
     def test_auto_reset_serializes_a_manual_attempt_against_another_account(self) -> None:
         first, second = self._seed_primary_and_secondary()

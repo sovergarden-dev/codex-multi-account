@@ -1888,32 +1888,54 @@ function AccountCard({
         { className: 'min-w-0 grid max-w-full gap-1 break-all' },
         h(
           'div',
-          { className: 'min-w-0 flex flex-wrap items-center gap-2' },
-          h(StatusDot, { tone: meta.tone }),
-          h('span', { className: 'text-xs font-mono text-muted-foreground tabular-nums' }, `#${account.index}`),
-          h('span', { title: account.label, className: 'min-w-0 max-w-full truncate text-sm font-semibold text-foreground' }, account.label),
-          exactExhaustedWall ? h(Tip, { label: copy.exactResetTip(exactExhaustedWall) }, statusBadgeNode) : statusBadgeNode,
-          account.plan && h(Badge, { variant: 'default' }, account.plan),
-          account.is_primary_singleton
-            ? h(
-                Tip,
-                { label: copy.primarySlotTip },
-                h(Badge, { variant: 'outline' }, copy.primarySlot)
-              )
-            : h(Badge, { variant: 'muted' }, copy.poolSlot),
-          account.virtual_provider_id
-            ? h(
-                Tip,
-                { label: copy.seatActiveTip },
-                h(Badge, { variant: 'outline', className: 'font-mono' }, account.virtual_provider_id)
-              )
-            : account.assigned_seat_id &&
-              account.status === 'quota_exhausted' &&
-              h(
-                Tip,
-                { label: copy.seatPausedTip },
-                h(Badge, { variant: 'muted', className: 'font-mono line-through opacity-70' }, account.assigned_seat_id)
-              )
+          { className: 'flex min-w-0 items-start justify-between gap-2' },
+          h(
+            'div',
+            { className: 'min-w-0 flex flex-wrap items-center gap-2' },
+            h(StatusDot, { tone: meta.tone }),
+            h('span', { className: 'text-xs font-mono text-muted-foreground tabular-nums' }, `#${account.index}`),
+            h('span', { title: account.label, className: 'min-w-0 max-w-full truncate text-sm font-semibold text-foreground' }, account.label),
+            exactExhaustedWall ? h(Tip, { label: copy.exactResetTip(exactExhaustedWall) }, statusBadgeNode) : statusBadgeNode,
+            account.plan && h(Badge, { variant: 'default' }, account.plan),
+            account.is_primary_singleton
+              ? h(
+                  Tip,
+                  { label: copy.primarySlotTip },
+                  h(Badge, { variant: 'outline' }, copy.primarySlot)
+                )
+              : h(Badge, { variant: 'muted' }, copy.poolSlot),
+            account.virtual_provider_id
+              ? h(
+                  Tip,
+                  { label: copy.seatActiveTip },
+                  h(Badge, { variant: 'outline', className: 'font-mono' }, account.virtual_provider_id)
+                )
+              : account.assigned_seat_id &&
+                account.status === 'quota_exhausted' &&
+                h(
+                  Tip,
+                  { label: copy.seatPausedTip },
+                  h(Badge, { variant: 'muted', className: 'font-mono line-through opacity-70' }, account.assigned_seat_id)
+                )
+          ),
+          h(
+            'div',
+            { className: 'flex shrink-0 items-center gap-2' },
+            h('button', {
+              type: 'button', disabled: busy || !compatible || (!pingOn && (!enabled || account.status === 'dead')),
+              className: cn('inline-flex size-8 shrink-0 items-center justify-center rounded-md border transition-colors disabled:opacity-50',
+                pingActive ? 'bg-amber-400 text-black' : 'border-(--ui-stroke-secondary) text-(--ui-text-secondary)'),
+              'aria-label': pingLabel, 'aria-pressed': pingActive, title: pingLabel + ' · ' + copy.ping[ping?.mode || 'off'],
+              onClick: onPing
+            }, icons.Zap ? h(icons.Zap, { className: 'size-4' }) : '⚡'),
+            h('button', {
+              type: 'button', role: 'switch', 'aria-label': copy.enableAccount(account.label), 'aria-checked': enabled,
+              disabled: busy || !compatible || account.status === 'dead', title: copy.enableAccount(account.label),
+              className: cn('inline-flex h-7 w-12 shrink-0 items-center rounded-full border p-1 transition-colors disabled:opacity-50',
+                enabled ? 'justify-end bg-(--ui-success)' : 'justify-start bg-muted'),
+              onClick: () => onToggle(account)
+            }, h('span', { className: cn('size-4 rounded-full shadow-sm', enabled ? 'bg-white' : 'bg-(--ui-text-secondary)') }))
+          )
         ),
         h(
           'div',
@@ -1990,20 +2012,6 @@ function AccountCard({
             },
             copy.redeemBtn(bankedResets)
           ),
-        h('button', {
-          type: 'button', disabled: busy || !compatible || (!pingOn && (!enabled || account.status === 'dead')),
-          className: cn('inline-flex size-8 shrink-0 items-center justify-center rounded-md border transition-colors disabled:opacity-50',
-            pingActive ? 'bg-amber-400 text-black' : 'border-(--ui-stroke-secondary) text-(--ui-text-secondary)'),
-          'aria-label': pingLabel, 'aria-pressed': pingActive, title: pingLabel + ' · ' + copy.ping[ping?.mode || 'off'],
-          onClick: onPing
-        }, icons.Zap ? h(icons.Zap, { className: 'size-4' }) : '⚡'),
-        h('button', {
-          type: 'button', role: 'switch', 'aria-label': copy.enableAccount(account.label), 'aria-checked': enabled,
-          disabled: busy || !compatible || account.status === 'dead', title: copy.enableAccount(account.label),
-          className: cn('inline-flex h-7 w-12 shrink-0 items-center rounded-full border p-1 transition-colors disabled:opacity-50',
-            enabled ? 'justify-end bg-(--ui-success)' : 'justify-start bg-muted'),
-          onClick: () => onToggle(account)
-        }, h('span', { className: cn('size-4 rounded-full shadow-sm', enabled ? 'bg-white' : 'bg-(--ui-text-secondary)') })),
         !account.is_primary_singleton &&
           account.status === 'dead' &&
           h(
@@ -2321,7 +2329,7 @@ function ProfileSettings({ ctx, activeProfile }) {
   const pingAccount = accounts.find(a => a.id === pingTarget?.id)
   const parkAccount = accounts.find(a => a.id === parkTarget && a.status !== 'parked')
   const parkWarning = account => {
-    if (!account) return ''
+    if (!account || account.status === 'parked') return ''
     const pinned = account.assigned_seat_id && data.chat_model?.provider === account.assigned_seat_id
     const last = account.status === 'ok' && !account.model_blocked && summary.eligible === 1
     return [pinned && copy.turnOffPin, last && copy.turnOffLast].filter(Boolean).join(' ')

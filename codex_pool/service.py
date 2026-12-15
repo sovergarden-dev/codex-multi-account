@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 import sys
 import time
+import uuid
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -846,22 +847,26 @@ def _set_parked(target: PoolTarget, parked: bool) -> dict[str, Any]:
             return {"ok": False, "error": "Reconnect this account first."}
         state = load_plugin_state()
         parked_ids = set(state["parked_ids"])
-        if is_entry_parked(entry, parked_ids) == parked:
+        in_store = entry.last_error_reason == PARKED_REASON
+        if (entry.id in parked_ids) == in_store == parked:
             status, _, _ = account_status(entry, parked_ids, time.time(), cached_q=state["quota_cache"].get(entry.id))
             return {"ok": True, "data": {"id": entry.id, "status": status}}
-        auto_ping.rearm(state["auto_ping"].get(entry.id))
         if parked:
+            deadline = runtime_deadline(entry, sum(e.last_status != STATUS_DEAD for e in pool.entries()) <= 1)
+            if deadline and deadline > time.time():
+                # Hermes replaces the native deadline with the park deadline in a separate file.
+                state["runtime_until"][entry.id] = deadline
+                save_plugin_state(state)
             parked_ids.add(entry.id)
         else:
             parked_ids.discard(entry.id)
         state["parked_ids"] = sorted(parked_ids)
-        if parked:
-            deadline = runtime_deadline(entry, len(pool.entries()) == 1)
-            if deadline and deadline > time.time():
-                state["runtime_until"][entry.id] = deadline
+        auto_ping.rearm(state["auto_ping"].get(entry.id))
         reconcile_pauses(state, pool.entries(), unpark_id=None if parked else entry.id)
         entries = load_pool(CODEX_PROVIDER_ID).entries()
         live = next((e for e in entries if e.id == entry.id), None)
+        if live is not None and (live.last_error_reason == PARKED_REASON) != parked:
+            return {"ok": False, "error": "Account status changed. Refresh and retry."}
         _ensure_seat_map(entries, state)
         save_plugin_state(state)
     from .virtual_providers import sync_virtual_providers
@@ -994,9 +999,18 @@ def maybe_redeem_reset(model: str | None = None):
         return redeem_account_reset(AccountId(target), automatic_model=default)
 
 
+def _auto_reset_allowed(entries, state, entry_id, model, now):
+    provider, default = _read_current_main_model(load_config())
+    return (
+        read_plugin_settings()["auto_redeem_reset"]
+        and provider == CODEX_PROVIDER_ID and default == model
+        and _reset_choice(entries, state, model, now)[0] == entry_id
+    )
+
+
 def redeem_account_reset(target: PoolTarget, *, force: bool = False, automatic_model: str | None = None) -> dict[str, Any]:
     with locked_pool():
-        pool, idx, entry, err = _resolve_pool_target(target)
+        pool, _, entry, err = _resolve_pool_target(target)
         if entry is None:
             return {"ok": False, "error": err or "Account not found."}
         state = load_plugin_state()
@@ -1005,28 +1019,52 @@ def redeem_account_reset(target: PoolTarget, *, force: bool = False, automatic_m
             return {"ok": False, "error": "Unpark or reconnect the account before redeeming a reset."}
         if _redemption_pending(state, now):
             return {"ok": False, "error": "A reset is pending. Refresh quota before trying again."}
-        if automatic_model:
-            provider, model = _read_current_main_model(load_config())
-            if (
-                force or not read_plugin_settings()["auto_redeem_reset"]
-                or provider != CODEX_PROVIDER_ID or model != automatic_model
-                or _reset_choice(pool.entries(), state, model, now)[0] != entry.id
-            ):
-                return {"ok": False, "error": "Pool eligibility changed."}
+        if automatic_model and (force or not _auto_reset_allowed(pool.entries(), state, entry.id, automatic_model, now)):
+            return {"ok": False, "error": "Pool eligibility changed."}
+        owner = borrowed_pool_root(CODEX_PROVIDER_ID)
+        principal = extract_account_identity(entry.access_token).principal_key
         info = inspect_quota(state["quota_cache"].get(entry.id), now)
-        receipt = {"id": entry.id, "at": now, "until": info["exhausted_until"] or now + 3600, "status": "pending"}
+        receipt = {
+            "id": entry.id, "at": now, "until": info["exhausted_until"] or now + 3600,
+            "status": "pending", "attempt": uuid.uuid4().hex,
+        }
         state["redemption"] = receipt
         save_plugin_state(state)
 
-    live, token = _prepare_entry_token(pool, entry)
-    if not token or live.id != entry.id or extract_account_identity(token).principal_key != extract_account_identity(entry.access_token).principal_key:
-        result = None
-    else:
+    try:
+        prepared, token = _prepare_entry_token(pool, entry)
+    except Exception as exc:
+        logger.warning("Reset preparation failed (%s)", type(exc).__name__)
+        prepared, token = entry, ""
+
+    with locked_pool():
+        state = load_plugin_state()
+        if state["redemption"] != receipt:
+            return {"ok": False, "error": "Reset request superseded."}
+        current_pool, idx, live, _ = _resolve_pool_target(AccountId(entry.id))
+        now = time.time()
+        identity = extract_account_identity(token)
+        ready = (
+            live is not None and live.last_status != STATUS_DEAD and not is_entry_parked(live, set(state["parked_ids"]))
+            and prepared.id == live.id and token and live.runtime_api_key == token
+            and live.refresh_token == prepared.refresh_token and not identity.is_expiring(0)
+            and principal and identity.principal_key == principal and borrowed_pool_root(CODEX_PROVIDER_ID) == owner
+        )
+        if ready and automatic_model:
+            # Only this exact pending receipt can be ignored during the final eligibility check.
+            ready = _auto_reset_allowed(current_pool.entries(), {**state, "redemption": {}}, live.id, automatic_model, now)
+        if not ready:
+            state["redemption"] = {}
+            save_plugin_state(state)
+            return {"ok": False, "error": "Account or pool eligibility changed. Refresh and retry."}
+        receipt = {**receipt, "at": now}
+        state["redemption"] = receipt
+        save_plugin_state(state)
         base_url = live.runtime_base_url or live.base_url or CODEX_DEFAULT_BASE_URL
-        try:
-            result = redeem_codex_reset_credit(base_url=base_url, api_key=token, force=force)
-        except Exception:
-            result = None
+    try:
+        result = redeem_codex_reset_credit(base_url=base_url, api_key=token, force=force)
+    except Exception:
+        result = None
     status = result.status if result else "unavailable"
     success = status in {"reset", "already_redeemed"}
     with locked_pool():

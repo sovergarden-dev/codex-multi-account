@@ -29,6 +29,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Fixed
 - Reject conflicting Auto-ping edits from stale windows and preserve pending checks on identical retries. Update Desktop and Gateway together for protocol 7.
+- Recheck Reset ownership and account eligibility immediately before dispatch. Release cancelled reservations while retaining holds for uncertain responses.
+- Keep account switches and Auto-ping controls in place, allow re-enabling a pinned seat, and preserve runtime deadlines when a park operation is interrupted.
 - Keep uncertain Reset credits on hold while letting other accounts resume eligible pings after the old window expires.
 - Count Auto-ping attempts at dispatch and preserve the five-hour hold if a reply is lost.
 - Serialize plugin configuration updates and use the same model eligibility in Balance and the dashboard.
