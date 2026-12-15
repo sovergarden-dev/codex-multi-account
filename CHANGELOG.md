@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Changed
 - Show when Auto-ping can next run, with the five-hour minimum and skipped slots reflected in the preview.
+- Record the source and slot numbers of priority changes separately from fallback selection.
 - Label CLI percentages as used and distinguish pool priority, pinned chats and external providers in the Desktop quota tooltip.
 - Default new Auto-ping configurations to Auto, show the verified model in the picker and enable with Save. Preserve existing manual selections.
 - Highlight enabled accounts in green and active Auto-ping in amber. Show shorter quota labels, remaining allowances and relative times in the selected language.

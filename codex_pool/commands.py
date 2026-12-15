@@ -284,7 +284,7 @@ def execute_pool_command_tokens(tokens: list[str], *, interactive_cli: bool = Fa
             slot_num = max(1, int(rest[1]))
         except ValueError:
             return "Error: <slot_number> must be an integer >= 1."
-        res = promote_account(rest[0], slot_num - 1)
+        res = promote_account(rest[0], slot_num - 1, origin="move")
         return (
             f"Moved '{res['data']['label']}' to slot #{res['data']['priority'] + 1}."
             if res["ok"]

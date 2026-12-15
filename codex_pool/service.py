@@ -183,7 +183,10 @@ def load_plugin_state() -> dict[str, Any]:
             "quota_cache": {k: _clean_cached_quota(v) for k, v in data["quota_cache"].items()},
             "runtime_until": {k: when for k, raw in data["runtime_until"].items() if (when := timestamp(raw))},
             "history": [
-                {"at": when, "slot": e["slot"], "kind": e["kind"]}
+                {
+                    "at": when, "slot": e["slot"], "kind": e["kind"],
+                    **({"from_slot": e["from_slot"]} if type(e.get("from_slot")) is int and e["from_slot"] > 0 else {}),
+                }
                 for e in data["history"]
                 if isinstance(e, dict) and (when := timestamp(e.get("at"))) and type(e.get("slot")) is int and isinstance(e.get("kind"), str)
             ][:50],
@@ -597,9 +600,12 @@ def _refresh_accounts(targets: set[str] | None, *, force: bool, reason: str) -> 
     }
 
 
-def _record_event(state, kind, slot):
+def _record_event(state, kind, slot, *, from_slot=None):
     history = state.setdefault("history", [])
-    history.insert(0, {"at": time.time(), "kind": kind, "slot": slot})
+    event = {"at": time.time(), "kind": kind, "slot": slot}
+    if from_slot is not None:
+        event["from_slot"] = from_slot
+    history.insert(0, event)
     del history[50:]
 
 
@@ -816,7 +822,19 @@ def _resolve_pool_target(target: PoolTarget) -> tuple[Any, int | None, PooledCre
     return pool, None, None, f"No Codex account matching '{target}'."
 
 
-def promote_account(target: PoolTarget, priority: int = 0) -> dict[str, Any]:
+def _move_priority(pool, entry_id, priority, origin):
+    old_slot = next((i for i, row in enumerate(pool.entries(), 1) if row.id == entry_id), None)
+    if old_slot is None:
+        return None
+    moved = pool.move_entry(entry_id, priority)
+    if moved is not None and moved.priority + 1 != old_slot:
+        state = load_plugin_state()
+        _record_event(state, origin, moved.priority + 1, from_slot=old_slot)
+        save_plugin_state(state)
+    return moved
+
+
+def promote_account(target: PoolTarget, priority: int = 0, *, origin: str | None = None) -> dict[str, Any]:
     with locked_pool():
         pool, idx, entry, err = _resolve_pool_target(target)
         if entry is None:
@@ -825,7 +843,11 @@ def promote_account(target: PoolTarget, priority: int = 0) -> dict[str, Any]:
             return {"ok": False, "error": "Cannot promote a disconnected account; re-authenticate it first."}
 
         overrides = load_plugin_state()["label_overrides"]
-        moved = pool.move_entry(entry.id, max(0, int(priority)))
+        priority = max(0, int(priority))
+        kind = "move" if priority else "promote"
+        if origin in ("arrow", "move"):
+            kind = origin
+        moved = _move_priority(pool, entry.id, priority, kind)
         if moved is None:
             return {"ok": False, "error": "Failed to move account in credential pool."}
 
@@ -1219,7 +1241,7 @@ def _balance_locked():
             },
         }
 
-    moved = load_pool(CODEX_PROVIDER_ID).move_entry(winner["id"], 0)
+    moved = _move_priority(load_pool(CODEX_PROVIDER_ID), winner["id"], 0, "balance")
     if moved is None:
         return {"ok": False, "error": "Could not update pool priority."}
     return {

@@ -545,6 +545,28 @@ class CodexMultiAccountSuite(unittest.TestCase):
         self.assertEqual([item["slot"] for item in reversed(history) if item["kind"] == "preferred"], [1, 2, 3, 2, 1])
         self.assertNotIn("@", json.dumps(history))
 
+    def test_history_records_only_real_moves_and_preserves_legacy_events(self):
+        first, second = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(80, weekly=80))
+        self._refresh(second, self._usage(10, weekly=10))
+        state = service.load_plugin_state()
+        legacy = {"at": time.time(), "kind": "parked", "slot": 2}
+        state["history"] = [legacy] * 50
+        service.save_plugin_state(state)
+        _, client = self._dashboard_client()
+        self.assertTrue(service.balance_least_used()["data"]["changed"])
+        result = client.post(f"/accounts/{first}/promote", json={"priority": 0, "origin": "arrow"})
+        self.assertEqual(result.status_code, 200)
+        self.assertTrue(service.promote_account(second)["ok"])
+        self.assertTrue(service.promote_account(second)["ok"])
+        history = service.get_pool_overview()["history"]
+        self.assertEqual(len(history), 50)
+        self.assertEqual(history[-1], legacy)
+        moves = [(e["kind"], e["from_slot"], e["slot"]) for e in history if "from_slot" in e]
+        self.assertEqual(moves, [("promote", 2, 1), ("arrow", 2, 1), ("balance", 2, 1)])
+        for event in history:
+            self.assertLessEqual(event.keys(), {"at", "kind", "slot", "from_slot"})
+
     def test_unknown_windows_keep_last_valid_exhaustion_and_missing_deadline_has_bounded_pause(self) -> None:
         first, second = self._seed_primary_and_secondary()
         self._refresh(first, self._usage(99.96))

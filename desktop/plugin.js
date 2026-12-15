@@ -105,6 +105,7 @@ const MESSAGES = {
     historyEmpty: 'No changes recorded yet.',
     events: {
       preferred: 'Next priority', ok: 'Available again', quota_exhausted: 'Quota exhausted',
+      arrow: 'Moved with arrows', move: 'Moved to slot', promote: 'Use Next', balance: 'Balanced by quota', backup: 'Next priority · backup',
       exhausted: 'Runtime cooldown', parked: 'Off', dead: 'Sign-in required',
       reset: 'Reset redeemed', auto_reset: 'Auto reset redeemed', reset_unknown: 'Reset awaiting confirmation'
     },
@@ -374,6 +375,7 @@ const MESSAGES = {
     historyEmpty: 'Chưa có thay đổi.',
     events: {
       preferred: 'Ưu tiên tiếp theo', ok: 'Có thể dùng lại', quota_exhausted: 'Hết hạn mức',
+      arrow: 'Đổi vị trí bằng mũi tên', move: 'Đổi vị trí', promote: 'Đẩy lên #1', balance: 'Cân bằng theo hạn mức', backup: 'Ưu tiên tiếp theo · dự phòng',
       exhausted: 'Hermes tạm ngưng', parked: 'Đã tắt', dead: 'Cần đăng nhập lại',
       reset: 'Đã dùng vé Reset', auto_reset: 'Đã tự dùng vé Reset', reset_unknown: 'Đang xác minh vé Reset'
     },
@@ -1997,7 +1999,7 @@ function AccountCard({
           account.status !== 'parked' &&
           h(
             Button,
-            { size: 'sm', variant: 'secondary', disabled: busy, onClick: () => onMovePriority(account.id, 0) },
+            { size: 'sm', variant: 'secondary', disabled: busy, onClick: () => onMovePriority(account.id, 0, 'promote') },
             copy.useNextBtn
           ),
         bankedResets > 0 &&
@@ -2141,6 +2143,12 @@ function modelBlocked(account, model) {
   return account.model_cooldowns?.some(limit => limit.model === model && limit.until * 1000 > Date.now())
 }
 
+function eventLabel(event, copy) {
+  if (event.kind.startsWith('ping_')) return 'Auto-ping · ' + copy.ping[event.kind.slice(5)]
+  if (event.kind === 'preferred' && event.slot > 1) return copy.events.backup
+  return copy.events[event.kind]
+}
+
 function PoolDetails({ data, lang, copy }) {
   const selected = useValue(host.state.model)
   const info = data.diagnostics
@@ -2164,8 +2172,8 @@ function PoolDetails({ data, lang, copy }) {
         ...history.map((event, index) =>
           h('div', { key: index, className: 'flex flex-wrap gap-3 tabular-nums' },
             h('time', null, formatExactResetWallClock(event.at * 1000, lang)),
-            h('span', null, '#' + event.slot),
-            h('span', null, event.kind.startsWith('ping_') ? 'Auto-ping · ' + copy.ping[event.kind.slice(5)] : copy.events[event.kind])
+            h('span', null, event.from_slot ? '#' + event.from_slot + ' → #' + event.slot : '#' + event.slot),
+            h('span', null, eventLabel(event, copy))
           )
         )
       )
@@ -2464,8 +2472,8 @@ function ProfileSettings({ ctx, activeProfile }) {
               busy: anyBusy,
               copy,
               lang,
-              onMovePriority: (id, priority) =>
-                runAction.mutate({ path: `/accounts/${encodeURIComponent(id)}/promote`, body: { priority } }),
+              onMovePriority: (id, priority, origin = 'arrow') =>
+                runAction.mutate({ path: `/accounts/${encodeURIComponent(id)}/promote`, body: { priority, origin } }),
               compatible: data.diagnostics?.protocol === PROTOCOL && !data.diagnostics?.restart_required,
               onToggle: account => parkWarning(account) ? setParkTarget(account.id) : toggle(account),
               onPing: () => setPingTarget(acc),

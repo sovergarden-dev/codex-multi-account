@@ -116,6 +116,7 @@ class ImportJsonBody(BaseModel):
 
 class MovePriorityBody(BaseModel):
     priority: int = Field(default=0, ge=0)
+    origin: Literal["arrow", "promote"] | None = None
 
 
 class RenameLabelBody(BaseModel):
@@ -214,7 +215,7 @@ def api_import_json(body: ImportJsonBody) -> dict[str, Any]:
 @router.post("/accounts/{entry_id}/promote")
 def api_promote_account(entry_id: str, body: MovePriorityBody | None = None) -> dict[str, Any]:
     target_prio = body.priority if body is not None else 0
-    _unwrap_or_400(promote_account(AccountId(entry_id), target_prio))
+    _unwrap_or_400(promote_account(AccountId(entry_id), target_prio, origin=body.origin if body else None))
     return get_pool_overview(refresh_quota=False)
 
 
