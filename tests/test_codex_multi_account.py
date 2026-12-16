@@ -3199,6 +3199,9 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
             mid = service.get_pool_overview()["accounts"][0]
             self.assertEqual(mid["status"], "exhausted")
             self.assertEqual(mid["status_detail"], "runtime_cooldown")
+            live_mid = load_pool("openai-codex").entries()[0]
+            self.assertEqual(live_mid.last_error_code, 429)
+            self.assertEqual(live_mid.failure_reason, "rate_limit")
         # Trigger 401 during cooldown again, then let cooldown expire and verify renewal still runs once.
         with (
             patch("time.time", return_value=base + 120),
@@ -3446,6 +3449,218 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
         with patch.object(availability, "_credential_pool", SimpleNamespace()):
             self.assertIsNone(availability.borrowed_pool_root("openai-codex"))
             self.assertEqual(availability.runtime_deadline(transient_entry, sole=False), started + 120)
+
+    def test_runtime_meta_preserves_native_429_and_billing_provenance_across_pauses(self) -> None:
+        import httpx
+        from hermes_cli.auth_codex import _is_codex_rate_limit_shaped, clear_codex_pool_quota_cooldowns
+
+        first, second = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(15))
+        self._refresh(second, self._usage(15))
+        base = time.time()
+        deadline = base + 1800
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        rows[0].update({
+            "last_status": "exhausted", "last_status_at": base, "last_error_code": 429,
+            "last_error_reason": "rate_limit", "last_error_message": "Rate limit reached",
+            "last_error_reset_at": deadline, "failure_reason": "rate_limit",
+            "cooldown_kind": "transient", "transient_strikes": 2, "transient_at": base - 15,
+        })
+        persist_pool_entries("openai-codex", rows)
+
+        self.assertTrue(service.park_account(first)["ok"])
+        meta = service.load_plugin_state()["runtime_meta"][first]
+        self.assertEqual((meta["code"], meta["reason"], meta["message"]), (429, "rate_limit", "Rate limit reached"))
+        self.assertEqual((meta["failure_reason"], meta["cooldown_kind"], meta["transient_strikes"]), ("rate_limit", "transient", 2))
+        self.assertAlmostEqual(meta["transient_at"], base - 15, delta=0.1)
+
+        self.assertTrue(service.unpark_account(first)["ok"])
+        live = load_pool("openai-codex").entries()[0]
+        self.assertEqual((live.last_error_code, live.last_error_reason, live.last_error_message), (429, "rate_limit", "Rate limit reached"))
+        self.assertEqual((live.extra.get("failure_reason"), live.extra.get("cooldown_kind"), live.extra.get("transient_strikes")), ("rate_limit", "transient", 2))
+        self.assertAlmostEqual(live.last_error_reset_at, deadline, delta=1)
+        self.assertTrue(_is_codex_rate_limit_shaped(
+            live.last_error_code, live.last_error_reason, live.last_error_message, live.extra.get("failure_reason"),
+        ))
+
+        request = httpx.Request("GET", "https://example.invalid/usage")
+        with (
+            patch("time.time", return_value=base + 10),
+            patch.object(httpx.Client, "get", return_value=httpx.Response(401, request=request)),
+            patch("hermes_cli.auth.refresh_codex_oauth_pure"),
+        ):
+            service.refresh_quotas(entry_id=first, force=True)
+            self.assertEqual(service.get_pool_overview()["accounts"][0]["status_detail"], "quota_401")
+            self.assertTrue(service.park_account(first)["ok"])
+            self.assertEqual(service.load_plugin_state()["runtime_meta"][first]["code"], 429)
+            self.assertTrue(service.unpark_account(first)["ok"])
+            self.assertEqual(service.get_pool_overview()["accounts"][0]["status_detail"], "quota_401")
+            self.assertEqual(service.load_plugin_state()["runtime_meta"][first]["code"], 429)
+
+        with patch("time.time", return_value=base + 30):
+            self._refresh(first, self._usage(15, seconds=600))
+            restored = load_pool("openai-codex").entries()[0]
+            self.assertEqual((restored.last_error_code, restored.last_error_reason), (429, "rate_limit"))
+            self.assertEqual(restored.extra.get("transient_strikes"), 2)
+
+        with patch("time.time", return_value=base + 40):
+            self._refresh(first, self._usage(100, seconds=7200))
+            paused = service.get_pool_overview()["accounts"][0]
+            self.assertEqual(paused["status"], "quota_exhausted")
+            self.assertIn(first, service.load_plugin_state()["runtime_meta"])
+
+        with patch("time.time", return_value=base + 50):
+            self._refresh(first, self._usage(15, seconds=600))
+            reopened = load_pool("openai-codex").entries()[0]
+            self.assertEqual((reopened.last_error_code, reopened.last_error_reason), (429, "rate_limit"))
+            self.assertEqual(clear_codex_pool_quota_cooldowns(reopened.access_token), 1)
+            self.assertEqual(service.get_pool_overview()["accounts"][0]["status"], "ok")
+
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        rows[0].update({
+            "last_status": "exhausted", "last_status_at": base + 60, "last_error_code": 429,
+            "last_error_reason": "rate_limit", "last_error_message": "Rate limit reached",
+            "last_error_reset_at": base + 360, "failure_reason": "rate_limit",
+        })
+        rows[1].update({
+            "last_status": "exhausted", "last_status_at": base + 60, "last_error_code": 402,
+            "last_error_reason": "billing_limit", "last_error_message": "Billing quota reached",
+            "last_error_reset_at": base + 3600, "failure_reason": "billing",
+            "cooldown_kind": "quota",
+        })
+        persist_pool_entries("openai-codex", rows)
+        with patch("time.time", return_value=base + 70):
+            self._refresh(first, self._usage(100, seconds=7200, banked=1))
+            self.assertTrue(service.park_account(second)["ok"])
+            state = service.load_plugin_state()
+            self.assertIn(second, state["runtime_meta"])
+            self.assertFalse(availability.clear_held_quota_runtime(state, second))
+            self.assertTrue(service.unpark_account(second)["ok"])
+            live_second = load_pool("openai-codex").entries()[1]
+            self.assertEqual((live_second.last_error_code, live_second.last_error_reason, live_second.extra.get("failure_reason")), (402, "billing_limit", "billing"))
+            self.assertNotIn(second, service.load_plugin_state()["runtime_meta"])
+            with (
+                patch.object(service, "redeem_codex_reset_credit", return_value=SimpleNamespace(
+                    status="reset", message="ok", available_count=0, windows_reset=["5h"],
+                )),
+                patch.object(service, "refresh_quotas"),
+            ):
+                res = service.redeem_account_reset(first, force=True)
+                self.assertTrue(res["ok"])
+            after_redeem = service.load_plugin_state()
+            self.assertNotIn(first, after_redeem["runtime_meta"])
+            self.assertNotIn(first, after_redeem["runtime_until"])
+            self.assertEqual(load_pool("openai-codex").entries()[0].last_status, None)
+
+    def test_runtime_meta_legacy_fallback_corruption_principal_mismatch_and_two_phase_write(self) -> None:
+        first, second = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(15))
+        self._refresh(second, self._usage(15))
+        base = time.time()
+        future = base + 900
+        self._refresh(first, self._usage(15))
+        self._refresh(second, self._usage(15))
+
+        self.assertTrue(service.park_account(first)["ok"])
+        state = service.load_plugin_state()
+        state["runtime_until"] = {first: future}
+        state.pop("runtime_meta", None)
+        path = service._state_file_path()
+        path.write_text(json.dumps({k: v for k, v in state.items() if k != "runtime_meta"}), encoding="utf-8")
+        loaded = service.load_plugin_state()
+        self.assertEqual(loaded["runtime_meta"], {})
+        self.assertEqual(loaded["runtime_until"][first], future)
+        self.assertTrue(service.unpark_account(first)["ok"])
+        legacy_row = load_pool("openai-codex").entries()[0]
+        self.assertEqual((legacy_row.last_error_code, legacy_row.last_error_reason), (503, "runtime_cooldown"))
+        load_pool("openai-codex").reset_status(first)
+
+        state = service.load_plugin_state()
+        state["runtime_until"] = {first: future}
+        state["runtime_meta"] = {
+            first: {"until": future + 50, "code": 429, "reason": "rate_limit"},
+            "orphan-slot": {"until": future, "code": 429, "reason": "rate_limit"},
+        }
+        service.save_plugin_state(state)
+        self.assertEqual(service.load_plugin_state()["runtime_meta"], {})
+
+        original = path.read_bytes()
+        for bad_payload in (
+            {"runtime_until": {first: True}},
+            {"runtime_meta": []},
+            {"runtime_meta": {first: {}}},
+            {"runtime_meta": {first: {"until": future, "code": True}}},
+            {"runtime_meta": {first: {"until": future, "transient_strikes": -1}}},
+        ):
+            raw = json.dumps(bad_payload).encode("utf-8")
+            path.write_bytes(raw)
+            with self.assertRaises(service.StateUnavailable):
+                service.load_plugin_state()
+            self.assertEqual(path.read_bytes(), raw)
+        path.write_bytes(original)
+
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        rows[0].update({
+            "last_status": "exhausted", "last_status_at": base, "last_error_code": 429,
+            "last_error_reason": "rate_limit", "last_error_reset_at": future, "failure_reason": "rate_limit",
+        })
+        persist_pool_entries("openai-codex", rows)
+        self.assertTrue(service.park_account(first)["ok"])
+        swapped = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        swapped[0]["access_token"] = _make_fake_jwt(email="carol@example.com", account_id="acct-carol", sub="sub-carol")
+        persist_pool_entries("openai-codex", swapped)
+        with patch.object(service, "fetch_account_usage", return_value=self._usage(15)):
+            self.assertTrue(service.unpark_account(first)["ok"])
+        after_swap = service.load_plugin_state()
+        self.assertNotIn(first, after_swap["runtime_until"])
+        self.assertNotIn(first, after_swap["runtime_meta"])
+        self.assertIsNone(load_pool("openai-codex").entries()[0].last_status)
+
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        rows[0].update({
+            "last_status": "exhausted", "last_status_at": base + 5, "last_error_code": 429,
+            "last_error_reason": "rate_limit", "last_error_reset_at": base + 400, "failure_reason": "rate_limit",
+        })
+        persist_pool_entries("openai-codex", rows)
+        state = service.load_plugin_state()
+        state["quota_cache"][first] = {"fetched_at": base + 6, "session_used_pct": 100, "session_reset_at": base + 1200}
+        with patch.object(availability, "save_pool_changes", side_effect=availability.PoolConflict("race")):
+            with self.assertRaises(availability.PoolConflict):
+                availability.reconcile_pauses(state, persist_state=service.save_plugin_state)
+        persisted = service.load_plugin_state()
+        self.assertEqual(persisted["runtime_meta"][first]["code"], 429)
+        self.assertAlmostEqual(persisted["runtime_until"][first], base + 400, delta=0.1)
+
+        state = service.load_plugin_state()
+        state["quota_cache"][first] = {"fetched_at": base + 6, "session_used_pct": 100, "session_reset_at": base + 1200}
+        availability.reconcile_pauses(state, persist_state=service.save_plugin_state)
+        service.save_plugin_state(state)
+        self.assertEqual(load_pool("openai-codex").entries()[0].last_error_reason, availability.PROACTIVE_QUOTA_REASON)
+        state = service.load_plugin_state()
+        state["quota_cache"][first] = {"fetched_at": base + 10, "session_used_pct": 10, "session_reset_at": base + 1200}
+        service.save_plugin_state(state)
+        with patch.object(availability, "save_pool_changes", side_effect=availability.PoolConflict("race")):
+            with self.assertRaises(availability.PoolConflict):
+                availability.reconcile_pauses(state, persist_state=service.save_plugin_state)
+        self.assertIn(first, state["runtime_meta"])
+        self.assertIn(first, service.load_plugin_state()["runtime_meta"])
+
+        availability.reconcile_pauses(state, persist_state=service.save_plugin_state)
+        service.save_plugin_state(state)
+        self.assertEqual(load_pool("openai-codex").entries()[0].last_error_code, 429)
+        self.assertNotIn(first, service.load_plugin_state()["runtime_meta"])
+
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        rows[0].update({
+            "last_status": "exhausted", "last_status_at": base + 15, "last_error_code": 429,
+            "last_error_reason": "rate_limit", "last_error_reset_at": base + 400, "failure_reason": "rate_limit",
+        })
+        persist_pool_entries("openai-codex", rows)
+        self.assertTrue(service.park_account(first)["ok"])
+        self.assertIn(first, service.load_plugin_state()["runtime_meta"])
+        load_pool("openai-codex").reset_status(first)
+        self.assertTrue(service.unpark_account(first)["ok"])
+        self.assertNotIn(first, service.load_plugin_state()["runtime_meta"])
 
     def test_hermes_plugin_validator_passes_with_zero_errors_and_zero_warnings(self) -> None:
         from hermes_cli.plugin_validate import validate_plugin_dir

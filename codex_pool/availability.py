@@ -35,6 +35,7 @@ QUOTA_AUTH_RECHECK_S = 30 * 60
 AUTH_FAILURE_REASON = "auth"
 AUTH_PAUSE_MESSAGE = "HTTP 401. Sign in again."
 _AUTH_CACHE_KEYS = ("auth_failed_at", "auth_token_fp", "auth_refresh_fp", "auth_bench_at")
+_POOL_STATUS_EXTRA_FIELDS = ("failure_reason", "cooldown_kind", "transient_strikes", "transient_at")
 
 
 class PoolConflict(RuntimeError):
@@ -291,16 +292,116 @@ def account_status(entry: PooledCredential, parked_ids: set[str], now: float, *,
     return "ok", None, None
 
 
+def _entry_principal(entry: PooledCredential) -> str:
+    return extract_account_identity(entry.access_token).principal_key
+
+
+def _is_rate_limit_shaped(code: Any, reason: Any, message: Any, failure_reason: Any) -> bool:
+    if failure_reason in ("auth", "auth_permanent", FAILURE_REASON_BILLING, FAILURE_REASON_BILLING_UNVERIFIED):
+        return False
+    if code == 429:
+        return True
+    normalized_reason = str(reason or "").lower()
+    if any(token in normalized_reason for token in ("rate_limit", "usage_limit", "quota")):
+        return True
+    normalized_message = str(message or "").lower()
+    return any(token in normalized_message for token in ("rate limit", "usage limit", "quota"))
+
+
+def _capture_runtime_meta(entry: PooledCredential, until: float) -> dict[str, Any]:
+    """Snapshot native cooldown metadata needed to preserve Hermes classification and backoff across pauses."""
+    meta: dict[str, Any] = {
+        "until": until,
+        "code": entry.last_error_code,
+        "reason": entry.last_error_reason,
+        "message": entry.last_error_message,
+    }
+    if principal := _entry_principal(entry):
+        meta["principal"] = principal
+    for key in _POOL_STATUS_EXTRA_FIELDS:
+        value = entry.extra.get(key)
+        if value is None:
+            continue
+        if key == "transient_at":
+            value = timestamp(value)
+            if value is None:
+                continue
+        meta[key] = value
+    return meta
+
+
+def _hold_runtime(state: dict[str, Any], entry: PooledCredential, until: float) -> bool:
+    """Record a native cooldown deadline and provenance metadata before placing a plugin pause."""
+    held = state.setdefault("runtime_until", {})
+    meta_map = state.setdefault("runtime_meta", {})
+    meta = _capture_runtime_meta(entry, until)
+    changed = held.get(entry.id) != until or meta_map.get(entry.id) != meta
+    held[entry.id] = until
+    meta_map[entry.id] = meta
+    return changed
+
+
+def _drop_runtime(state: dict[str, Any], entry_id: str) -> bool:
+    """Clear held runtime deadline and provenance metadata for entry_id."""
+    removed_until = state.get("runtime_until", {}).pop(entry_id, None) is not None
+    removed_meta = state.get("runtime_meta", {}).pop(entry_id, None) is not None
+    return removed_until or removed_meta
+
+
+def _valid_meta_for(entry: PooledCredential, state: dict[str, Any], until: float) -> dict[str, Any] | None:
+    meta = (state.get("runtime_meta") or {}).get(entry.id)
+    if not isinstance(meta, dict):
+        return None
+    meta_until = timestamp(meta.get("until"))
+    if meta_until is None or abs(meta_until - until) > 1e-6:
+        return None
+    meta_principal = meta.get("principal") if isinstance(meta.get("principal"), str) else ""
+    entry_principal = _entry_principal(entry)
+    if meta_principal and entry_principal and meta_principal != entry_principal:
+        return None
+    return meta
+
+
+def _restore_runtime(entry: PooledCredential, until: float, meta: dict[str, Any] | None, now: float) -> PooledCredential:
+    """Restore a native cooldown with saved provenance, falling back conservatively when metadata is absent."""
+    if meta is None:
+        return _paused(entry, "runtime_cooldown", "Resuming prior cooldown", until, now)
+    extra = {k: v for k, v in entry.extra.items() if k not in _POOL_STATUS_EXTRA_FIELDS}
+    for key in _POOL_STATUS_EXTRA_FIELDS:
+        if meta.get(key) is not None:
+            extra[key] = meta[key]
+    return replace(
+        entry,
+        last_status=STATUS_EXHAUSTED,
+        last_status_at=max(now, max(entry.status_cleared_at or 0, entry.last_status_at or 0) + 0.001),
+        last_error_code=meta.get("code"),
+        last_error_reason=meta.get("reason"),
+        last_error_message=meta.get("message"),
+        last_error_reset_at=until,
+        extra=extra,
+    )
+
+
+def clear_held_quota_runtime(state: dict[str, Any], entry_id: str) -> bool:
+    """Drop held runtime cooldown only when saved provenance proves it is quota or rate-limit shaped."""
+    meta = (state.get("runtime_meta") or {}).get(entry_id)
+    if not isinstance(meta, dict):
+        return False
+    if not _is_rate_limit_shaped(meta.get("code"), meta.get("reason"), meta.get("message"), meta.get("failure_reason")):
+        return False
+    return _drop_runtime(state, entry_id)
+
+
 def _clear_pause(entry: PooledCredential, now: float) -> PooledCredential:
     return replace(
         entry, last_status=None, last_status_at=None, last_error_code=None, last_error_reason=None,
         last_error_message=None, last_error_reset_at=None, status_cleared_at=max(now, (entry.last_status_at or 0) + 0.001),
-        extra={k: v for k, v in entry.extra.items() if k != "failure_reason"},
+        extra={k: v for k, v in entry.extra.items() if k not in _POOL_STATUS_EXTRA_FIELDS},
     )
 
 
 def _paused(entry: PooledCredential, reason: str, message: str, until: float, now: float, *, failure_reason: str | None = None):
-    extra = {k: v for k, v in entry.extra.items() if k != "failure_reason"}
+    extra = {k: v for k, v in entry.extra.items() if k not in _POOL_STATUS_EXTRA_FIELDS}
     if failure_reason:
         extra["failure_reason"] = failure_reason
     return replace(
@@ -311,56 +412,76 @@ def _paused(entry: PooledCredential, reason: str, message: str, until: float, no
     )
 
 
-def _reconcile(entry, state, now, sole, unpark_id):
-    if entry.last_status == STATUS_DEAD:
-        return entry, False
+def _reconcile(entry, state, now, sole, unpark_id) -> tuple[PooledCredential, bool, str | None, bool]:
     parked = entry.last_error_reason == PARKED_REASON
-    held = state["runtime_until"]
+    held = state.setdefault("runtime_until", {})
+    meta_map = state.setdefault("runtime_meta", {})
+    if entry.last_status == STATUS_DEAD:
+        return entry, _drop_runtime(state, entry.id), None, False
     if parked and entry.id != unpark_id and entry.id not in state["parked_ids"]:
-        return entry, False
+        return entry, False, None, False
     before_held = held.get(entry.id)
-    if (before_held or 0) <= now:
+    before_meta = dict(meta_map[entry.id]) if isinstance(meta_map.get(entry.id), dict) else meta_map.get(entry.id)
+    entry_principal = _entry_principal(entry)
+    existing_meta = meta_map.get(entry.id)
+    if isinstance(existing_meta, dict):
+        meta_principal = existing_meta.get("principal") if isinstance(existing_meta.get("principal"), str) else ""
+        if meta_principal and entry_principal and meta_principal != entry_principal:
+            # Identity changed on this slot; purge held cooldown and metadata from the previous owner.
+            held.pop(entry.id, None)
+            meta_map.pop(entry.id, None)
+    if (held.get(entry.id) or 0) <= now:
         held.pop(entry.id, None)
+        meta_map.pop(entry.id, None)
+    elif entry.id in meta_map and _valid_meta_for(entry, state, held[entry.id]) is None:
+        meta_map.pop(entry.id, None)
     state_changed = False
-    cached, cache_changed, _ = normalize_quota_cache(entry, state["quota_cache"].get(entry.id))
+    cached, cache_changed, auth_replaced = normalize_quota_cache(entry, state["quota_cache"].get(entry.id))
     if cache_changed:
         if cached:
             state["quota_cache"][entry.id] = cached
         else:
             state["quota_cache"].pop(entry.id, None)
         state_changed = True
+    if auth_replaced:
+        current_meta = meta_map.get(entry.id)
+        if isinstance(current_meta, dict) and (current_meta.get("code") == 401 or current_meta.get("failure_reason") in ("auth", "auth_permanent")):
+            _drop_runtime(state, entry.id)
     own_refresh_bench = matches_own_refresh_bench(entry, cached)
     native = None if own_refresh_bench else runtime_deadline(entry, sole)
     if not parked and not is_quota_pause(entry) and not own_refresh_bench:
-        held.pop(entry.id, None)
+        _drop_runtime(state, entry.id)
+
+    def _runtime_changed() -> bool:
+        return state_changed or held.get(entry.id) != before_held or meta_map.get(entry.id) != before_meta
+
     if entry.id in state["parked_ids"]:
         if parked and (timestamp(entry.last_error_reset_at) or 0) > now + 86400:
-            return entry, state_changed or held.get(entry.id) != before_held
-        if native and native > now:
-            held[entry.id] = native
-        return _paused(entry, PARKED_REASON, "Parked via Codex Multi-Account", now + PARK_DURATION_SECONDS, now), state_changed or held.get(entry.id) != before_held
+            return entry, _runtime_changed(), None, False
+        captured = bool(native and native > now and _hold_runtime(state, entry, native))
+        return _paused(entry, PARKED_REASON, "Parked via Codex Multi-Account", now + PARK_DURATION_SECONDS, now), _runtime_changed(), None, captured
     if parked:
         entry = _clear_pause(entry, now)
     quota = inspect_quota(cached, now, entry=entry)
     if is_quota_pause(entry) and (timestamp(entry.last_error_reset_at) or 0) > now and not cache_changed:
         if not cached or not (cached.get("fetched_at") or cached.get("invalidated_at") or quota["auth_failed"]):
-            return entry, state_changed or held.get(entry.id) != before_held
+            return entry, _runtime_changed(), None, False
     auth_pause = quota["auth_failed"] and borrowed_pool_root(CODEX_PROVIDER_ID) is None
     until = quota["exhausted_until"] or 0
     runtime = max(native or 0, held.get(entry.id, 0))
     if not auth_pause and runtime > now and runtime >= until:
-        held.pop(entry.id, None)
-        changed = state_changed or held.get(entry.id) != before_held
         if runtime == native:
-            return entry, changed
-        return _paused(entry, "runtime_cooldown", "Resuming prior cooldown", runtime, now), changed
+            _drop_runtime(state, entry.id)
+            return entry, _runtime_changed(), None, False
+        restored = _restore_runtime(entry, runtime, _valid_meta_for(entry, state, runtime), now)
+        # Defer dropping the snapshot until save_pool_changes persists the restored entry into Hermes.
+        return restored, _runtime_changed(), entry.id, False
     if auth_pause:
-        if native and native > now:
-            held[entry.id] = native
+        captured = bool(native and native > now and _hold_runtime(state, entry, native))
         if own_refresh_bench and cached.pop("auth_bench_at", None) is not None:
             state["quota_cache"][entry.id] = cached
             state_changed = True
-        changed = state_changed or held.get(entry.id) != before_held
+        changed = _runtime_changed()
         if (
             is_quota_pause(entry)
             and entry.last_error_reason == PROACTIVE_QUOTA_REASON
@@ -368,15 +489,14 @@ def _reconcile(entry, state, now, sole, unpark_id):
             and entry.failure_reason == AUTH_FAILURE_REASON
             and (timestamp(entry.last_error_reset_at) or 0) > now + 86400
         ):
-            return entry, changed
+            return entry, changed, None, captured
         return _paused(
             entry, PROACTIVE_QUOTA_REASON, AUTH_PAUSE_MESSAGE, now + PARK_DURATION_SECONDS, now,
             failure_reason=AUTH_FAILURE_REASON,
-        ), changed
+        ), changed, None, captured
     if until:
-        if native and native > now:
-            held[entry.id] = native
-        changed = state_changed or held.get(entry.id) != before_held
+        captured = bool(native and native > now and _hold_runtime(state, entry, native))
+        changed = _runtime_changed()
         message = f"{PROACTIVE_QUOTA_MSG_PREFIX}{quota['exhausted_window']})"
         if (
             is_quota_pause(entry)
@@ -385,13 +505,13 @@ def _reconcile(entry, state, now, sole, unpark_id):
             and entry.failure_reason is None
             and entry.last_error_reset_at == until
         ):
-            return entry, changed
-        return _paused(entry, PROACTIVE_QUOTA_REASON, message, until, now), changed
-    held.pop(entry.id, None)
-    changed = state_changed or held.get(entry.id) != before_held
+            return entry, changed, None, captured
+        return _paused(entry, PROACTIVE_QUOTA_REASON, message, until, now), changed, None, captured
+    _drop_runtime(state, entry.id)
+    changed = _runtime_changed()
     if is_quota_pause(entry):
-        return _clear_pause(entry, now), changed
-    return entry, changed
+        return _clear_pause(entry, now), changed, None, False
+    return entry, changed, None, False
 
 
 def save_pool_changes(before: list[PooledCredential], changed: list[PooledCredential], *, clear_ids=()) -> set[str]:
@@ -441,7 +561,13 @@ def save_pool_changes(before: list[PooledCredential], changed: list[PooledCreden
     return applied
 
 
-def reconcile_pauses(state: dict, entries: list[PooledCredential] | None = None, *, unpark_id: str | None = None) -> bool:
+def reconcile_pauses(
+    state: dict,
+    entries: list[PooledCredential] | None = None,
+    *,
+    unpark_id: str | None = None,
+    persist_state: Any = None,
+) -> bool:
     """Apply only plugin-owned pauses under locked_pool(), preserving every model restriction."""
     if entries is None:
         entries = load_pool(CODEX_PROVIDER_ID).entries()
@@ -449,11 +575,27 @@ def reconcile_pauses(state: dict, entries: list[PooledCredential] | None = None,
     sole = sum(e.last_status != STATUS_DEAD for e in entries) <= 1
     updated = []
     state_changed = False
+    pre_write_captured = False
+    deferred_drops: list[str] = []
     for entry in entries:
-        next_entry, mutated = _reconcile(entry, state, now, sole, unpark_id)
+        next_entry, mutated, drop_id, captured = _reconcile(entry, state, now, sole, unpark_id)
         updated.append(next_entry)
         state_changed |= mutated
+        if drop_id:
+            deferred_drops.append(drop_id)
+        if captured and next_entry != entry:
+            pre_write_captured = True
     if updated == entries:
+        for drop_id in deferred_drops:
+            state_changed |= _drop_runtime(state, drop_id)
         return state_changed
+    if pre_write_captured and callable(persist_state):
+        # Persist newly captured native metadata before save_pool_changes replaces the Hermes entry row.
+        persist_state(state)
     cleared = [e.id for old, e in zip(entries, updated, strict=True) if old != e and not e.last_status]
-    return bool(save_pool_changes(entries, updated, clear_ids=cleared)) or state_changed
+    modified_ids = {old.id for old, new in zip(entries, updated, strict=True) if old != new}
+    applied = save_pool_changes(entries, updated, clear_ids=cleared)
+    for drop_id in deferred_drops:
+        if drop_id not in modified_ids or drop_id in applied:
+            state_changed |= _drop_runtime(state, drop_id)
+    return bool(applied) or state_changed

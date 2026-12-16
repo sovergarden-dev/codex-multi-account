@@ -33,10 +33,10 @@ from utils import atomic_json_write
 from . import CODEX_DEFAULT_BASE_URL, CODEX_PROVIDER_ID, PLUGIN_ID, PLUGIN_VERSION, SHARED_RUNTIME
 from . import auto_ping
 from .availability import (
-    PARKED_REASON, QUOTA_AUTH_ERROR, PoolConflict, PoolSaveError, account_status, borrowed_pool_root, has_auth_episode, inspect_quota,  # noqa: F401
-    is_empty_refresh_bench, is_quota_pause, locked_pool, matches_own_refresh_bench, model_limits,
-    normalize_quota_cache, reconcile_pauses, runtime_deadline, save_pool_changes, secret_fingerprint, timestamp,
-    try_profile_lock, valid_percent,
+    PARKED_REASON, QUOTA_AUTH_ERROR, PoolConflict, PoolSaveError, _hold_runtime, account_status, borrowed_pool_root,  # noqa: F401
+    clear_held_quota_runtime, has_auth_episode, inspect_quota, is_empty_refresh_bench, is_quota_pause, locked_pool,
+    matches_own_refresh_bench, model_limits, normalize_quota_cache, reconcile_pauses, runtime_deadline,
+    save_pool_changes, secret_fingerprint, timestamp, try_profile_lock, valid_percent,
 )
 from .jwt_meta import (
     build_seat_provider_id,
@@ -205,10 +205,59 @@ def _read_state_file() -> dict:
     return data
 
 
+def _clean_runtime_until(raw: Any) -> dict[str, float]:
+    if not isinstance(raw, dict):
+        raise StateUnavailable()
+    cleaned: dict[str, float] = {}
+    for entry_id, value in raw.items():
+        if not isinstance(entry_id, str) or not entry_id:
+            raise StateUnavailable()
+        when = timestamp(value)
+        if when is None:
+            raise StateUnavailable()
+        cleaned[entry_id] = when
+    return cleaned
+
+
+def _clean_runtime_meta(raw: Any, runtime_until: dict[str, float]) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        raise StateUnavailable()
+    cleaned: dict[str, dict[str, Any]] = {}
+    for entry_id, meta in raw.items():
+        if not isinstance(entry_id, str) or not entry_id or not isinstance(meta, dict):
+            raise StateUnavailable()
+        until = timestamp(meta.get("until"))
+        if until is None:
+            raise StateUnavailable()
+        if "principal" in meta and meta["principal"] is not None and (not isinstance(meta["principal"], str) or not meta["principal"]):
+            raise StateUnavailable()
+        if "code" in meta and meta["code"] is not None and (type(meta["code"]) is not int or not (100 <= meta["code"] <= 599)):
+            raise StateUnavailable()
+        for text_key in ("reason", "message", "failure_reason", "cooldown_kind"):
+            if text_key in meta and meta[text_key] is not None and not isinstance(meta[text_key], str):
+                raise StateUnavailable()
+        if "transient_strikes" in meta and meta["transient_strikes"] is not None:
+            if type(meta["transient_strikes"]) is not int or meta["transient_strikes"] < 0:
+                raise StateUnavailable()
+        normalized = dict(meta)
+        normalized["until"] = until
+        if "transient_at" in meta and meta["transient_at"] is not None:
+            ts = timestamp(meta["transient_at"])
+            if ts is None:
+                raise StateUnavailable()
+            normalized["transient_at"] = ts
+        held_until = runtime_until.get(entry_id)
+        if held_until is None or abs(until - held_until) > 1e-6:
+            # Drop orphan or mismatched provenance so legacy numeric runtime_until falls back conservatively.
+            continue
+        cleaned[entry_id] = normalized
+    return cleaned
+
+
 def load_plugin_state() -> dict[str, Any]:
     with _STATE_LOCK:
         data = _read_state_file()
-        for key in ("quota_cache", "runtime_until", "observed", "label_overrides", "seat_slugs", "auto_ping"):
+        for key in ("quota_cache", "runtime_until", "runtime_meta", "observed", "label_overrides", "seat_slugs", "auto_ping"):
             if not isinstance(data.setdefault(key, {}), dict):
                 raise StateUnavailable()
         for key in ("registered_seat_ids", "retired_seat_ids", "parked_ids"):
@@ -222,10 +271,12 @@ def load_plugin_state() -> dict[str, Any]:
             raise StateUnavailable()
         if len(auto_ping.read_configs(data["auto_ping"])) != len(data["auto_ping"]):
             raise StateUnavailable()
+        runtime_until = _clean_runtime_until(data["runtime_until"])
         return {
             **data,
             "quota_cache": {k: _clean_cached_quota(v) for k, v in data["quota_cache"].items()},
-            "runtime_until": {k: when for k, raw in data["runtime_until"].items() if (when := timestamp(raw))},
+            "runtime_until": runtime_until,
+            "runtime_meta": _clean_runtime_meta(data["runtime_meta"], runtime_until),
             "history": [
                 {
                     "at": when, "slot": e["slot"], "kind": e["kind"],
@@ -364,7 +415,7 @@ def _ensure_seat_map(entries: list[PooledCredential], state: dict[str, Any]) -> 
     retired.update(set(state["registered_seat_ids"]) - set(previous.values()))
     active = {entry.id for entry in entries}
     removed = set(previous) | set(state["parked_ids"])
-    account_fields = ("label_overrides", "quota_cache", "runtime_until", "observed", "auto_ping")
+    account_fields = ("label_overrides", "quota_cache", "runtime_until", "runtime_meta", "observed", "auto_ping")
     for field in account_fields:
         removed.update(state[field])
     removed.difference_update(active)
@@ -791,7 +842,7 @@ def _refresh_accounts(targets: set[str] | None, *, force: bool, reason: str) -> 
             skipped += 1
     with locked_pool():
         state = load_plugin_state()
-        benches_changed = reconcile_pauses(state)
+        benches_changed = reconcile_pauses(state, persist_state=save_plugin_state)
         if benches_changed:
             save_plugin_state(state)
     if updated or errors or benches_changed or force:
@@ -859,7 +910,7 @@ def _pool_snapshot(*, read_only=False, config=None) -> PoolSnapshot:
     catalog = model_catalog()
     entries = load_pool(CODEX_PROVIDER_ID).entries()
     state = load_plugin_state()
-    changed = not read_only and reconcile_pauses(state, entries)
+    changed = not read_only and reconcile_pauses(state, entries, persist_state=save_plugin_state)
     if changed:
         entries = load_pool(CODEX_PROVIDER_ID).entries()
     strategy = get_pool_strategy(CODEX_PROVIDER_ID) or STRATEGY_FILL_FIRST
@@ -1143,7 +1194,7 @@ def _set_parked(target: PoolTarget, parked: bool, confirmations: set[str] | None
             deadline = runtime_deadline(entry, sum(e.last_status != STATUS_DEAD for e in pool.entries()) <= 1)
             if deadline and deadline > time.time():
                 # Hermes replaces the native deadline with the park deadline in a separate file.
-                state["runtime_until"][entry.id] = deadline
+                _hold_runtime(state, entry, deadline)
                 save_plugin_state(state)
             parked_ids.add(entry.id)
         else:
@@ -1153,14 +1204,18 @@ def _set_parked(target: PoolTarget, parked: bool, confirmations: set[str] | None
         if not parked:
             # Keep Hermes parked until the switch and the new worker generation are durable.
             save_plugin_state(state)
-        before_reconcile = (dict(state["runtime_until"]), {k: dict(v) for k, v in state["quota_cache"].items()})
+        before_reconcile = (
+            dict(state["runtime_until"]),
+            {k: dict(v) for k, v in state["runtime_meta"].items()},
+            {k: dict(v) for k, v in state["quota_cache"].items()},
+        )
         try:
-            reconcile_pauses(state, pool.entries(), unpark_id=None if parked else entry.id)
+            reconcile_pauses(state, pool.entries(), unpark_id=None if parked else entry.id, persist_state=save_plugin_state)
         except (OSError, PoolConflict):
             if not parked:
                 _restore_park_marker(entry.id)
             raise
-        reconcile_state_changed = (state["runtime_until"], state["quota_cache"]) != before_reconcile
+        reconcile_state_changed = (state["runtime_until"], state["runtime_meta"], state["quota_cache"]) != before_reconcile
         entries = load_pool(CODEX_PROVIDER_ID).entries()
         live = next((e for e in entries if e.id == entry.id), None)
         if live is not None and (live.last_error_reason == PARKED_REASON) != parked:
@@ -1233,7 +1288,7 @@ def reset_account_cooldown(target: PoolTarget | None = None, *, model: str | Non
             cleared = 1
         else:
             cleared = sum(pool.reset_status(e.id) is not None for e in targets if e.last_status == STATUS_EXHAUSTED or e.model_cooldowns)
-        if reconcile_pauses(state):
+        if reconcile_pauses(state, persist_state=save_plugin_state):
             save_plugin_state(state)
     from .virtual_providers import sync_virtual_providers
 
@@ -1414,8 +1469,10 @@ def _redeem_reserved(target, force, automatic_model):
                 _record_event(state, "reset_unknown", idx)
             else:
                 state["redemption"] = {}
+            if success:
+                clear_held_quota_runtime(state, entry.id)
             save_plugin_state(state)
-            if success and reconcile_pauses(state):
+            if success and reconcile_pauses(state, persist_state=save_plugin_state):
                 save_plugin_state(state)
     if not success:
         notify_state_updated("reset_check")
