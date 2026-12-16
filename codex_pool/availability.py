@@ -31,6 +31,8 @@ PROACTIVE_QUOTA_MSG_PREFIX = "Paused until OpenAI window reset ("
 PROACTIVE_RESERVE_MESSAGE = "Reserve floor reached"
 RESERVE_APPROACH_BUFFER_PCT = 15
 RESERVE_APPROACH_TTL_SECONDS = 60
+ACTIVE_RESERVE_TTL_SECONDS = 60
+ACTIVE_RESERVE_APPROACH_TTL_SECONDS = 30
 UNBOUNDED_EXHAUSTION_MAX_AGE_S = 3600
 FAILED_FETCH_RETRY_COOLDOWN_S = 60
 QUOTA_AUTH_ERROR = "Quota check returned HTTP 401. Sign in again."
@@ -214,6 +216,7 @@ def inspect_quota(
     *,
     entry: PooledCredential | None = None,
     reserve: dict[str, int | None] | None = None,
+    active_traffic: bool = False,
 ) -> dict:
     data, _, _ = normalize_quota_cache(entry, cached)
     fetched = timestamp(data.get("fetched_at")) or 0
@@ -261,8 +264,15 @@ def inspect_quota(
             approaching_reserve = True
     until, window, reset = max(exhausted, default=(None, None, None))
     res_until, res_window, res_reset, res_floor = max(reserved, default=(None, None, None, None))
-    if approaching_reserve and not exhausted and not reserved and fetched <= now:
-        due = min(due, fetched + min(ttl_seconds, RESERVE_APPROACH_TTL_SECONDS))
+    if not exhausted and not reserved and fetched <= now:
+        if active_traffic:
+            has_reserve = any(type(v) is int and 1 <= v <= 99 for v in active_reserve.values())
+            if approaching_reserve:
+                due = min(due, fetched + min(ttl_seconds, ACTIVE_RESERVE_APPROACH_TTL_SECONDS))
+            elif has_reserve:
+                due = min(due, fetched + min(ttl_seconds, ACTIVE_RESERVE_TTL_SECONDS))
+        elif approaching_reserve:
+            due = min(due, fetched + min(ttl_seconds, RESERVE_APPROACH_TTL_SECONDS))
     if data.get("last_error") or data.get("recheck_required") or not known:
         due = 0
     auth_failed = has_auth_episode(data)

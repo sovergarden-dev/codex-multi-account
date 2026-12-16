@@ -23,14 +23,21 @@ logger = logging.getLogger(__name__)
 _unloaded = threading.Event()
 
 
-def _schedule_refresh(*, opening=False, limited_model=None, from_api_call=False):
+def _schedule_refresh(*, opening=False, limited_model=None, from_api_call=False, provider=None):
     home = get_hermes_home()
+    pending_api = vars(SHARED_RUNTIME).setdefault("pending_api_providers", {})
     with SHARED_RUNTIME.state_lock:
         if _unloaded.is_set():
             return
         if home in SHARED_RUNTIME.workers:
             if limited_model:
                 SHARED_RUNTIME.pending_limits[home] = limited_model
+            if from_api_call:
+                queue = pending_api.setdefault(home, [])
+                if provider in (None, CODEX_PROVIDER_ID):
+                    queue[:] = [provider]
+                elif None not in queue and CODEX_PROVIDER_ID not in queue and provider not in queue:
+                    queue.append(provider)
             return
         SHARED_RUNTIME.workers.add(home)
 
@@ -39,7 +46,8 @@ def _schedule_refresh(*, opening=False, limited_model=None, from_api_call=False)
             if get_hermes_home() != home or _unloaded.is_set():
                 return
             settings = read_plugin_settings()
-            refreshed = (refresh_quotas() or {}).get("data") or {}
+            refresh_kwargs = {"active_traffic": True, "provider": provider} if from_api_call else {}
+            refreshed = (refresh_quotas(**refresh_kwargs) or {}).get("data") or {}
             if _unloaded.is_set():
                 return
             strategy = get_pool_strategy(CODEX_PROVIDER_ID) or STRATEGY_FILL_FIRST
@@ -64,9 +72,25 @@ def _schedule_refresh(*, opening=False, limited_model=None, from_api_call=False)
         finally:
             with SHARED_RUNTIME.state_lock:
                 SHARED_RUNTIME.workers.discard(home)
-                pending = SHARED_RUNTIME.pending_limits.pop(home, None)
-            if pending and get_hermes_home() == home:
-                _schedule_refresh(limited_model=pending)
+                if _unloaded.is_set() or get_hermes_home() != home:
+                    SHARED_RUNTIME.pending_limits.pop(home, None)
+                    pending_api.pop(home, None)
+                    pending_limit = None
+                    has_pending_api = False
+                    next_provider = None
+                else:
+                    pending_limit = SHARED_RUNTIME.pending_limits.pop(home, None)
+                    queue = pending_api.get(home)
+                    has_pending_api = bool(queue)
+                    next_provider = queue.pop(0) if queue else None
+                    if queue is not None and not queue:
+                        pending_api.pop(home, None)
+            if pending_limit or has_pending_api:
+                _schedule_refresh(
+                    limited_model=pending_limit,
+                    from_api_call=has_pending_api,
+                    provider=next_provider if has_pending_api else None,
+                )
 
     worker = threading.Thread(target=copy_context().run, args=(run,), daemon=True, name="codex-quota-refresh")
     try:
@@ -75,6 +99,7 @@ def _schedule_refresh(*, opening=False, limited_model=None, from_api_call=False)
         with SHARED_RUNTIME.state_lock:
             SHARED_RUNTIME.workers.discard(home)
             SHARED_RUNTIME.pending_limits.pop(home, None)
+            pending_api.pop(home, None)
         raise
 
 
@@ -88,7 +113,7 @@ def _after_turn(**_kwargs: Any) -> None:
 
 def _after_api_request(*, provider=None, **_kwargs: Any) -> None:
     if provider == CODEX_PROVIDER_ID or (isinstance(provider, str) and provider.startswith("codex-")):
-        _schedule_refresh(from_api_call=True)
+        _schedule_refresh(from_api_call=True, provider=provider)
 
 
 def _on_request_error(*, provider=None, model=None, status_code=None, session_id=None, api_request_id=None, **_kwargs):

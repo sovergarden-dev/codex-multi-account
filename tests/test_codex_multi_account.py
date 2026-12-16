@@ -4044,18 +4044,150 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
         )
         self.assertFalse(paused["is_stale"])
 
+        far_active_before = availability.inspect_quota(
+            {"fetched_at": base, "session_used_pct": 74, "session_reset_at": base + 3600, "session_applicable": True},
+            base + 59, ttl_seconds=600, reserve=reserve, active_traffic=True,
+        )
+        self.assertFalse(far_active_before["is_stale"])
+        self.assertEqual(far_active_before["next_check_at"], base + 60)
+        far_active_due = availability.inspect_quota(
+            {"fetched_at": base, "session_used_pct": 74, "session_reset_at": base + 3600, "session_applicable": True},
+            base + 61, ttl_seconds=600, reserve=reserve, active_traffic=True,
+        )
+        self.assertTrue(far_active_due["is_stale"])
+        far_active_shorter_ttl = availability.inspect_quota(
+            {"fetched_at": base, "session_used_pct": 74, "session_reset_at": base + 3600, "session_applicable": True},
+            base + 45, ttl_seconds=45, reserve=reserve, active_traffic=True,
+        )
+        self.assertTrue(far_active_shorter_ttl["is_stale"])
+        self.assertEqual(far_active_shorter_ttl["next_check_at"], base + 45)
+        near_active_before = availability.inspect_quota(
+            {"fetched_at": base, "session_used_pct": 75, "session_reset_at": base + 3600, "session_applicable": True},
+            base + 29, ttl_seconds=600, reserve=reserve, active_traffic=True,
+        )
+        self.assertFalse(near_active_before["is_stale"])
+        self.assertEqual(near_active_before["next_check_at"], base + 30)
+        near_active_due = availability.inspect_quota(
+            {"fetched_at": base, "session_used_pct": 75, "session_reset_at": base + 3600, "session_applicable": True},
+            base + 31, ttl_seconds=600, reserve=reserve, active_traffic=True,
+        )
+        self.assertTrue(near_active_due["is_stale"])
+        no_reserve_active = availability.inspect_quota(
+            {"fetched_at": base, "session_used_pct": 75, "session_reset_at": base + 3600, "session_applicable": True},
+            base + 120, ttl_seconds=600, reserve={"session": None, "weekly": None}, active_traffic=True,
+        )
+        self.assertFalse(no_reserve_active["is_stale"])
+        self.assertEqual(no_reserve_active["next_check_at"], base + 600)
+        paused_active = availability.inspect_quota(
+            {"fetched_at": base, "session_used_pct": 90, "session_reset_at": base + 3600, "session_applicable": True},
+            base + 120, ttl_seconds=600, reserve=reserve, active_traffic=True,
+        )
+        self.assertTrue(paused_active["quota_reserved"])
+        self.assertFalse(paused_active["is_stale"])
+        self.assertEqual(paused_active["next_check_at"], base + 600)
+        exhausted_active = availability.inspect_quota(
+            {"fetched_at": base, "session_used_pct": 100, "session_reset_at": base + 3600, "session_applicable": True},
+            base + 120, ttl_seconds=600, reserve=reserve, active_traffic=True,
+        )
+        self.assertTrue(exhausted_active["quota_exhausted"])
+        self.assertFalse(exhausted_active["is_stale"])
+        self.assertEqual(exhausted_active["next_check_at"], base + 600)
+        failed_backoff = availability.inspect_quota(
+            {
+                "fetched_at": base, "session_used_pct": 75, "session_reset_at": base + 3600,
+                "session_applicable": True, "last_error": "Usage snapshot unavailable", "last_attempt_at": base + 10,
+            },
+            base + 40, ttl_seconds=600, reserve=reserve, active_traffic=True,
+        )
+        self.assertFalse(failed_backoff["is_stale"])
+        self.assertEqual(failed_backoff["next_check_at"], base + 70)
+        failed_due = availability.inspect_quota(
+            {
+                "fetched_at": base, "session_used_pct": 75, "session_reset_at": base + 3600,
+                "session_applicable": True, "last_error": "Usage snapshot unavailable", "last_attempt_at": base + 10,
+            },
+            base + 70, ttl_seconds=600, reserve=reserve, active_traffic=True,
+        )
+        self.assertTrue(failed_due["is_stale"])
+
         with patch.object(plugin_entry, "_schedule_refresh") as sched:
             plugin_entry._after_api_request(provider="anthropic")
             sched.assert_not_called()
             plugin_entry._after_api_request(provider="openai-codex")
             plugin_entry._after_api_request(provider="codex-alice")
-            self.assertEqual(sched.call_args_list, [call(from_api_call=True), call(from_api_call=True)])
+            self.assertEqual(
+                sched.call_args_list,
+                [call(from_api_call=True, provider="openai-codex"), call(from_api_call=True, provider="codex-alice")],
+            )
 
         ctx = MagicMock()
         ctx.plugin_id = "hermes_validate_probe_plugin"
         plugin_entry.register(ctx)
         registered_hooks = [c.args[0] for c in ctx.register_hook.call_args_list]
         self.assertIn("post_api_request", registered_hooks)
+
+        first, second = self._seed_primary_and_secondary()
+        self.assertTrue(service.update_plugin_settings({"reserve_5h_enabled": True, "reserve_5h_pct": 10, "quota_refresh_minutes": 5})["ok"])
+        t0 = time.time() - 500
+        with patch("time.time", return_value=t0), patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._sample(t0, used=20, weekly=10)) as usage:
+            seeded = service.refresh_quotas(force=True)
+            self.assertTrue(seeded["ok"])
+            self.assertEqual(usage.call_count, 2)
+        t1 = t0 + 65
+        with patch("time.time", return_value=t1), patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._sample(t1, used=21, weekly=10)) as usage:
+            idle = service.refresh_quotas()
+            self.assertTrue(idle["ok"])
+            self.assertEqual((idle["data"]["updated"], idle["data"]["skipped"]), (0, 2))
+            usage.assert_not_called()
+        with patch("time.time", return_value=t1), patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._sample(t1, used=22, weekly=10)) as usage:
+            alice_only = service.refresh_quotas(active_traffic=True, provider="codex-alice")
+            self.assertTrue(alice_only["ok"])
+            self.assertEqual(alice_only["data"]["updated_ids"], [first])
+            self.assertEqual(alice_only["data"]["skipped"], 0)
+            usage.assert_called_once()
+        with patch("time.time", return_value=t1), patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._sample(t1, used=23, weekly=10)) as usage:
+            fallback = service.refresh_quotas(active_traffic=True, provider="codex-missing")
+            self.assertTrue(fallback["ok"])
+            self.assertNotEqual(fallback.get("error"), "account_not_found")
+            self.assertEqual(fallback["data"]["updated_ids"], [second])
+            self.assertEqual(fallback["data"]["skipped"], 1)
+            usage.assert_called_once()
+
+        entered, release = threading.Event(), threading.Event()
+        queued_calls = []
+
+        def fake_refresh(*, entry_id=None, force=False, active_traffic=False, provider=None):
+            queued_calls.append((active_traffic, provider))
+            if provider == "codex-alice":
+                entered.set()
+                if not release.wait(8):
+                    raise TimeoutError
+            return {"ok": True, "data": {"updated": 0, "benches_changed": False, "errors": {}}}
+
+        with patch.object(plugin_entry, "refresh_quotas", side_effect=fake_refresh):
+            plugin_entry._after_api_request(provider="codex-alice")
+            try:
+                self.assertTrue(entered.wait(8))
+                plugin_entry._after_api_request(provider="codex-bob")
+                plugin_entry._after_api_request(provider="codex-bob")
+            finally:
+                release.set()
+            for worker in list(threading.enumerate()):
+                if worker.name == "codex-quota-refresh":
+                    worker.join(8)
+                    self.assertFalse(worker.is_alive())
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline and len(queued_calls) < 2:
+                for worker in list(threading.enumerate()):
+                    if worker.name == "codex-quota-refresh":
+                        worker.join(8)
+                        self.assertFalse(worker.is_alive())
+                time.sleep(0.01)
+            for worker in list(threading.enumerate()):
+                if worker.name == "codex-quota-refresh":
+                    worker.join(8)
+                    self.assertFalse(worker.is_alive())
+        self.assertEqual(queued_calls, [(True, "codex-alice"), (True, "codex-bob")])
 
     def test_hermes_plugin_validator_passes_with_zero_errors_and_zero_warnings(self) -> None:
         from hermes_cli.plugin_validate import validate_plugin_dir

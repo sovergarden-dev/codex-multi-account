@@ -858,7 +858,13 @@ def _commit_refresh_result(
         return ("error" if error else "updated"), error
 
 
-def _refresh_one(entry: PooledCredential, ttl: int, force: bool) -> tuple[str, str | None]:
+def _refresh_one(
+    entry: PooledCredential,
+    ttl: int,
+    force: bool,
+    *,
+    active_traffic: bool = False,
+) -> tuple[str, str | None]:
     key = (_state_file_path(), entry.id)
     with _STATE_LOCK:
         if key in SHARED_RUNTIME.refreshing:
@@ -870,7 +876,9 @@ def _refresh_one(entry: PooledCredential, ttl: int, force: bool) -> tuple[str, s
             return "skipped", None
         previous = state["quota_cache"].get(entry.id, {})
         reserve = reserve_policy(read_plugin_settings())
-        if not force and not inspect_quota(previous, time.time(), ttl, entry=entry, reserve=reserve)["is_stale"]:
+        if not force and not inspect_quota(
+            previous, time.time(), ttl, entry=entry, reserve=reserve, active_traffic=active_traffic,
+        )["is_stale"]:
             return "skipped", None
         started = time.time()
         owner = borrowed_pool_root(CODEX_PROVIDER_ID)
@@ -906,14 +914,33 @@ def _refresh_one(entry: PooledCredential, ttl: int, force: bool) -> tuple[str, s
             SHARED_RUNTIME.refreshing.discard(key)
 
 
-def refresh_quotas(*, entry_id: str | None = None, force: bool = False) -> dict[str, Any]:
+def refresh_quotas(
+    *,
+    entry_id: str | None = None,
+    force: bool = False,
+    active_traffic: bool = False,
+    provider: str | None = None,
+) -> dict[str, Any]:
     if entry_id is not None and not entry_id.strip():
         return {"ok": False, "error": "account_not_found"}
     targets = {entry_id} if entry_id is not None else None
-    return _refresh_accounts(targets, force=force, reason="quota")
+    if targets is None and active_traffic and isinstance(provider, str) and provider.startswith("codex-"):
+        matched_id = next(
+            (aid for aid, slug in load_plugin_state()["seat_slugs"].items() if slug == provider),
+            None,
+        )
+        if matched_id:
+            targets = {matched_id}
+    return _refresh_accounts(targets, force=force, reason="quota", active_traffic=active_traffic)
 
 
-def _refresh_accounts(targets: set[str] | None, *, force: bool, reason: str) -> dict[str, Any]:
+def _refresh_accounts(
+    targets: set[str] | None,
+    *,
+    force: bool,
+    reason: str,
+    active_traffic: bool = False,
+) -> dict[str, Any]:
     ttl = read_plugin_settings()["quota_refresh_minutes"] * 60
     updated = []
     errors = {}
@@ -928,7 +955,7 @@ def _refresh_accounts(targets: set[str] | None, *, force: bool, reason: str) -> 
         if entry.last_status == STATUS_DEAD or is_entry_parked(entry, parked):
             skipped += 1
             continue
-        outcome, error = _refresh_one(entry, ttl, force)
+        outcome, error = _refresh_one(entry, ttl, force, active_traffic=active_traffic)
         if error:
             errors[entry.id] = error
         elif outcome == "updated":
