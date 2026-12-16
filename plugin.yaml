@@ -1,6 +1,6 @@
 manifest_version: 2
 name: codex-multi-account
-version: "1.6.0"
+version: "1.6.1"
 kind: standalone
 description: "Manage multiple ChatGPT/Codex OAuth subscriptions in Hermes Credential Pool, monitor 5h/7d quotas, redeem banked resets, and expose toggleable per-account model providers for Models, True-MoA, and subagents."
 author: "sovergarden-dev"
@@ -39,7 +39,7 @@ config_schema:
   quota_refresh_minutes:
     type: integer
     default: 5
-    description: "Minimum cache TTL in minutes before re-fetching 5h Session and 7d Weekly quota windows from OpenAI."
+    description: "Cache TTL in minutes before re-fetching 5h Session and 7d Weekly quota windows from OpenAI (capped at 60s during active Codex requests when a reserve floor is enabled, and 30s within 15 percentage points of the floor)."
   reserve_5h_enabled:
     type: boolean
     default: false

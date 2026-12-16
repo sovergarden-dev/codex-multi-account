@@ -4,6 +4,18 @@ All notable changes to the **Codex Multi-Account** plugin are documented in this
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.1] - 2026-12-17
+
+### Changed
+- Replace six uncompiled Tailwind utilities (`bg-(--ui-bg-secondary)/40`, `divide-(--ui-stroke-secondary)`, `max-h-60`, `max-w-4xl`, `pb-16`, `min-h-60`) in `desktop/plugin.js` with compiled classes and inline styles, deduplicate dialog max-height classes, and align `plugin.yaml`, `README.md`, and Desktop EN/VI `reserveCaveat` copy on 60s/30s active-traffic reserve polling and full-pool fallback for unmatched or retired `codex-<seat>` slugs.
+- Split `test_adaptive_reserve_ttl_and_post_api_request_hook` into focused unit tests (`test_active_traffic_reserve_ttls_and_retry_backoff`, `test_hooks_and_virtual_seat_refresh_targeting`, and `test_refresh_worker_preserves_turn_open_429_reset_and_reload_queues`) and add cold-start hook-order, accessibility, stale `seat_slugs`, 429 queue, and reload regression tests.
+
+### Fixed
+- Move `duplicateLabels = useMemo(...)` above the loading and error early returns in `ProfileSettings` (`desktop/plugin.js`) so cold-start mounts and API error transitions do not trigger a React hook-order crash.
+- Add `--ui-status-warning` fallback colors and raise contrast for danger, warning, and Auto-ping Off labels in Desktop, include `Pending` in `QuotaBar` `aria-valuetext` when quota is unverified, and disambiguate duplicate-label Auto-ping and Switch button `aria-label` strings with slot numbers.
+- Unify `__init__.py` background refresh queuing (`SHARED_RUNTIME.pending_refreshes` and `refresh_owner`) so `post_llm_call` and `on_session_open` are preserved during seat-scoped refreshes, HTTP `429` auto-reset checks retain all distinct limited models and wait for a full-pool refresh after seat-scoped passes, and exiting unloaded workers drain instead of clearing a reloaded module's queue.
+- Fall back to a full-pool refresh in `codex_pool/service.py` when a `seat_slugs` entry for a `codex-<seat>` provider references a removed or missing account ID instead of returning `account_not_found`.
+
 ## [1.6.0] - 2026-12-17
 
 ### Added
