@@ -34,6 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Recommend the top-ranked live Codex model in `codex_pool.service._recommended_codex_model()` instead of preferring `gpt-6-sol` when newer models lead the catalog.
 
 ### Fixed
+- Restore the local park marker when a concurrent Hermes pool change interrupts unparking, map pool write conflicts and persistence failures to HTTP 409 and 503 in the Desktop API, and report them cleanly in the CLI and slash commands.
 - Resolve borrowed credential pool roots and transient cooldown backoffs through a single compatibility layer in `codex_pool/availability.py` so the plugin works cleanly across Hermes 1.0.x and the `agent.credential_pool` package split on upstream `main` with zero plugin-validator warnings.
 - Clarify when Fill First takes effect across Desktop and docs: it applies to new shared Codex chats and the next Messaging Gateway turn, while already-open Desktop or TUI tabs may stay on their current account until rebuilt or rotated by Hermes.
 - Recover a rejected quota check with one targeted credential renewal. Keep persistent HTTP 401 accounts paused in pool eligibility until re-authenticated or re-verified, back off automatic quota rechecks for 30 minutes, and surface re-auth status in the Desktop header, status chip, and account card.

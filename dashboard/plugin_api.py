@@ -74,8 +74,10 @@ class PoolRoute(APIRoute):
         async def handle_request(request):
             try:
                 return await handle(request)
-            except _service.StateUnavailable as exc:
+            except (_service.StateUnavailable, _service.PoolSaveError) as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
+            except _service.PoolConflict as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
 
         return handle_request
 

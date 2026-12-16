@@ -10,6 +10,8 @@ from typing import Any
 
 from .oauth_flow import OAUTH_MANAGER
 from .service import (
+    PoolConflict,
+    PoolSaveError,
     StateUnavailable,
     _resolve_pool_target,
     activate_chat_model,
@@ -158,7 +160,7 @@ def _move_message(result, message):
 def execute_pool_command_tokens(tokens: list[str], *, interactive_cli: bool = False) -> str:
     try:
         return _execute(tokens, interactive_cli=interactive_cli)
-    except StateUnavailable as exc:
+    except (StateUnavailable, PoolConflict, PoolSaveError) as exc:
         return f"Error: {exc}"
 
 

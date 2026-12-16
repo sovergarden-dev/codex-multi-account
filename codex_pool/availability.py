@@ -37,6 +37,14 @@ AUTH_PAUSE_MESSAGE = "HTTP 401. Sign in again."
 _AUTH_CACHE_KEYS = ("auth_failed_at", "auth_token_fp", "auth_refresh_fp", "auth_bench_at")
 
 
+class PoolConflict(RuntimeError):
+    """The Hermes credential pool changed while an update was prepared."""
+
+
+class PoolSaveError(OSError):
+    """Hermes could not persist the updated credential pool entries."""
+
+
 def borrowed_pool_root(provider: str = CODEX_PROVIDER_ID) -> Path | None:
     resolver = getattr(_credential_pool, "borrowed_pool_root", None)
     if callable(resolver):
@@ -404,7 +412,7 @@ def save_pool_changes(before: list[PooledCredential], changed: list[PooledCreden
     def latest_rows():
         # Hermes consumes the iterable under its store lock. Eager materialization here would race a native remove or move.
         if borrowed_pool_root(CODEX_PROVIDER_ID) != owner:
-            raise RuntimeError("The Codex pool owner changed. Refresh and retry.")
+            raise PoolConflict("The Codex pool owner changed. Refresh and retry.")
         for row in read_credential_pool(CODEX_PROVIDER_ID):
             entry_id = row.get("id")
             if entry_id not in updates:
@@ -415,7 +423,7 @@ def save_pool_changes(before: list[PooledCredential], changed: list[PooledCreden
             fields = {k for k in old.keys() | new.keys() if old.get(k) != new.get(k)}
             watched = fields | {"access_token", "refresh_token", "last_status_at", "status_cleared_at"}
             if any(current.get(k) != old.get(k) for k in watched):
-                raise RuntimeError("The Codex account changed. Refresh and retry.")
+                raise PoolConflict("The Codex account changed. Refresh and retry.")
             merged = dict(row)
             for field in fields:
                 if field in new:
@@ -429,7 +437,7 @@ def save_pool_changes(before: list[PooledCredential], changed: list[PooledCreden
         CODEX_PROVIDER_ID, latest_rows(), status_cleared_ids=clear_ids, token_bases=bases, preserve_disk_order=True,
     )
     if written is None:
-        raise OSError("Could not save the Codex account changes.")
+        raise PoolSaveError("Could not save the Codex account changes.")
     return applied
 
 

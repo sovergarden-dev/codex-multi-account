@@ -508,6 +508,38 @@ class CodexMultiAccountSuite(unittest.TestCase):
         self.assertTrue(service.unpark_account(first)["ok"])
         self.assertEqual(load_pool("openai-codex").select(model="small").id, first)
 
+    def test_unpark_pool_conflict_and_save_failure_keep_the_account_off_and_report_cleanly(self):
+        first, second = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(0, weekly=20))
+        self.assertTrue(service.park_account(first)["ok"])
+        read_pool_rows = availability.read_credential_pool
+
+        def rows_after_foreign_rotation(provider):
+            return [{**row, "access_token": "rotated"} if row.get("id") == first else row for row in read_pool_rows(provider)]
+
+        faults = {
+            "conflict": (
+                lambda: patch.object(availability, "read_credential_pool", rows_after_foreign_rotation),
+                service.PoolConflict, 409, "The Codex account changed. Refresh and retry.",
+            ),
+            "save": (
+                lambda: patch.object(availability, "persist_pool_entries", return_value=None),
+                service.PoolSaveError, 503, "Could not save the Codex account changes.",
+            ),
+        }
+        _, client = self._dashboard_client()
+        for name, (fault, error, status, message) in faults.items():
+            with self.subTest(fault=name):
+                with fault():
+                    with self.assertRaises(error):
+                        service.unpark_account(first)
+                    reply = client.post(f"/accounts/{first}/unpark")
+                    self.assertEqual((reply.status_code, reply.json()["detail"]), (status, message))
+                    self.assertEqual(commands.handle_slash_command("unpark 1"), f"Error: {message}")
+                self.assertIn(first, service.load_plugin_state()["parked_ids"])
+                self.assertEqual(load_pool("openai-codex").select(model="small").id, second)
+        self.assertTrue(service.unpark_account(first)["ok"])
+
     def test_park_and_retry_preserve_a_runtime_limit_across_partial_writes(self):
         from codex_multi_account_pkg.codex_pool import availability
 

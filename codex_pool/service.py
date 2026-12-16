@@ -33,7 +33,7 @@ from utils import atomic_json_write
 from . import CODEX_DEFAULT_BASE_URL, CODEX_PROVIDER_ID, PLUGIN_ID, PLUGIN_VERSION, SHARED_RUNTIME
 from . import auto_ping
 from .availability import (
-    PARKED_REASON, QUOTA_AUTH_ERROR, account_status, borrowed_pool_root, has_auth_episode, inspect_quota,
+    PARKED_REASON, QUOTA_AUTH_ERROR, PoolConflict, PoolSaveError, account_status, borrowed_pool_root, has_auth_episode, inspect_quota,  # noqa: F401
     is_empty_refresh_bench, is_quota_pause, locked_pool, matches_own_refresh_bench, model_limits,
     normalize_quota_cache, reconcile_pauses, runtime_deadline, save_pool_changes, secret_fingerprint, timestamp,
     try_profile_lock, valid_percent,
@@ -1156,7 +1156,7 @@ def _set_parked(target: PoolTarget, parked: bool, confirmations: set[str] | None
         before_reconcile = (dict(state["runtime_until"]), {k: dict(v) for k, v in state["quota_cache"].items()})
         try:
             reconcile_pauses(state, pool.entries(), unpark_id=None if parked else entry.id)
-        except OSError:
+        except (OSError, PoolConflict):
             if not parked:
                 _restore_park_marker(entry.id)
             raise
