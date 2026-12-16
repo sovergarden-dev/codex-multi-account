@@ -217,6 +217,142 @@ class CodexMultiAccountSuite(unittest.TestCase):
         self.assertIn(second, commands.handle_slash_command("unpark 2"))
         self.assertIn(second, commands.handle_slash_command(f"park {second}"))
 
+    def test_park_confirmation_matches_current_pin_and_last_eligible_account(self):
+        first, second = self._seed_primary_and_secondary()
+        _, client = self._dashboard_client()
+        before = client.get("/state").json()
+        seat = before["accounts"][1]["virtual_provider_id"]
+        self.assertTrue(service.activate_chat_model(provider=seat, model="gpt-6-luna")["ok"])
+        url = f"/accounts/{second}/park"
+        self.assertEqual(client.post(url).status_code, 409)
+        self.assertTrue(service.park_account(first)["ok"])
+        self.assertEqual(client.post(url, json={"confirmations": ["pinned"]}).status_code, 409)
+        self.assertEqual(service.load_plugin_state()["parked_ids"], [first])
+        reply = client.post(url, json={"confirmations": ["pinned", "last"]})
+        self.assertEqual(reply.status_code, 200)
+        self.assertEqual(reply.json()["summary"]["eligible"], 0)
+
+    def test_activation_rechecks_a_seat_removed_after_registration(self):
+        _, second = self._seed_primary_and_secondary()
+        _, client = self._dashboard_client()
+        view = client.get("/state").json()
+        seat = view["accounts"][1]["virtual_provider_id"]
+        sync = virtual_providers.sync_virtual_providers
+
+        def sync_then_remove():
+            active = sync()
+            with patch.object(virtual_providers, "sync_virtual_providers", sync):
+                self.assertTrue(service.remove_account(second)["ok"])
+            return active
+
+        with patch.object(virtual_providers, "sync_virtual_providers", side_effect=sync_then_remove):
+            reply = client.post("/activate-model", json={"provider": seat, "model": "gpt-6-luna"})
+        self.assertEqual(reply.status_code, 409)
+        self.assertEqual(service.get_pool_overview()["chat_model"]["provider"], view["chat_model"]["provider"])
+
+    def test_stale_arrow_and_legacy_arrow_cannot_move_a_reordered_row(self):
+        first, second = self._seed_primary_and_secondary()
+        _, client = self._dashboard_client()
+        url = f"/accounts/{second}/promote"
+        arrow = {"priority": 0, "origin": "arrow"}
+        self.assertEqual(client.post(url, json=arrow).status_code, 409)
+        arrow["expected_order"] = [first, second]
+        self._refresh(second, self._usage(12))
+        self.assertEqual(client.post(url, json=arrow).status_code, 200)
+        before = service.load_plugin_state()["history"]
+        self.assertEqual(client.post(url, json=arrow).status_code, 409)
+        self.assertEqual(service.load_plugin_state()["history"], before)
+        self.assertEqual([e.id for e in load_pool("openai-codex").entries()], [second, first])
+
+    def test_invalid_command_targets_never_expand_to_the_pool(self):
+        self._seed_primary_and_secondary()
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        for row in rows:
+            row["model_cooldowns"] = {"small": time.time() + 3600}
+        persist_pool_entries("openai-codex", rows)
+        with patch.object(service, "fetch_account_usage", return_value=self._usage(40)) as usage:
+            for tokens in (["reset", ""], ["reset", " "], ["reset", "2", ""], ["refresh", ""], ["refresh", "--typo"],
+                           ["refresh", "1", "2"], ["move", "2", "0"], ["move", "2", "-1"], ["move", "2", "3"]):
+                with self.subTest(tokens=tokens):
+                    raw = " ".join(f'"{arg}"' for arg in tokens)
+                    self.assertTrue(commands.handle_slash_command(raw).startswith("Error"))
+                    self.assertTrue(commands.execute_pool_command_tokens(tokens, interactive_cli=True).startswith("Error"))
+            usage.assert_not_called()
+            entries = load_pool("openai-codex").entries()
+            self.assertEqual([e.id for e in entries], [r["id"] for r in rows])
+            self.assertTrue(all(e.model_cooldowns for e in entries))
+            self.assertIn("2 account", commands.handle_slash_command("reset"))
+            commands.handle_slash_command("refresh")
+            self.assertEqual(usage.call_count, 2)
+
+    def test_manual_callback_uses_the_pending_browser_session_once(self):
+        from urllib.parse import parse_qs, urlsplit
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+        api, client = self._dashboard_client()
+        manager = oauth_flow.OAUTH_MANAGER
+        stop = threading.Event()
+        received = threading.Event()
+        token = _make_fake_jwt(email="member@example.com", account_id="test-workspace", sub="user")
+
+        def exchange(*args, **kwargs):
+            received.set()
+            stop.wait(8)
+            return {"ok": True, "data": {"access_token": token, "refresh_token": "fake"}}
+
+        with (
+            client,
+            patch.object(oauth_flow, "_bind_loopback_server") as bind,
+            patch.object(oauth_flow, "_exchange_code_for_tokens", side_effect=exchange) as send,
+            patch.object(api, "complete_oauth_login"),
+        ):
+            bind.return_value.handle_request.side_effect = lambda: received.wait(0.01)
+            started = client.post("/oauth/start", json={"flow": "browser", "label": "Remote"}).json()
+            sid = started["session_id"]
+            path = "/oauth/" + sid
+            auth = parse_qs(urlsplit(started["authorize_url"]).query)
+            redirect = auth["redirect_uri"][0]
+            state = auth["state"][0]
+            value = f"{redirect}?code=simulated-code&state={state}&scope=openid"
+
+            def submit(url):
+                reply = client.post(path + "/callback", json={"callback_url": url})
+                self.assertNotIn("simulated-code", reply.text)
+                self.assertNotIn(state, reply.text)
+                return reply
+
+            other = self.case_dir / "other"
+            other.mkdir()
+            scope = set_hermes_home_override(other)
+            try:
+                self.assertEqual(submit(value).status_code, 404)
+            finally:
+                reset_hermes_home_override(scope)
+            for url in (
+                value.replace("localhost", "example.invalid"), value.replace("1455", "1456"),
+                value.replace("/auth/", "/other/"), value.replace(state, "wrong"), value + "&state=other",
+                value + "&code=duplicate", value + "#fragment", redirect + "?code=simulated-code",
+                value.replace("simulated-code", ""), value.replace("localhost", "user@localhost"),
+            ):
+                self.assertEqual(submit(url).status_code, 400)
+            send.assert_not_called()
+            self.assertEqual(client.get(path).json()["status"], "pending")
+            try:
+                self.assertEqual(submit(value).status_code, 200)
+                self.assertTrue(received.wait(4))
+                self.assertEqual(submit(value).status_code, 409)
+                self.assertNotIn("simulated-code", client.get(path).text)
+            finally:
+                stop.set()
+            final = manager.wait_for_session(sid, 5)
+            self.assertEqual(final["status"], "approved")
+            self.assertEqual(final["account"]["label"], "Remote")
+            self.assertEqual(submit(value).status_code, 409)
+            send.assert_called_once()
+            self.assertEqual(send.call_args.kwargs["redirect_uri"], redirect)
+            self.assertEqual(send.call_args.kwargs["code"], "simulated-code")
+            self.assertTrue(send.call_args.kwargs["code_verifier"])
+
     def test_browser_bind_errors_never_request_device_codes(self) -> None:
         _, client = self._dashboard_client()
         denied = PermissionError(errno.EACCES, "private error")
@@ -355,6 +491,21 @@ class CodexMultiAccountSuite(unittest.TestCase):
         self.assertEqual([e.id for e in remaining], [first])
         self.assertNotEqual(remaining[0].last_status, "exhausted")
 
+    def test_unpark_write_failure_keeps_native_selection_off_before_overview(self):
+        from codex_multi_account_pkg.codex_pool import availability
+
+        first, second = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(0, weekly=20))
+        self.assertTrue(service.park_account(first)["ok"])
+        for module, name in ((service, "save_plugin_state"), (availability, "persist_pool_entries")):
+            with self.subTest(write=name):
+                with patch.object(module, name, side_effect=OSError("write failed")), self.assertRaises(OSError):
+                    service.unpark_account(first)
+                self.assertEqual(load_pool("openai-codex").select(model="small").id, second)
+                self.assertIn(first, service.load_plugin_state()["parked_ids"])
+        self.assertTrue(service.unpark_account(first)["ok"])
+        self.assertEqual(load_pool("openai-codex").select(model="small").id, first)
+
     def test_park_and_retry_preserve_a_runtime_limit_across_partial_writes(self):
         from codex_multi_account_pkg.codex_pool import availability
 
@@ -419,7 +570,7 @@ class CodexMultiAccountSuite(unittest.TestCase):
         id1, id2 = self._seed_primary_and_secondary()
         now_dt = datetime.now(UTC)
 
-        def _fake_usage(provider: str, *, base_url=None, api_key=None, read_only=False, identity_id=None):
+        def _fake_usage(provider: str, *, base_url=None, api_key=None, read_only=False, identity_id=None, on_error=None):
             self.assertTrue(read_only)
             self.assertTrue(str(identity_id or "").startswith("codex:"))
             ident = jwt_meta.extract_account_identity(api_key)
@@ -515,6 +666,128 @@ class CodexMultiAccountSuite(unittest.TestCase):
         with patch.object(service, "fetch_account_usage", return_value=usage):
             return service.refresh_quotas(entry_id=account, force=True)["data"]
 
+    def test_shared_codex_observes_a_move_on_the_next_turn(self):
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+
+        first, second = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(80, weekly=65))
+        self._refresh(second, self._usage(5, weekly=30))
+        self.assertTrue(service.set_pool_strategy("fill_first")["ok"])
+        _, client = self._dashboard_client()
+        ctx = unittest.mock.Mock(plugin_id="hermes_validate_probe_plugin")
+        _ROOT_MOD.register(ctx)
+        ctx.register_middleware.assert_not_called()
+
+        def turn():
+            route = resolve_runtime_provider(requested="openai-codex", target_model="gpt-6-luna")
+            self.assertEqual(route["provider"], "openai-codex")
+            return route["credential_pool"].current()
+
+        running = turn()
+        self.assertEqual(running.id, first)
+        move = {"origin": "arrow", "priority": 0, "expected_order": [first, second]}
+        with client:
+            self.assertEqual(client.post(f"/accounts/{second}/promote", json=move).status_code, 200)
+        rows = load_pool("openai-codex").entries()
+        self.assertEqual([(e.id, e.request_count) for e in rows], [(second, 0), (first, 1)])
+        self.assertEqual(running.id, first)
+        self.assertEqual(turn().id, second)
+        self.assertEqual(service.get_pool_overview()["accounts"][1]["quota"]["session_used_pct"], 80)
+
+    def test_quota_401_rotates_only_the_rejected_account_and_retries_once(self):
+        import httpx
+
+        first, second = self._seed_primary_and_secondary()
+        primary, manual = load_pool("openai-codex").entries()
+        replacement = _make_fake_jwt(email="bob@example.com", account_id="bbbb2222-2222", sub="user-2", exp_offset_s=7200)
+        request = httpx.Request("GET", "https://example.invalid/usage")
+        payload = {"rate_limit": {"primary_window": {"used_percent": 24, "limit_window_seconds": 18000}}}
+        responses = [httpx.Response(401, request=request), httpx.Response(200, json=payload, request=request)]
+        with (
+            patch.object(httpx.Client, "get", side_effect=responses) as read,
+            patch("hermes_cli.auth.refresh_codex_oauth_pure", return_value={"access_token": replacement, "refresh_token": "new"}) as renew,
+        ):
+            result = service.refresh_quotas(entry_id=second, force=True)["data"]
+        self.assertEqual(result["updated_ids"], [second])
+        renew.assert_called_once_with(manual.access_token, manual.refresh_token)
+        self.assertEqual([call.kwargs["headers"]["Authorization"] for call in read.call_args_list],
+                         ["Bearer " + manual.access_token, "Bearer " + replacement])
+        rows = load_pool("openai-codex").entries()
+        self.assertEqual(rows[0], primary)
+        self.assertEqual(rows[1].access_token, replacement)
+        cache = service.load_plugin_state()["quota_cache"]
+        self.assertNotIn(first, cache)
+        self.assertEqual(cache[second]["session_used_pct"], 24)
+        self.assertNotIn(replacement, json.dumps(cache))
+
+    def test_persistent_quota_401_backs_off_and_recovers_without_reordering(self):
+        import httpx
+
+        first, second = self._seed_primary_and_secondary()
+        self.assertTrue(service.set_pool_strategy("fill_first")["ok"])
+        self._refresh(first, self._usage(80, banked=1))
+        self._refresh(second, self._usage(5))
+        next_key = _make_fake_jwt(email="alice@example.com", account_id="aaaa1111-1111", sub="user-1", exp_offset_s=9000)
+        request = httpx.Request("GET", "https://example.invalid/usage")
+        with (
+            patch.object(httpx.Client, "get", return_value=httpx.Response(401, request=request)) as read,
+            patch("hermes_cli.auth.refresh_codex_oauth_pure", return_value={"access_token": next_key, "refresh_token": "next"}) as renew,
+            patch.object(service, "redeem_codex_reset_credit") as redeem,
+        ):
+            failure = service.refresh_quotas(entry_id=first, force=True)["data"]
+            self.assertIn("401", failure["errors"][first])
+            self.assertEqual(read.call_count, 2)
+            summary = service.get_pool_overview()
+            row = summary["accounts"][0]
+            self.assertEqual(row["status_detail"], "quota_401")
+            self.assertFalse(row["eligible"])
+            self.assertIsNone(row["virtual_provider_id"])
+            self.assertTrue(row["quota"]["uncertain"])
+            self.assertEqual(row["quota"]["session_used_pct"], 80)
+            self.assertEqual(summary["summary"]["next_slot"], 2)
+            self.assertEqual(load_pool("openai-codex").choose(model="gpt-6-luna").id, second)
+            self.assertFalse(service.redeem_account_reset(first, force=True)["ok"])
+            redeem.assert_not_called()
+            with patch("time.time", return_value=time.time() + 120):
+                self.assertEqual(service.refresh_quotas(entry_id=first)["data"]["skipped"], 1)
+            self.assertEqual(read.call_count, 2)
+            service.refresh_quotas(entry_id=first, force=True)
+            self.assertEqual(read.call_count, 3)
+            renew.assert_called_once()
+        self._refresh(first, self._usage(81))
+        self.assertEqual(load_pool("openai-codex").choose(model="gpt-6-luna").id, first)
+        self.assertEqual(service.get_pool_overview()["summary"]["next_slot"], 1)
+
+    def test_quota_errors_never_rotate_a_borrowed_or_replaced_credential(self):
+        import httpx
+
+        first, second = self._seed_primary_and_secondary()
+        request = httpx.Request("GET", "https://example.invalid/usage")
+        with (
+            patch.object(httpx.Client, "get", return_value=httpx.Response(429, request=request)) as read,
+            patch("hermes_cli.auth.refresh_codex_oauth_pure") as renew,
+        ):
+            transient = service.refresh_quotas(entry_id=first, force=True)["data"]
+            self.assertEqual(transient["errors"][first], "Usage snapshot unavailable")
+            self.assertTrue(service.get_pool_overview()["accounts"][0]["eligible"])
+            read.return_value = httpx.Response(401, request=request)
+            with patch.object(service, "borrowed_pool_root", return_value=self.case_dir):
+                service.refresh_quotas(entry_id=first, force=True)
+            renew.assert_not_called()
+
+            def replace_login(*args, **kwargs):
+                changed = _make_fake_jwt(email="other@example.com", account_id="other", sub="other")
+                rows = load_pool("openai-codex").entries()
+                rows[1] = replace(rows[1], access_token=changed, refresh_token="other")
+                persist_pool_entries("openai-codex", [e.to_dict() for e in rows])
+                return httpx.Response(401, request=request)
+
+            read.side_effect = replace_login
+            result = service.refresh_quotas(entry_id=second, force=True)["data"]
+            self.assertEqual(result["skipped"], 1)
+            self.assertNotIn(second, service.load_plugin_state()["quota_cache"])
+            renew.assert_not_called()
+
     def test_fill_first_reclaims_in_priority_order_without_reordering(self) -> None:
         ids = list(self._seed_primary_and_secondary())
         for number, plan in enumerate(("team", "free", "free", "free"), start=3):
@@ -545,6 +818,21 @@ class CodexMultiAccountSuite(unittest.TestCase):
         self.assertEqual([item["slot"] for item in reversed(history) if item["kind"] == "preferred"], [1, 2, 3, 2, 1])
         self.assertNotIn("@", json.dumps(history))
 
+    def test_move_checks_persisted_order_and_reports_history_failure_separately(self):
+        first, second = self._seed_primary_and_secondary()
+        _, client = self._dashboard_client()
+        client.get("/state")
+        pool = load_pool("openai-codex")
+        with patch.object(type(pool), "move_entry", return_value=pool.entries()[1]):
+            self.assertFalse(service.promote_account(second)["ok"])
+        with patch.object(service, "save_plugin_state", side_effect=OSError("history write")):
+            response = client.post(f"/accounts/{second}/promote", json={"priority": 0})
+            self.assertEqual(response.status_code, 200)
+            self.assertFalse(response.json()["move_result"]["history_saved"])
+        self.assertEqual([e.id for e in load_pool("openai-codex").entries()], [second, first])
+        self.assertTrue(service.promote_account(second)["ok"])
+        self.assertFalse(any("from_slot" in e for e in service.load_plugin_state()["history"]))
+
     def test_history_records_only_real_moves_and_preserves_legacy_events(self):
         first, second = self._seed_primary_and_secondary()
         self._refresh(first, self._usage(80, weekly=80))
@@ -555,7 +843,7 @@ class CodexMultiAccountSuite(unittest.TestCase):
         service.save_plugin_state(state)
         _, client = self._dashboard_client()
         self.assertTrue(service.balance_least_used()["data"]["changed"])
-        result = client.post(f"/accounts/{first}/promote", json={"priority": 0, "origin": "arrow"})
+        result = client.post(f"/accounts/{first}/promote", json={"priority": 0, "origin": "arrow", "expected_order": [second, first]})
         self.assertEqual(result.status_code, 200)
         self.assertTrue(service.promote_account(second)["ok"])
         self.assertTrue(service.promote_account(second)["ok"])
@@ -693,6 +981,83 @@ class CodexMultiAccountSuite(unittest.TestCase):
             self.assertFalse(result["ok"])
             refresh.assert_not_called()
         self.assertEqual(load_pool("openai-codex").entries()[1], previous)
+
+    def test_legacy_settings_and_long_nfc_labels(self):
+        for value, expected in (("false", False), (" off ", False), ("on", True), ("unknown", False), (True, True)):
+            settings = dict.fromkeys(("auto_promote_least_used", "expose_account_providers", "auto_redeem_reset"), value)
+            cfg = {"plugins": {"entries": {service.PLUGIN_ID: {"settings": settings}}}}
+            with self.subTest(value=value), patch.object(service, "load_config", return_value=cfg):
+                read = service.read_plugin_settings()
+                self.assertIs(read["expose_account_providers"], expected)
+                self.assertIs(read["auto_promote_least_used"], expected)
+                self.assertIs(read["auto_redeem_reset"], value is True)
+        identity = jwt_meta.extract_account_identity("")
+        for length in (39, 40):
+            labels = []
+            for _ in range(12):
+                label = jwt_meta.suggest_account_label(identity, labels, "a\u0302\u0301" * length)
+                labels.append(label)
+            self.assertEqual(labels[0], "ấ" * length)
+            self.assertEqual(labels[-1], "ấ" * 37 + "-12")
+            self.assertEqual(len({jwt_meta.resolve_display_label(x, "", identity) for x in labels}), 12)
+
+    def test_unreadable_state_blocks_reads_writes_and_duplicate_redemption(self):
+        ping, first, second = self._ping_setup()
+        self._refresh(first, self._usage(100, banked=1))
+        ping.pause(True)
+        service.rename_account(second, "Keep")
+        _, client = self._dashboard_client()
+        with patch.object(service, "redeem_codex_reset_credit", return_value=None) as send:
+            self.assertFalse(service.redeem_account_reset(first)["ok"])
+            self.assertTrue(client.get("/state").json()["reset_pending"])
+            path = service._state_file_path()
+            original = path.read_bytes()
+            read = Path.read_text
+            failures = [PermissionError("busy")]
+
+            def fail_once(file, *args, **kwargs):
+                if file == path and failures:
+                    raise failures.pop()
+                return read(file, *args, **kwargs)
+
+            with patch.object(Path, "read_text", fail_once):
+                self.assertEqual(client.get("/state").status_code, 503)
+                self.assertTrue(client.get("/state").json()["reset_pending"])
+            self.assertEqual(path.read_bytes(), original)
+            broken_ping = json.loads(original)
+            broken_ping["auto_ping"][first]["model"] = 123
+            for malformed in (
+                b"{", b"[]", b"null", b'{"auto_ping":[]}', b'{"parked_ids":false}', b"\xff",
+                b'{"redemption":false}', b'{"seat_slugs":{"id":[]}}', json.dumps(broken_ping).encode(),
+            ):
+                with self.subTest(raw=malformed):
+                    path.write_bytes(malformed)
+                    for _ in range(2):
+                        self.assertEqual(client.get("/state").status_code, 503)
+                    self.assertEqual(client.post(f"/accounts/{first}/redeem-reset", json={}).status_code, 503)
+                    self.assertIn("state.json", commands.handle_slash_command("status"))
+                    with self.assertRaises(service.StateUnavailable):
+                        ping.tick()
+                    self.assertEqual(path.read_bytes(), malformed)
+            path.write_bytes(original)
+            self.assertFalse(service.redeem_account_reset(second)["ok"])
+            send.assert_called_once()
+        state = service.load_plugin_state()
+        self.assertTrue(state["pings_paused"])
+        self.assertIn(first, state["auto_ping"])
+        self.assertEqual(state["label_overrides"][second], "Keep")
+        self.assertEqual(state["redemption"]["status"], "unknown")
+
+    def test_new_profile_and_legacy_state_with_missing_optional_fields(self):
+        path = service._state_file_path()
+        self.assertFalse(path.exists())
+        self.assertEqual(service.load_plugin_state()["auto_ping"], {})
+        self.assertFalse(path.exists())
+        path.write_text('{"parked_ids":["old"]}', encoding="utf-8-sig")
+        state = service.load_plugin_state()
+        self.assertEqual(state["parked_ids"], ["old"])
+        self.assertEqual(state["redemption"], {})
+        self.assertFalse(state["pings_paused"])
 
     def test_overdue_reset_only_holds_owner_ping_and_still_blocks_another_credit(self):
         ping, other, owner = self._ping_setup()
@@ -865,6 +1230,22 @@ class CodexMultiAccountSuite(unittest.TestCase):
         service.remove_account(second)
         self.assertIn("fewer", commands.handle_slash_command("balance"))
 
+    def test_dashboard_reuses_a_single_profile_snapshot_without_usage_requests(self):
+        self._seed_primary_and_secondary()
+        _, client = self._dashboard_client()
+        client.get("/state")
+        with (
+            patch.object(service, "load_plugin_state", wraps=service.load_plugin_state) as state,
+            patch.object(service, "load_pool", wraps=service.load_pool) as pool,
+            patch.object(virtual_providers, "model_catalog", wraps=virtual_providers.model_catalog) as models,
+            patch.object(service, "load_config", wraps=service.load_config) as config,
+            patch.object(service, "fetch_account_usage") as usage,
+        ):
+            self.assertEqual(client.get("/state").json()["summary"]["enabled"], 2)
+            for read in (state, pool, models, config):
+                read.assert_called_once()
+            usage.assert_not_called()
+
     def test_unchanged_dashboard_reads_are_quiet_and_rebuild_only_changed_seats(self):
         first, _ = self._seed_primary_and_secondary()
         spec = importlib.util.spec_from_file_location("seat_test_api", REPO_ROOT / "dashboard" / "plugin_api.py")
@@ -887,7 +1268,7 @@ class CodexMultiAccountSuite(unittest.TestCase):
             self.assertIn("Alpha", get_provider_profile("codex-alice").display_name)
             self.assertIsNone(previous.resolve_api_key_secret())
             register.reset_mock()
-            with patch.object(virtual_providers, "resolve_available_codex_models", return_value=["new-model"]):
+            with patch.object(virtual_providers, "model_catalog", return_value=(["new-model"], "hermes")):
                 api.api_get_state()
                 api.api_get_state()
                 self.assertEqual(register.call_count, 2)
@@ -1040,6 +1421,39 @@ class CodexMultiAccountSuite(unittest.TestCase):
         self.assertEqual([e.id for e in load_pool("openai-codex").entries()], [first, second])
         self.assertEqual(service.get_pool_overview()["summary"]["next_slot"], 2)
 
+    def test_reset_recovers_only_before_dispatch_and_holds_unknown_outcomes(self):
+        first, second = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(100, seconds=5400, banked=2))
+        save = service.save_plugin_state
+
+        def fail_on(status):
+            def write(state):
+                if state["redemption"].get("status") == status:
+                    raise OSError("interrupted write")
+                save(state)
+            return patch.object(service, "save_plugin_state", side_effect=write)
+
+        with patch.object(service, "redeem_codex_reset_credit", return_value=None) as send:
+            for status in ("preparing", "pending"):
+                with fail_on(status), self.assertRaises(OSError):
+                    service.redeem_account_reset(first)
+                send.assert_not_called()
+                self.assertFalse(service.get_pool_overview()["reset_pending"])
+            receipt = service.load_plugin_state()["redemption"]
+            self.assertEqual(receipt["status"], "preparing")
+            with service.try_profile_lock("reset.lock") as acquired:
+                self.assertTrue(acquired)
+                self.assertTrue(service.get_pool_overview()["reset_pending"])
+                self.assertFalse(service.redeem_account_reset(second)["ok"])
+            with fail_on("unknown"), self.assertRaises(OSError):
+                service.redeem_account_reset(first)
+            pending = service.load_plugin_state()["redemption"]
+            self.assertEqual(pending["status"], "pending")
+            self.assertNotEqual(pending["attempt"], receipt["attempt"])
+            with patch("time.time", return_value=time.time() + 181):
+                self.assertFalse(service.redeem_account_reset(second)["ok"])
+            send.assert_called_once()
+
     def test_reset_rechecks_the_current_pool_after_preparation(self):
         first, second = self._seed_primary_and_secondary()
         model = "gpt-6-sol"
@@ -1175,7 +1589,7 @@ class CodexMultiAccountSuite(unittest.TestCase):
             },
         })
 
-        def _post_redeem_usage(provider: str, *, base_url=None, api_key=None, read_only=False, identity_id=None):
+        def _post_redeem_usage(provider: str, *, base_url=None, api_key=None, read_only=False, identity_id=None, on_error=None):
             return AccountUsageSnapshot(
                 provider=provider,
                 source="usage_api",
@@ -2106,13 +2520,59 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
                     ping.tick()
             self.assertEqual(send.call_count, 2)
 
+    def test_schedule_rechecks_active_windows_only_with_room_for_two_samples(self):
+        ping, key, _ = self._ping_setup()
+        slot = (int(time.time()) // 60 + 2) * 60
+        start = datetime.fromtimestamp(slot, UTC).strftime("%H:%M")
+        entry = load_pool("openai-codex").entries()[0]
+        for catch_up, limit in ((True, 1800), (False, 60)):
+            schedule = {"start": start, "count": 2, "timezone": "UTC", "catch_up": catch_up}
+            self.assertTrue(ping.configure(key, mode="schedule", model="small", schedule=schedule)["ok"])
+            for delay in (14, 15, 16, 45, 90, limit - 31, limit - 30, limit):
+                with self.subTest(delay=delay, catch_up=catch_up), patch("time.time", return_value=slot - 60):
+                    cfg = service.load_plugin_state()["auto_ping"][key]
+                    quota = {
+                        "fetched_at": slot - 60, "session_applicable": True, "weekly_applicable": True,
+                        "session_reset_at": slot + delay, "session_used_pct": 20,
+                        "weekly_reset_at": slot + 90000, "weekly_used_pct": 10,
+                    }
+                    self.assertIsNone(ping._check_window(entry, cfg, quota, slot - 60, "fake"))
+                    if delay + 30 < limit:
+                        self.assertEqual((cfg["slot"], cfg["next"]), (slot, slot + delay))
+                    else:
+                        self.assertEqual(cfg["slot"], slot + 18000)
+
+    def test_preview_and_save_share_model_changes_and_pause_invalidates_only_workers(self):
+        ping, key, _ = self._ping_setup()
+        slot = (int(time.time()) // 60 + 4) * 60
+        schedule = {"start": datetime.fromtimestamp(slot, UTC).strftime("%H:%M"), "count": 2, "timezone": "UTC", "catch_up": True}
+        self.assertTrue(ping.configure(key, mode="schedule", model="small", schedule=schedule)["ok"])
+        _, client = self._dashboard_client()
+        before = service.load_plugin_state()["auto_ping"][key]
+        ping.pause(True)
+        ping.pause(False)
+        self.assertIsNone(ping._snapshot(key, before["generation"]))
+        self.assertEqual(service.load_plugin_state()["auto_ping"][key]["revision"], before["revision"])
+        with patch("time.time", return_value=slot + 10), patch.object(ping, "live_models", return_value=["small", "large"]):
+            for model, expected in (("small", None), ("auto", "small"), ("large", None)):
+                draft = {"model": model, "expected_model": expected, "schedule": schedule}
+                preview = client.post("/ping-preview", json={**draft, "entry_id": key}).json()
+                current = service.load_plugin_state()["auto_ping"][key]
+                response = client.post(f"/accounts/{key}/auto-ping", json={
+                    **draft, "mode": "schedule", "expected_revision": current["revision"],
+                })
+                self.assertEqual(response.status_code, 200)
+                saved = service.load_plugin_state()["auto_ping"][key]
+                self.assertEqual(preview["earliest"], max(slot + 10, saved["slot"]))
+                self.assertEqual(preview["refresh_at"], slot + (1800 if model == "small" else 18000))
+
     def test_ping_api_rejects_stale_drafts_and_accepts_identical_retries(self):
         first, _ = self._seed_primary_and_secondary()
         api, client = self._dashboard_client()
         url = f"/accounts/{first}/auto-ping"
         with client, patch.object(api._ping, "live_models", return_value=["small"]):
             initial = client.get("/state").json()
-            self.assertEqual(initial["diagnostics"]["protocol"], 7)
+            self.assertEqual(initial["diagnostics"]["protocol"], 8)
             self.assertEqual(initial["accounts"][0]["auto_ping"]["revision"], "")
             enable = {"mode": "reset", "model": "small", "expected_revision": ""}
             current = client.post(url, json=enable).json()["accounts"][0]["auto_ping"]
@@ -2323,6 +2783,421 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
                 ctx.on_unload.call_args.args[0]()
                 worker.join(4)
             self.assertFalse(worker.is_alive())
+
+    def test_persistent_quota_401_skips_native_probe_and_stays_blocked_past_recheck(self) -> None:
+        import httpx
+
+        first, second = self._seed_primary_and_secondary()
+        self.assertTrue(service.set_pool_strategy("fill_first")["ok"])
+        expiring = _make_fake_jwt(email="alice@example.com", account_id="aaaa1111-1111", sub="user-1", exp_offset_s=-60)
+        rotated = _make_fake_jwt(email="alice@example.com", account_id="aaaa1111-1111", sub="user-1", exp_offset_s=-30)
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        rows[0]["access_token"] = expiring
+        persist_pool_entries("openai-codex", rows)
+        self._refresh(first, self._usage(80, banked=1))
+        self._refresh(second, self._usage(5))
+        base = time.time()
+        request = httpx.Request("GET", "https://example.invalid/usage")
+        with (
+            patch("time.time", return_value=base),
+            patch.object(httpx.Client, "get", return_value=httpx.Response(401, request=request)) as read,
+            patch("hermes_cli.auth.refresh_codex_oauth_pure", return_value={"access_token": rotated, "refresh_token": "rt-next"}) as renew,
+            patch("hermes_cli.auth._probe_codex_quota_restored") as probe,
+            patch("hermes_cli.auth._refresh_expired_codex_probe_token") as probe_refresh,
+        ):
+            failure = service.refresh_quotas(entry_id=first, force=True)["data"]
+            self.assertIn("401", failure["errors"][first])
+            self.assertEqual(read.call_count, 2)
+            renew.assert_called_once()
+            paused = load_pool("openai-codex").entries()[0]
+            self.assertEqual(paused.last_error_reason, "proactive_window_pause")
+            self.assertEqual(paused.failure_reason, "auth")
+            self.assertNotIn("quota", str(paused.last_error_message or "").lower())
+            self.assertEqual(load_pool("openai-codex").select(model="gpt-6-luna").id, second)
+            probe.assert_not_called()
+            probe_refresh.assert_not_called()
+            service.refresh_quotas(entry_id=first, force=True)
+            renew.assert_called_once()
+        with (
+            patch("time.time", return_value=base + 1805),
+            patch("hermes_cli.auth._probe_codex_quota_restored") as probe,
+            patch("hermes_cli.auth._refresh_expired_codex_probe_token") as probe_refresh,
+        ):
+            overview = service.get_pool_overview()
+            row = overview["accounts"][0]
+            self.assertEqual(row["status"], "dead")
+            self.assertEqual(row["status_detail"], "quota_401")
+            self.assertFalse(row["eligible"])
+            self.assertIsNone(row["virtual_provider_id"])
+            self.assertTrue(overview["quota_stale"])
+            self.assertEqual(overview["summary"]["next_slot"], 2)
+            self.assertEqual(overview["reset_blocked"], "reconnect")
+            self.assertEqual(virtual_providers.sync_virtual_providers(), ["codex-bob"])
+            self.assertEqual(load_pool("openai-codex").select(model="gpt-6-luna").id, second)
+            probe.assert_not_called()
+            probe_refresh.assert_not_called()
+
+    def test_external_reauth_and_legacy_records_clear_or_preserve_401_verdict(self) -> None:
+        import httpx
+        from codex_multi_account_pkg.codex_pool import availability
+
+        first, second = self._seed_primary_and_secondary()
+        request = httpx.Request("GET", "https://example.invalid/usage")
+        base = time.time()
+        with (
+            patch("time.time", return_value=base),
+            patch.object(httpx.Client, "get", return_value=httpx.Response(401, request=request)),
+            patch("hermes_cli.auth.refresh_codex_oauth_pure", side_effect=RuntimeError("503")),
+        ):
+            service.refresh_quotas(entry_id=first, force=True)
+        self.assertEqual(service.get_pool_overview()["accounts"][0]["status_detail"], "quota_401")
+        # Refresh-token-only change keeps the 401 verdict on the rejected bearer while allowing one new renewal.
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        rows[0]["refresh_token"] = "rt-replaced"
+        persist_pool_entries("openai-codex", rows)
+        self.assertEqual(service.get_pool_overview()["accounts"][0]["status_detail"], "quota_401")
+        with (
+            patch("time.time", return_value=base + 5),
+            patch.object(httpx.Client, "get", return_value=httpx.Response(401, request=request)),
+            patch("hermes_cli.auth.refresh_codex_oauth_pure", side_effect=RuntimeError("503")) as renew_rt,
+        ):
+            service.refresh_quotas(entry_id=first, force=True)
+            renew_rt.assert_called_once()
+            self.assertEqual(renew_rt.call_args.args[1], "rt-replaced")
+            service.refresh_quotas(entry_id=first, force=True)
+            renew_rt.assert_called_once()
+        # External Settings / device_code re-auth clears status to None and writes a new access_token.
+        fresh_tok = _make_fake_jwt(email="alice@example.com", account_id="aaaa1111-1111", sub="user-1", exp_offset_s=9999)
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        rows[0].update(
+            access_token=fresh_tok, refresh_token="rt-fresh", last_status=None, last_status_at=None,
+            last_error_code=None, last_error_reason=None, last_error_message=None, last_error_reset_at=None,
+        )
+        rows[0].pop("failure_reason", None)
+        persist_pool_entries("openai-codex", rows)
+        with patch("time.time", return_value=base + 10):
+            view = service.get_pool_overview()
+            self.assertEqual(view["accounts"][0]["status"], "ok")
+            self.assertTrue(view["accounts"][0]["eligible"])
+            self.assertEqual(view["accounts"][0]["virtual_provider_id"], "codex-alice")
+            self.assertIsNone(view["accounts"][0]["quota"]["last_error"])
+            self.assertTrue(view["quota_stale"])
+            self.assertIsNone(load_pool("openai-codex").entries()[0].last_status)
+            with patch.object(service, "fetch_account_usage", return_value=self._usage(15)) as fetch:
+                refreshed = service.refresh_quotas(entry_id=first, force=False)["data"]
+            self.assertEqual(refreshed["updated_ids"], [first])
+            fetch.assert_called_once()
+        # Legacy fingerprint-less 401 cache: preserve an owned pause and upgrade metadata; clear when native row is cleared.
+        state = service.load_plugin_state()
+        state["quota_cache"][first] = {"last_error": availability.QUOTA_AUTH_ERROR, "last_attempt_at": base, "started_at": base}
+        service.save_plugin_state(state)
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        rows[0].update(
+            last_status="exhausted", last_status_at=base, last_error_code=503,
+            last_error_reason="proactive_window_pause", last_error_message=availability.QUOTA_AUTH_ERROR,
+            last_error_reset_at=base + 1800,
+        )
+        rows[0].pop("failure_reason", None)
+        persist_pool_entries("openai-codex", rows)
+        with patch("time.time", return_value=base + 2000):
+            self.assertEqual(service.get_pool_overview()["accounts"][0]["status_detail"], "quota_401")
+            upgraded = load_pool("openai-codex").entries()[0]
+            self.assertEqual(upgraded.failure_reason, "auth")
+            self.assertNotIn("quota", str(upgraded.last_error_message or "").lower())
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        rows[0].update(
+            last_status=None, last_status_at=None, last_error_code=None,
+            last_error_reason=None, last_error_message=None, last_error_reset_at=None,
+            status_cleared_at=base + 2002,
+        )
+        rows[0].pop("failure_reason", None)
+        persist_pool_entries("openai-codex", rows, status_cleared_ids=[first])
+        with patch("time.time", return_value=base + 2005):
+            cleared_view = service.get_pool_overview()
+            self.assertEqual(cleared_view["accounts"][0]["status"], "ok")
+            self.assertTrue(cleared_view["quota_stale"])
+            self.assertIsNone(load_pool("openai-codex").entries()[0].last_status)
+        # Principal/workspace change under the same entry ID invalidates cached quota.
+        self._refresh(first, self._usage(100, seconds=3600))
+        self.assertEqual(service.get_pool_overview()["accounts"][0]["status"], "quota_exhausted")
+        other_principal = _make_fake_jwt(email="carol@example.com", account_id="cccc3333-3333", sub="user-3", exp_offset_s=9999)
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        rows[0].update(access_token=other_principal, refresh_token="rt-carol")
+        persist_pool_entries("openai-codex", rows)
+        switched = service.get_pool_overview()
+        self.assertEqual(switched["accounts"][0]["status"], "ok")
+        self.assertIsNone(switched["accounts"][0]["quota"]["session_used_pct"])
+        self.assertEqual(load_pool("openai-codex").select(model="gpt-6-luna").id, first)
+        self.assertNotEqual(first, second)
+
+    def test_transient_quota_errors_preserve_active_401_verdict(self) -> None:
+        import httpx
+        from codex_multi_account_pkg.codex_pool import availability
+
+        first, second = self._seed_primary_and_secondary()
+        request = httpx.Request("GET", "https://example.invalid/usage")
+        with (
+            patch.object(httpx.Client, "get", return_value=httpx.Response(401, request=request)),
+            patch("hermes_cli.auth.refresh_codex_oauth_pure", side_effect=RuntimeError("offline")) as renew,
+        ):
+            service.refresh_quotas(entry_id=first, force=True)
+            renew.assert_called_once()
+        for code in (500, 429):
+            with (
+                patch.object(httpx.Client, "get", return_value=httpx.Response(code, request=request)),
+                patch("hermes_cli.auth.refresh_codex_oauth_pure") as renew_again,
+                patch("hermes_cli.auth._probe_codex_quota_restored") as probe,
+            ):
+                res = service.refresh_quotas(entry_id=first, force=True)["data"]
+                self.assertIn(first, res["errors"])
+                renew_again.assert_not_called()
+                row = service.get_pool_overview()["accounts"][0]
+                self.assertEqual(row["status"], "dead")
+                self.assertEqual(row["status_detail"], "quota_401")
+                self.assertFalse(row["eligible"])
+                self.assertEqual(row["quota"]["last_error"], availability.QUOTA_AUTH_ERROR)
+                self.assertEqual(load_pool("openai-codex").select(model="gpt-6-luna").id, second)
+                probe.assert_not_called()
+        self._refresh(first, self._usage(12))
+        self.assertEqual(service.get_pool_overview()["accounts"][0]["status"], "ok")
+
+    def test_401_during_runtime_cooldown_preserves_renewal_and_absorbs_failed_refresh_bench(self) -> None:
+        import httpx
+
+        first, second = self._seed_primary_and_secondary()
+        base = time.time()
+        deadline = base + 600
+        model_deadline = base + 7200
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        rows[0]["model_cooldowns"] = {"gpt-6-sol": model_deadline}
+        rows[0]["model_cooldown_kinds"] = {"gpt-6-sol": "window"}
+        persist_pool_entries("openai-codex", rows)
+        load_pool("openai-codex").mark_exhausted_and_rotate(
+            status_code=429, credential_id=first, failure_reason="rate_limit",
+            error_context={"message": "rate limit", "reset_at": deadline},
+        )
+        request = httpx.Request("GET", "https://example.invalid/usage")
+        with (
+            patch("time.time", return_value=base + 10),
+            patch.object(httpx.Client, "get", return_value=httpx.Response(401, request=request)),
+            patch("hermes_cli.auth.refresh_codex_oauth_pure") as renew,
+        ):
+            service.refresh_quotas(entry_id=first, force=True)
+            renew.assert_not_called()
+            self.assertEqual(service.get_pool_overview()["accounts"][0]["status_detail"], "quota_401")
+            self.assertAlmostEqual(service.load_plugin_state()["runtime_until"][first], deadline, delta=1)
+        # Recovering via 200 OK while the native 429 is still active restores the remaining 429 cooldown.
+        with patch("time.time", return_value=base + 100):
+            self._refresh(first, self._usage(20))
+            mid = service.get_pool_overview()["accounts"][0]
+            self.assertEqual(mid["status"], "exhausted")
+            self.assertEqual(mid["status_detail"], "runtime_cooldown")
+        # Trigger 401 during cooldown again, then let cooldown expire and verify renewal still runs once.
+        with (
+            patch("time.time", return_value=base + 120),
+            patch.object(httpx.Client, "get", return_value=httpx.Response(401, request=request)),
+            patch("hermes_cli.auth.refresh_codex_oauth_pure") as renew_blocked,
+        ):
+            service.refresh_quotas(entry_id=first, force=True)
+            renew_blocked.assert_not_called()
+        with (
+            patch("time.time", return_value=base + 700),
+            patch.object(httpx.Client, "get", return_value=httpx.Response(401, request=request)),
+            patch("hermes_cli.auth.refresh_codex_oauth_pure", side_effect=RuntimeError("503")) as renew_once,
+        ):
+            service.refresh_quotas(entry_id=first, force=True)
+            renew_once.assert_called_once()
+            self.assertNotIn(first, service.load_plugin_state()["runtime_until"])
+            self.assertEqual(service.get_pool_overview()["accounts"][0]["status_detail"], "quota_401")
+        # Manual 200 OK recovery clears the absorbed refresh bench immediately while preserving model_cooldowns.
+        with patch("time.time", return_value=base + 710):
+            self._refresh(first, self._usage(25))
+            recovered = service.get_pool_overview()["accounts"][0]
+            self.assertEqual(recovered["status"], "ok")
+            live = load_pool("openai-codex").entries()[0]
+            self.assertEqual(live.model_cooldowns, {"gpt-6-sol": model_deadline})
+            self.assertEqual(load_pool("openai-codex").select(model="gpt-6-luna").id, first)
+            self.assertEqual(load_pool("openai-codex").select(model="gpt-6-sol").id, second)
+
+    def test_concurrent_browser_starts_serialize_and_release_listener_before_exchange(self) -> None:
+        manager = oauth_flow.OAUTH_MANAGER
+        port_lock = threading.Lock()
+        port_held = [False]
+        close_order: list[str] = []
+        exchange_entered = threading.Event()
+        release_exchange = threading.Event()
+        token = _make_fake_jwt(email="browser@example.com", account_id="br-acct", sub="br-user")
+
+        class _FakeServer:
+            def __init__(self, accept):
+                self.accept = accept
+                self.closed = threading.Event()
+
+            def handle_request(self):
+                self.closed.wait(0.02)
+
+            def server_close(self):
+                if not self.closed.is_set():
+                    self.closed.set()
+                    close_order.append("server_close")
+                    with port_lock:
+                        port_held[0] = False
+
+        def fake_bind(accept):
+            bind_wait = threading.Event()
+            bind_wait.wait(0.03)
+            with port_lock:
+                if port_held[0]:
+                    raise OSError(errno.EADDRINUSE, "port busy")
+                port_held[0] = True
+            return _FakeServer(accept)
+
+        def fake_exchange(*args, **kwargs):
+            close_order.append("exchange")
+            exchange_entered.set()
+            release_exchange.wait(8)
+            return {"ok": True, "data": {"access_token": token, "refresh_token": "rt-br"}}
+
+        with (
+            patch.object(oauth_flow, "_bind_loopback_server", side_effect=fake_bind),
+            patch.object(oauth_flow, "_exchange_code_for_tokens", side_effect=fake_exchange),
+        ):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(manager.start_session, flow="browser", label="One")
+                f2 = pool.submit(manager.start_session, flow="browser", label="Two")
+                r1, r2 = f1.result(8), f2.result(8)
+            self.assertTrue(r1["ok"] and r2["ok"])
+            active = manager.active_sessions()
+            self.assertEqual(len(active), 1)
+            sid = active[0]["session_id"]
+            from urllib.parse import parse_qs, urlsplit
+
+            auth = parse_qs(urlsplit(active[0]["authorize_url"]).query)
+            callback = f"localhost:1455/auth/callback?code=c123&state={auth['state'][0]}"
+            try:
+                self.assertEqual(manager.submit_browser_callback(sid, callback), "accepted")
+                self.assertTrue(exchange_entered.wait(4))
+                self.assertFalse(port_held[0])
+                self.assertEqual(close_order[-2:], ["server_close", "exchange"])
+                during = manager.get_session(sid)
+                self.assertEqual(during["status"], "pending")
+                self.assertIsNone(during["authorize_url"])
+            finally:
+                release_exchange.set()
+            done = manager.wait_for_session(sid, 5)
+            self.assertEqual(done["status"], "approved")
+
+    def test_accepted_browser_callback_survives_deadline_during_exchange(self) -> None:
+        from urllib.parse import parse_qs, urlsplit
+
+        manager = oauth_flow.OAUTH_MANAGER
+        now = [1_800_000_000.0]
+        unblock_handle = threading.Event()
+        handle_entered = threading.Event()
+        token = _make_fake_jwt(email="late@example.com", account_id="late-acct", sub="late-user")
+
+        class _DelayedServer:
+            def handle_request(self):
+                handle_entered.set()
+                unblock_handle.wait(8)
+
+            def server_close(self):
+                unblock_handle.set()
+
+        def fake_exchange(*args, **kwargs):
+            now[0] += 30.0
+            return {"ok": True, "data": {"access_token": token, "refresh_token": "rt-late"}}
+
+        with (
+            patch("time.time", side_effect=lambda: now[0]),
+            patch.object(oauth_flow, "_bind_loopback_server", return_value=_DelayedServer()),
+            patch.object(oauth_flow, "_exchange_code_for_tokens", side_effect=fake_exchange) as send,
+        ):
+            started = manager.start_session(flow="browser", label="Late")["data"]
+            sid = started["session_id"]
+            self.assertTrue(handle_entered.wait(4))
+            auth = parse_qs(urlsplit(started["authorize_url"]).query)
+            now[0] += oauth_flow.BROWSER_TIMEOUT_SECONDS - 0.5
+            try:
+                self.assertEqual(
+                    manager.submit_browser_callback(sid, f"http://[::1]:1455/auth/callback?code=ok&state={auth['state'][0]}"),
+                    "accepted",
+                )
+                now[0] += 5.0
+            finally:
+                unblock_handle.set()
+            done = manager.wait_for_session(sid, 5)
+            self.assertEqual(done["status"], "approved")
+            send.assert_called_once()
+            self.assertEqual(len(load_pool("openai-codex").entries()), 1)
+
+    def test_schemeless_loopback_callbacks_and_quiet_cancel_close(self) -> None:
+        from urllib.parse import parse_qs, urlsplit
+
+        manager = oauth_flow.OAUTH_MANAGER
+        for prefix in ("localhost:1455", "127.0.0.1:1455", "[::1]:1455", "http://[::1]:1455"):
+            with self.subTest(prefix=prefix):
+                with (
+                    patch.object(oauth_flow, "_bind_loopback_server") as bind,
+                    patch.object(oauth_flow, "_exchange_code_for_tokens", return_value={"ok": False, "error": "stop"}),
+                ):
+                    done_wait = threading.Event()
+                    bind.return_value.handle_request.side_effect = lambda ev=done_wait: ev.wait(0.01)
+                    bind.return_value.server_close.side_effect = done_wait.set
+                    started = manager.start_session(flow="browser")["data"]
+                    sid = started["session_id"]
+                    state = parse_qs(urlsplit(started["authorize_url"]).query)["state"][0]
+                    for bad in (
+                        f"https://localhost:1455/auth/callback?code=x&state={state}",
+                        f"//localhost:1455/auth/callback?code=x&state={state}",
+                        f"localhost:1455@evil.invalid/auth/callback?code=x&state={state}",
+                        f"user@localhost:1455/auth/callback?code=x&state={state}",
+                    ):
+                        self.assertEqual(manager.submit_browser_callback(sid, bad), "invalid_callback")
+                    self.assertEqual(manager.submit_browser_callback(sid, f"{prefix}/auth/callback?code=ok&state={state}"), "accepted")
+                    manager.wait_for_session(sid, 4)
+        # Cancelling a browser session whose socket close raises OSError emits no WARNING.
+        entered = threading.Event()
+        closed = threading.Event()
+
+        class _CancelCloseServer:
+            def handle_request(self):
+                entered.set()
+                closed.wait(4)
+                raise OSError(errno.EBADF, "closed")
+
+            def server_close(self):
+                closed.set()
+
+        with (
+            patch.object(oauth_flow, "_bind_loopback_server", return_value=_CancelCloseServer()),
+            self.assertNoLogs(oauth_flow.logger, level="WARNING"),
+        ):
+            sid = manager.start_session(flow="browser")["data"]["session_id"]
+            self.assertTrue(entered.wait(4))
+            worker = next(t for t in threading.enumerate() if t.name == "codex-pool-pkce-" + sid)
+            self.assertTrue(manager.cancel_session(sid))
+            worker.join(4)
+            self.assertFalse(worker.is_alive())
+
+    def test_unpark_skips_redundant_state_save_and_persists_runtime_cleanup(self) -> None:
+        first, _ = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(20))
+        self.assertTrue(service.park_account(first)["ok"])
+        with patch.object(service, "save_plugin_state", wraps=service.save_plugin_state) as save:
+            self.assertTrue(service.unpark_account(first)["ok"])
+            self.assertEqual(save.call_count, 1)
+        deadline = time.time() + 1800
+        load_pool("openai-codex").mark_exhausted_and_rotate(
+            status_code=429, credential_id=first, failure_reason="rate_limit",
+            error_context={"message": "rate limit", "reset_at": deadline},
+        )
+        self.assertTrue(service.park_account(first)["ok"])
+        self.assertIn(first, service.load_plugin_state()["runtime_until"])
+        with patch.object(service, "save_plugin_state", wraps=service.save_plugin_state) as save:
+            self.assertTrue(service.unpark_account(first)["ok"])
+            self.assertEqual(save.call_count, 2)
+        self.assertNotIn(first, service.load_plugin_state()["runtime_until"])
 
     def test_hermes_plugin_validator_passes_with_zero_errors_and_zero_warnings(self) -> None:
         from hermes_cli.plugin_validate import validate_plugin_dir

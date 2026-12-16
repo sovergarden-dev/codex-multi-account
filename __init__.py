@@ -14,7 +14,7 @@ from .codex_pool import CODEX_PROVIDER_ID, SHARED_RUNTIME
 from .codex_pool.auto_ping import start_worker
 from .codex_pool.commands import handle_cli_command, handle_slash_command, setup_cli_subparser
 from .codex_pool.oauth_flow import OAUTH_MANAGER
-from .codex_pool.service import balance_least_used, get_pool_overview, maybe_redeem_reset, read_plugin_settings, refresh_quotas
+from .codex_pool.service import StateUnavailable, balance_least_used, get_pool_overview, maybe_redeem_reset, read_plugin_settings, refresh_quotas
 from .codex_pool.virtual_providers import deactivate_virtual_providers_in_memory, sync_virtual_providers
 
 logger = logging.getLogger(__name__)
@@ -110,5 +110,8 @@ def register(ctx: Any) -> None:
         ctx.on_unload(_on_plugin_unload)
 
     if getattr(ctx, "plugin_id", "") != "hermes_validate_probe_plugin":
-        sync_virtual_providers()
+        try:
+            sync_virtual_providers()
+        except StateUnavailable as exc:
+            logger.warning("%s", exc)
         start_worker(ctx)

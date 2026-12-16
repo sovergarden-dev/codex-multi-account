@@ -41,7 +41,7 @@ def upcoming(schedule, after):
     return slots[:schedule["count"]]
 
 
-def _grace_seconds(schedule):
+def grace_seconds(schedule):
     return 30 * 60 if schedule["catch_up"] else 60
 
 
@@ -53,11 +53,14 @@ def target(cfg, now):
     schedule = cfg["schedule"]
     after = max(
         cfg["armed"], cfg.get("last_slot", 0), cfg.get("skipped_slot", 0),
-        earliest(cfg, now) - _grace_seconds(schedule),
+        earliest(cfg, now) - grace_seconds(schedule),
     )
     return upcoming(schedule, after)[0]
 
 
+def slot_end(cfg):
+    return cfg["slot"] + grace_seconds(cfg["schedule"])
+
+
 def in_slot(cfg, now):
-    slot = cfg["slot"]
-    return slot <= now < slot + _grace_seconds(cfg["schedule"])
+    return cfg["slot"] <= now < slot_end(cfg)

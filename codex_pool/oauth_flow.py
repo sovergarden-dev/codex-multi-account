@@ -6,7 +6,6 @@ import base64
 import errno
 import hashlib
 import hmac
-import html
 import json
 import logging
 import os
@@ -20,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 from hermes_constants import get_hermes_home
@@ -85,8 +84,11 @@ class OAuthLoginSession:
     error: str = ""
     user_code: str = ""
     verification_url: str = ""
-    authorize_url: str = ""
+    authorize_url: str = field(default="", repr=False)
     callback_error: dict[str, Any] | None = None
+    browser_state: str = field(default="", repr=False)
+    callback_code: str = field(default="", repr=False)
+    callback_ready: threading.Event = field(default_factory=threading.Event, repr=False)
     account_id: str = ""
     account_label: str = ""
     account_email: str = ""
@@ -114,7 +116,8 @@ class OAuthLoginSession:
             "error": self.error or None,
             "user_code": self.user_code or None,
             "verification_url": self.verification_url or None,
-            "authorize_url": self.authorize_url or None,
+            "authorize_url": (self.authorize_url or None) if self.status == "pending" else None,
+            "manual_callback": self.flow == "browser" and self.status == "pending" and not self.callback_ready.is_set(),
             "port_busy_fallback": False,
             "callback_error": self.callback_error,
             "account": {
@@ -316,26 +319,23 @@ class _CallbackServer(HTTPServer):
     allow_reuse_port = False
 
 
-def _bind_loopback_server(callback_box: dict[str, Any], callback_event: threading.Event) -> HTTPServer:
+def _bind_loopback_server(accept: Callable[[str], str]) -> HTTPServer:
     class _CallbackHandler(BaseHTTPRequestHandler):
+        # A speculative browser connection must not block a callback pasted from another machine.
+        timeout = 1.0
+
         def log_message(self, format: str, *args: Any) -> None:
             return
 
         def do_GET(self) -> None:
-            parsed = urlparse(self.path)
-            if parsed.path != CODEX_LOOPBACK_PATH:
+            if self.path.partition("?")[0] != CODEX_LOOPBACK_PATH:
                 self.send_response(404)
                 self.end_headers()
                 return
-            params = {k: v[0] for k, v in parse_qs(parsed.query).items() if v}
-            callback_box.update(params)
-            ok = "code" in params and "error" not in params
+            outcome = accept(f"http://{self.headers.get('Host', '')}{self.path}")
+            ok = outcome == "accepted"
             title = "Sign-in received" if ok else "Sign-in not completed"
-            detail = (
-                "You can close this tab and return to Hermes."
-                if ok
-                else html.escape(params.get("error_description") or params.get("error") or "Authorization was cancelled.")
-            )
+            detail = "Return to Hermes to check the result." if ok else "Check the sign-in window in Hermes."
             body = (
                 "<!doctype html><html><head><meta charset='utf-8'>"
                 f"<title>{title}</title>"
@@ -346,9 +346,13 @@ def _bind_loopback_server(callback_box: dict[str, Any], callback_event: threadin
             self.send_response(200 if ok else 400)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
-            self.wfile.write(body)
-            callback_event.set()
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass
 
     server = _CallbackServer((CODEX_LOOPBACK_HOST, CODEX_LOOPBACK_PORT), _CallbackHandler)
     server.timeout = 0.5
@@ -408,6 +412,50 @@ class OAuthSessionManager:
             home = get_hermes_home()
             return [s.to_public_dict() for s in self._sessions.values() if s.home == home and s.status == "pending"]
 
+    def submit_browser_callback(self, session_id: str, callback_url: str) -> str:
+        """Let the listener and a manual submission compete for the same pending PKCE exchange."""
+        with self._lock:
+            session = self._sessions.get((get_hermes_home(), session_id))
+            if session is None or session.flow != "browser":
+                return "session_missing"
+            if (session.status != "pending" or session.cancel_event.is_set() or session.callback_ready.is_set()
+                    or time.time() >= session.expires_at or not session.browser_state):
+                return "session_closed"
+            url = callback_url.strip()
+            if len(url) > 8192 or not url.isascii() or "#" in url or any(ord(ch) <= 32 or ord(ch) == 127 for ch in url):
+                return "invalid_callback"
+            hosts = (
+                f"localhost:{CODEX_LOOPBACK_PORT}",
+                f"{CODEX_LOOPBACK_HOST}:{CODEX_LOOPBACK_PORT}",
+                f"[::1]:{CODEX_LOOPBACK_PORT}",
+            )
+            if any(url.lower().startswith(f"{host}/") for host in hosts):
+                url = f"http://{url}"
+            try:
+                parsed = urlsplit(url)
+                params = parse_qs(parsed.query, keep_blank_values=True, errors="strict", max_num_fields=32)
+            except ValueError:
+                return "invalid_callback"
+            if parsed.scheme != "http" or parsed.netloc.lower() not in hosts or parsed.path != CODEX_LOOPBACK_PATH:
+                return "invalid_callback"
+            states = params.get("state", [])
+            if len(states) != 1 or not states[0].isascii() or not hmac.compare_digest(states[0], session.browser_state):
+                return "callback_mismatch"
+            codes = params.get("code", [])
+            if "error" in params:
+                if codes or len(params["error"]) != 1 or not params["error"][0]:
+                    return "invalid_callback"
+                outcome = "declined"
+            else:
+                if len(codes) != 1 or not codes[0].isascii() or not codes[0].isprintable() or " " in codes[0] or not codes[0]:
+                    return "invalid_callback"
+                session.callback_code = codes[0]
+                outcome = "accepted"
+            session.authorize_url = ""
+            session.browser_state = ""
+            session.callback_ready.set()
+            return outcome
+
     def cancel_session(self, session_id: str) -> bool:
         with self._lock:
             sess = self._sessions.get((get_hermes_home(), session_id))
@@ -418,6 +466,7 @@ class OAuthSessionManager:
                 return False
             sess.cancel_event.set()
             sess.status = "cancelled"
+            sess.authorize_url = sess.browser_state = sess.callback_code = ""
             sess.message = "Sign-in cancelled."
             sess.updated_at = time.time()
             sess.done_event.set()
@@ -461,21 +510,18 @@ class OAuthSessionManager:
             with self._lock:
                 self._prune_unlocked()
                 self._sessions[(session.home, session.session_id)] = session
-
-        if requested_flow == "browser":
-            callback_box: dict[str, Any] = {}
-            callback_event = threading.Event()
-            try:
-                server = _bind_loopback_server(callback_box, callback_event)
-            except OSError as exc:
-                details, message = _callback_failure(exc)
-                with self._lock:
-                    if session.cancel_event.is_set():
-                        return {"ok": False, "error": "Sign-in cancelled."}
-                    session.callback_error = details
-                    self._mark_error(session, message)
-                    return {"ok": False, "error": message, "data": session.to_public_dict()}
-            return self._launch_browser_session(session, server, callback_box, callback_event, on_complete)
+            if requested_flow == "browser":
+                try:
+                    server = _bind_loopback_server(lambda url: self.submit_browser_callback(session.session_id, url))
+                except OSError as exc:
+                    details, message = _callback_failure(exc)
+                    with self._lock:
+                        if session.cancel_event.is_set():
+                            return {"ok": False, "error": "Sign-in cancelled."}
+                        session.callback_error = details
+                        self._mark_error(session, message)
+                        return {"ok": False, "error": message, "data": session.to_public_dict()}
+                return self._launch_browser_session(session, server, on_complete)
         return self._launch_device_session(session, on_complete)
 
     def _launch_worker(self, session, name, target, *args):
@@ -519,7 +565,7 @@ class OAuthSessionManager:
             session, "device", self._poll_device_worker, device_info["device_auth_id"], device_info["interval"], on_complete,
         )
 
-    def _launch_browser_session(self, session, server, callback_box, callback_event, on_complete):
+    def _launch_browser_session(self, session, server, on_complete):
         verifier, challenge = _pkce_pair()
         oauth_state = secrets.token_urlsafe(32)
         redirect_uri = f"http://localhost:{CODEX_LOOPBACK_PORT}{CODEX_LOOPBACK_PATH}"
@@ -536,11 +582,11 @@ class OAuthSessionManager:
         with self._lock:
             session.message = "Complete sign-in in your browser (tip: open the link in an Incognito window for a second account)."
             session.authorize_url = authorize_url
+            session.browser_state = oauth_state
             session.loopback_server = server
             session.expires_at = time.time() + BROWSER_TIMEOUT_SECONDS
         return self._launch_worker(
-            session, "pkce", self._serve_browser_worker, server, callback_box, callback_event,
-            redirect_uri, verifier, oauth_state, on_complete,
+            session, "pkce", self._serve_browser_worker, server, redirect_uri, verifier, on_complete,
         )
 
     def _finalize_tokens(
@@ -553,7 +599,8 @@ class OAuthSessionManager:
         with session.commit_lock:
             if session.status != "pending" or session.cancel_event.is_set():
                 return
-            if session.home != get_hermes_home() or time.time() >= session.expires_at:
+            browser_accepted = session.flow == "browser" and session.callback_ready.is_set()
+            if session.home != get_hermes_home() or (not browser_accepted and time.time() >= session.expires_at):
                 self._mark_error(session, "Sign-in expired or the active profile changed.")
                 return
             committed = commit_oauth_tokens(
@@ -649,37 +696,43 @@ class OAuthSessionManager:
         self,
         session: OAuthLoginSession,
         server: HTTPServer,
-        callback_box: dict[str, Any],
-        callback_event: threading.Event,
         redirect_uri: str,
         code_verifier: str,
-        expected_state: str,
         on_complete: Callable[[dict[str, Any]], None] | None,
     ) -> None:
+        server_closed = False
+
+        def close_server() -> None:
+            nonlocal server_closed
+            if server_closed:
+                return
+            server_closed = True
+            with self._lock:
+                if session.loopback_server is server:
+                    session.loopback_server = None
+            try:
+                server.server_close()
+            except Exception:
+                pass
+
         try:
-            while not session.cancel_event.is_set() and not callback_event.is_set() and time.time() < session.expires_at:
-                server.handle_request()
-            if session.cancel_event.is_set():
-                return
-            if not callback_event.is_set():
-                with self._lock:
-                    if session.status == "pending":
-                        session.status = "expired"
-                        session.message = "Browser sign-in timed out after 5 minutes."
-                        session.updated_at = time.time()
-                        session.done_event.set()
-                return
-            if callback_box.get("error"):
-                detail = callback_box.get("error_description") or callback_box["error"]
-                self._mark_error(session, f"OpenAI authorization declined: {detail}")
-                return
-            received_state = str(callback_box.get("state") or "")
-            if not hmac.compare_digest(received_state, expected_state):
-                self._mark_error(session, "OAuth callback state mismatch. Please start a fresh sign-in.")
-                return
-            code = str(callback_box.get("code") or "").strip()
+            try:
+                while not session.cancel_event.is_set() and not session.callback_ready.is_set() and time.time() < session.expires_at:
+                    server.handle_request()
+            finally:
+                close_server()
+            with self._lock:
+                if session.cancel_event.is_set():
+                    return
+                if not session.callback_ready.is_set():
+                    session.status = "expired"
+                    session.message = "Browser sign-in timed out after 5 minutes."
+                    session.updated_at = time.time()
+                    session.done_event.set()
+                    return
+                code, session.callback_code = session.callback_code, ""
             if not code:
-                self._mark_error(session, "OAuth callback did not include an authorization code.")
+                self._mark_error(session, "OpenAI authorization was declined.")
                 return
             with httpx.Client(timeout=15.0) as client:
                 exchanged = _exchange_code_for_tokens(
@@ -697,15 +750,18 @@ class OAuthSessionManager:
                 exchanged["data"]["refresh_token"],
                 on_complete,
             )
+        except OSError as exc:
+            if session.cancel_event.is_set():
+                return
+            logger.warning("Browser sign-in failed (%s)", type(exc).__name__)
+            self._mark_error(session, "Browser sign-in failed. Start a new sign-in and try again.")
         except Exception as exc:
-            self._mark_error(session, f"Browser sign-in failed: {exc}")
+            logger.warning("Browser sign-in failed (%s)", type(exc).__name__)
+            self._mark_error(session, "Browser sign-in failed. Start a new sign-in and try again.")
         finally:
             with self._lock:
-                session.loopback_server = None
-            try:
-                server.server_close()
-            except Exception:
-                pass
+                session.authorize_url = session.browser_state = session.callback_code = ""
+            close_server()
 
     def _mark_error(self, session: OAuthLoginSession, error_msg: str) -> None:
         with self._lock:

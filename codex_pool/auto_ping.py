@@ -25,11 +25,12 @@ from hermes_constants import get_hermes_home
 from . import CODEX_DEFAULT_BASE_URL, CODEX_PROVIDER_ID, SHARED_RUNTIME, service
 from . import ping_schedule
 from .ping_schedule import WINDOW
-from .availability import account_status, inspect_quota, locked_pool, timestamp
+from .availability import account_status, inspect_quota, locked_pool, timestamp, try_profile_lock
 from .jwt_meta import codex_headers_for_token, extract_account_identity
 
 AUTO_PREFERENCES = ("gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna")
 SAMPLE = 60
+SAMPLE_GAP = 30
 RETRY = 15 * 60
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 logger = logging.getLogger(__name__)
@@ -53,6 +54,8 @@ def read_configs(raw):
         if cfg["mode"] == "schedule" and not ping_schedule.valid(cfg.get("schedule")):
             continue
         if not all(isinstance(cfg.get(k), str) and cfg[k] for k in ("owner", "revision")):
+            continue
+        if "generation" in cfg and not (isinstance(cfg["generation"], str) and cfg["generation"]):
             continue
         model = cfg.get("model", "")
         if not isinstance(model, str) or model.lower() == "auto":
@@ -85,12 +88,12 @@ def prune(entries, state):
     return changed
 
 
-def rearm(cfg):
+def rearm(cfg, *, now=None):
     if cfg is None:
         return
     for key in ("sample", "deadline", "requests", "next", "reason", "verify", "slot"):
         cfg.pop(key, None)
-    cfg.update(revision=uuid.uuid4().hex, armed=time.time())
+    cfg.update(generation=uuid.uuid4().hex, armed=time.time() if now is None else now)
     if cfg["mode"] == "schedule":
         _queue_slot(cfg, cfg["armed"])
     elif cfg["mode"] == "reset":
@@ -124,15 +127,42 @@ def pool_info(state, *, exclude=None):
     return {"paused": state["pings_paused"], "configured": len(configs), "daily_max": maximum}
 
 
-def preview(key, schedule):
+def _draft(current, mode, model, automatic, schedule, now):
+    if (
+        current.get("mode", "off") == mode and current.get("model", "") == model
+        and current.get("auto_selected", False) is automatic and current.get("schedule") == schedule
+    ):
+        return current
+    cfg = current.copy()
+    if cfg.get("schedule") != schedule:
+        cfg.pop("skipped_slot", None)
+        # Older versions used last_slot for slots skipped during preflight.
+        if cfg.get("last_slot", 0) > cfg.get("last", 0):
+            cfg.pop("last_slot", None)
+    cfg.update(mode=mode, model=model, auto_selected=automatic, consent=mode != "off")
+    if schedule:
+        cfg["schedule"] = schedule
+    else:
+        cfg.pop("schedule", None)
+    rearm(cfg, now=now)
+    cfg["revision"] = cfg["generation"]
+    return cfg
+
+
+def preview(key, schedule, *, model=None, expected_model=None):
     if not ping_schedule.valid(schedule):
         return {"ok": False, "error": "schedule"}
     state = service.load_plugin_state()
     maximum = pool_info(state, exclude=key)["daily_max"]
     now = time.time()
-    cfg = state["auto_ping"].get(key, {})
-    if cfg.get("schedule") != schedule:
-        cfg = {"armed": now, "schedule": schedule, "last": cfg.get("last", 0)}
+    current = state["auto_ping"].get(key, {})
+    automatic = current.get("auto_selected", False) if model is None else model == "auto"
+    resolved = current.get("model", "") if model is None else model
+    if model == "auto":
+        if not expected_model or not _MODEL.fullmatch(expected_model):
+            return {"ok": False, "error": "catalog"}
+        resolved = expected_model
+    cfg = _draft(current, "schedule", resolved, automatic, schedule, now)
     times = ping_schedule.upcoming(schedule, now)
     slot = ping_schedule.target(cfg, now)
     earliest = ping_schedule.earliest(cfg, max(now, slot))
@@ -147,6 +177,7 @@ def preview(key, schedule):
         reason = "current"
     return {"ok": True, "data": {
         "times": times, "earliest": earliest, "reason": reason, "daily_max": maximum + schedule["count"],
+        "refresh_at": min(times[0], slot + ping_schedule.grace_seconds(schedule)),
     }}
 
 
@@ -187,6 +218,8 @@ def _blocked(entry, state, now, model=None):
     if model and model_cooldown_until(entry, model):
         return "restricted"
     status, _, _ = account_status(entry, set(), now, cached_q=state["quota_cache"].get(entry.id))
+    if status == "dead":
+        return "reconnect"
     if status == "exhausted" or state["runtime_until"].get(entry.id, 0) > now:
         return "cooldown"
     return None
@@ -262,33 +295,15 @@ def configure(key, *, mode, model="", expected_model=None, expected_revision=Non
             reason = _blocked(entry, state, time.time(), model)
             if reason:
                 return {"ok": False, "error": reason}
-        cfg = state["auto_ping"].get(key, {})
-        if (
-            cfg.get("mode", "off") == mode
-            and cfg.get("model", "") == model
-            and cfg.get("auto_selected", False) is automatic
-            and cfg.get("schedule") == schedule
-        ):
+        current = state["auto_ping"].get(key, {})
+        cfg = _draft(current, mode, model, automatic, schedule, time.time())
+        if cfg is current:
             if pruned:
                 service.save_plugin_state(state)
             return {"ok": True}
-
-        if expected_revision is not None and expected_revision != cfg.get("revision", ""):
+        if expected_revision is not None and expected_revision != current.get("revision", ""):
             return {"ok": False, "error": "ping_changed"}
-
-        if cfg.get("schedule") != schedule:
-            cfg.pop("skipped_slot", None)
-            # Older versions also used last_slot for slots skipped during preflight.
-            if cfg.get("last_slot", 0) > cfg.get("last", 0):
-                cfg.pop("last_slot", None)
-
-        # Persist the verified slug so a background tick cannot switch models after Save.
-        cfg.update(owner=expected, mode=mode, model=model, auto_selected=automatic, consent=mode != "off")
-        if schedule:
-            cfg["schedule"] = schedule
-        else:
-            cfg.pop("schedule", None)
-        rearm(cfg)
+        cfg["owner"] = expected
         state["auto_ping"][key] = cfg
         service.save_plugin_state(state)
     service.notify_state_updated("auto_ping")
@@ -361,7 +376,7 @@ def _observe(entry, cfg, quota, now):
         _wait(cfg, "active", deadline)
     elif "sample" not in cfg or fetched - cfg["sample"] > 3 * SAMPLE or entry.request_count != cfg.get("requests"):
         cfg.update(sample=fetched, deadline=deadline, requests=entry.request_count, reason="baseline", next=fetched + SAMPLE)
-    elif fetched - cfg["sample"] < 30 or deadline - cfg.get("deadline", deadline) < 30:
+    elif fetched - cfg["sample"] < SAMPLE_GAP or deadline - cfg.get("deadline", deadline) < SAMPLE_GAP:
         _wait(cfg, "active", min(deadline, now + RETRY))
     else:
         return True
@@ -371,7 +386,7 @@ def _observe(entry, cfg, quota, now):
 def _snapshot(key, revision):
     state = service.load_plugin_state()
     cfg = state["auto_ping"].get(key)
-    if state["pings_paused"] or not cfg or cfg["revision"] != revision or cfg["mode"] == "off":
+    if state["pings_paused"] or not cfg or cfg.get("generation", cfg["revision"]) != revision or cfg["mode"] == "off":
         return None
     pool = load_pool(CODEX_PROVIDER_ID)
     entry = _entry(pool, key)
@@ -433,11 +448,16 @@ def _check_window(entry, cfg, quota, now, token):
         return token, cfg["model"], entry.request_count, quota
     if scheduled:
         if cfg.get("sample"):
-            cfg["next"] = max(ping_schedule.earliest(cfg, cfg["slot"]), cfg["sample"] + 30)
-        elif cfg.get("reason") == "active" and now < cfg["next"] <= cfg["slot"] + 15:
-            cfg["next"] = max(cfg["slot"], cfg["next"] + 1)
-        else:
-            _queue_slot(cfg, now, skip=True)
+            check = max(ping_schedule.earliest(cfg, cfg["slot"]), cfg["sample"] + SAMPLE_GAP)
+            if check < ping_schedule.slot_end(cfg):
+                cfg["next"] = check
+                return
+        elif cfg.get("reason") == "active" and now < cfg["next"]:
+            check = max(cfg["slot"], cfg["next"])
+            if check + SAMPLE_GAP < ping_schedule.slot_end(cfg):
+                cfg["next"] = check
+                return
+        _queue_slot(cfg, now, skip=True)
 
 
 def _check(key, revision, running):
@@ -470,7 +490,8 @@ def _check(key, revision, running):
         if not fresh or fresh[3].runtime_api_key != token or _blocked(fresh[3], fresh[0], time.time(), cfg["model"]):
             return
         quota = fresh[0]["quota_cache"].get(key, {})
-        if quota.get("fetched_at", 0) < max(now - 15, cfg["armed"], cfg.get("sample", 0) + 30):
+        expired = (timestamp(quota.get("session_reset_at")) or 0) <= now
+        if expired or quota.get("fetched_at", 0) < max(now - 15, cfg["armed"], cfg.get("sample", 0) + SAMPLE_GAP):
             service.refresh_quotas(entry_id=key, force=True)
     with locked_pool():
         snap = _snapshot(key, revision)
@@ -551,25 +572,6 @@ def _dispatch(key, revision, token, model, requests, quota, running):
 
 
 @contextmanager
-def _leader():
-    with service._state_file_path().with_name("auto-ping.lock").open("a+b") as handle:
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            yield False
-            return
-        yield True
-
-
-@contextmanager
 def _worker_profile():
     # Gateway startup can register the worker before the first profile-bound turn.
     if not is_multiplex_active() or current_secret_scope() is not None:
@@ -587,11 +589,11 @@ def tick(running=lambda: True):
     state = service.load_plugin_state()
     if state["pings_paused"]:
         return
-    due = [(k, c["revision"]) for k, c in state["auto_ping"].items()
+    due = [(k, c.get("generation", c["revision"])) for k, c in state["auto_ping"].items()
            if c["mode"] != "off" and k not in state["parked_ids"] and c.get("next", 0) <= time.time()]
     if not due or not running():
         return
-    with _worker_profile(), _leader() as elected:
+    with _worker_profile(), try_profile_lock("auto-ping.lock") as elected:
         if not elected or borrowed_pool_root(CODEX_PROVIDER_ID) is not None:
             return
         for key, revision in due:

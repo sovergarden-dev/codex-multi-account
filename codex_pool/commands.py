@@ -10,6 +10,7 @@ from typing import Any
 
 from .oauth_flow import OAUTH_MANAGER
 from .service import (
+    StateUnavailable,
     _resolve_pool_target,
     activate_chat_model,
     balance_least_used,
@@ -73,7 +74,9 @@ def format_pool_status_text(overview: dict[str, Any]) -> str:
         email_part = f" <{acc['email']}>" if acc["email"] else ""
         seat_part = f" -> provider:{acc['virtual_provider_id']}" if acc["virtual_provider_id"] else ""
         status_label = acc["status"].upper()
-        if acc["status"] == "ok" and acc.get("model_blocked"):
+        if acc.get("status_detail") == "quota_401":
+            status_label = "HTTP 401 (sign in again)"
+        elif acc["status"] == "ok" and acc.get("model_blocked"):
             status_label = f"RESTRICTED ({summary['model']})"
         elif q.get("uncertain") and acc["status"] == "ok":
             status_label = "QUOTA UNKNOWN"
@@ -144,9 +147,29 @@ def _parse_login_flags(rest: list[str]) -> tuple[str, str, str, str | None]:
     return flow, label, target_entry_id, None
 
 
+def _move_message(result, message):
+    if not result["ok"]:
+        return f"Error: {result['error']}"
+    if result["data"].get("history_saved") is False:
+        return "Priority changed. Could not save the history entry."
+    return message.format(**result["data"])
+
+
 def execute_pool_command_tokens(tokens: list[str], *, interactive_cli: bool = False) -> str:
+    try:
+        return _execute(tokens, interactive_cli=interactive_cli)
+    except StateUnavailable as exc:
+        return f"Error: {exc}"
+
+
+def _execute(tokens: list[str], *, interactive_cli: bool) -> str:
     action = tokens[0].lower() if tokens else "status"
     rest = tokens[1:]
+    if action in {"refresh", "reset", "move"}:
+        if any(not arg.strip() or arg.strip().startswith("-") for arg in rest):
+            return f"Error: Invalid argument for {action}."
+        if len(rest) > (1 if action == "refresh" else 2):
+            return f"Error: Too many arguments for {action}."
 
     if action in {"status", "list", "ls"}:
         refresh = "--refresh" in rest or "-r" in rest
@@ -257,8 +280,8 @@ def execute_pool_command_tokens(tokens: list[str], *, interactive_cli: bool = Fa
         return "\n".join(lines)
 
     if action == "refresh":
-        target = next((t for t in rest if not t.startswith("-")), None)
-        if target:
+        if rest:
+            target = rest[0]
             _pool, _idx, entry, err = _resolve_pool_target(target)
             if entry is None:
                 return f"Error: {err}"
@@ -269,27 +292,25 @@ def execute_pool_command_tokens(tokens: list[str], *, interactive_cli: bool = Fa
 
     if action == "balance":
         res = balance_least_used(refresh_if_stale=True)
-        return res["data"]["message"] if res["ok"] else f"Error: {res['error']}"
+        return _move_message(res, "{message}")
 
     if action in {"use", "promote"}:
         if not rest:
             return "Usage: /codex-pool use <id|label|#>"
         res = promote_account(rest[0], 0)
-        return f"Promoted '{res['data']['label']}' to priority #1." if res["ok"] else f"Error: {res['error']}"
+        return _move_message(res, "Promoted '{label}' to priority #1.")
 
     if action == "move":
         if len(rest) < 2:
             return "Usage: /codex-pool move <id|label|#> <slot_number>"
         try:
-            slot_num = max(1, int(rest[1]))
+            slot_num = int(rest[1]) if rest[1].isdecimal() else 0
         except ValueError:
-            return "Error: <slot_number> must be an integer >= 1."
+            slot_num = 0
+        if slot_num < 1:
+            return "Error: <slot_number> must be a positive integer."
         res = promote_account(rest[0], slot_num - 1, origin="move")
-        return (
-            f"Moved '{res['data']['label']}' to slot #{res['data']['priority'] + 1}."
-            if res["ok"]
-            else f"Error: {res['error']}"
-        )
+        return _move_message(res, "Moved '{label}' to slot #" + str(slot_num) + ".")
 
     if action == "activate":
         prov_arg = rest[0] if rest else "openai-codex"
@@ -380,7 +401,7 @@ def handle_slash_command(raw_args: str = "", **_kwargs: Any) -> str:
             for tok in shlex.split(raw_args or "", posix=False)
         ]
     except ValueError:
-        tokens = (raw_args or "").split()
+        return "Error: Unmatched quotes in command."
     return execute_pool_command_tokens(tokens, interactive_cli=False)
 
 

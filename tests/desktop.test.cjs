@@ -13,17 +13,17 @@ for (const key of ['HOME', 'USERPROFILE', 'TMPDIR', 'TEMP', 'TMP', 'HERMES_HOME'
 after(() => fs.rmSync(home, { recursive: true, force: true }))
 
 const { JSDOM } = require('jsdom')
-const React = require('react')
-const { createElement: h, act } = React
-const { createRoot } = require('react-dom/client')
-const { QueryClient, QueryClientProvider, useQuery, useQueryClient, useMutation } = require('@tanstack/react-query')
-
 const dom = new JSDOM('<main></main>')
 global.window = dom.window
 global.document = window.document
 global.Event = window.Event
 global.IS_REACT_ACT_ENVIRONMENT = true
 after(() => dom.window.close())
+
+const React = require('react')
+const { createElement: h, act } = React
+const { createRoot } = require('react-dom/client')
+const { QueryClient, QueryClientProvider, useQuery, useQueryClient, useMutation } = require('@tanstack/react-query')
 
 function fixture() {
   const accounts = ['alice', 'bob'].map((label, i) => ({
@@ -35,11 +35,11 @@ function fixture() {
     summary: { healthy: 2, eligible: 2, total: 2, next_slot: 1, model: 'model-a' },
     chat_model: { provider: 'openai-codex', model: 'model-a', using_any_codex: true, using_codex_pool: true,
       recommended_model: 'model-a', available_models: ['model-a', 'model-b'] },
-    diagnostics: { backend_version: version, protocol: 7 }
+    diagnostics: { backend_version: version, protocol: 8 }
   }
 }
 
-async function mount(t, state = fixture(), respond = () => state) {
+async function mount(t, state = fixture(), respond = () => state, opts = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity }, mutations: { gcTime: Infinity } } })
   client.setQueryData(['plugin', 'codex-multi-account', 'state', 'default'], state)
   const calls = []
@@ -70,7 +70,7 @@ async function mount(t, state = fixture(), respond = () => state) {
   }
   const box = ({ children }) => h('div', null, children)
   const sdk = {
-    Badge: box, Button: ({ onClick, disabled, children }) => h('button', { onClick, disabled }, children),
+    Badge: ({ variant, children }) => h('span', { 'data-badge': variant || 'default' }, children), Button: ({ onClick, disabled, children }) => h('button', { onClick, disabled }, children),
     ConfirmDialog: ({ open, onConfirm, confirmLabel, description }) => {
       const [error, setError] = React.useState('')
       const confirm = async () => {
@@ -82,8 +82,8 @@ async function mount(t, state = fixture(), respond = () => state) {
       }
       return open ? h('div', null, description, error, h('button', { onClick: confirm }, confirmLabel)) : null
     },
-    CopyButton: box, Dialog: ({ open, children }) => open ? h('div', null, children) : null,
-    DialogContent: box, DialogDescription: box, DialogFooter: box, DialogHeader: box, DialogTitle: box,
+    CopyButton: ({ label, disabled }) => h('button', { type: 'button', disabled }, label), Dialog: ({ open, children }) => open ? h('div', null, children) : null,
+    DialogContent: ({ className, children }) => h('div', { 'data-dialog-content': true, className }, children), DialogDescription: box, DialogFooter: box, DialogHeader: box, DialogTitle: box,
     EmptyState: box, ErrorState: ({ title }) => h('div', null, title), Input: box, ListRow: box, Loader: box,
     MODEL_MENU_ROW_AREA: 'model-menu', PALETTE_AREA: 'palette', STATUSBAR_AREAS: { right: 'right' },
     Select: ({ value, onValueChange }) => {
@@ -91,11 +91,13 @@ async function mount(t, state = fixture(), respond = () => state) {
         : value.startsWith('model-') ? ['model-a', 'model-b'] : ['openai-codex', 'codex-bob']
       return h('div', null, ...choices.map(item => h('button', { key: item, onClick: () => onValueChange(item) }, item)))
     },
-    SelectContent: box, SelectItem: box, SelectTrigger: box, SelectValue: box, Separator: box, StatusDot: box,
+    SelectContent: box, SelectItem: box, SelectTrigger: box, SelectValue: box, Separator: box, StatusDot: ({ tone }) => h('span', { 'data-status-dot': tone }),
     Textarea: box, Tip: ({ label, children }) => h('div', { 'data-tip': label }, children), ToggleRow: box, cn: (...args) => args.filter(Boolean).join(' '),
     host: { state: { profile: { get: () => 'default' }, model: { get: () => 'model-a' } }, notify: message => notices.push(message), notifyError: message => notices.push(message) },
-    icons: {}, isSubmitEnter: () => false, pluginSettingsHref: s => s, relativeTime: () => 'now',
-    queryClient: client, useI18n: () => ({ locale: state.settings.ui_language }), useQuery, useQueryClient,
+    icons: {},
+    isSubmitEnter: e => e.key === 'Enter' && !Boolean(e.nativeEvent?.isComposing || e.isComposing) && e.nativeEvent?.keyCode !== 229 && e.keyCode !== 229,
+    pluginSettingsHref: s => s, relativeTime: () => 'now',
+    queryClient: client, useI18n: () => ({ locale: opts.appLocale ?? state.settings.ui_language }), useQuery, useQueryClient,
     useMutation, useValue: source => source.get()
   }
   const entry = fs.readFileSync(path.join(__dirname, '..', 'desktop', 'plugin.js'), 'utf8')
@@ -215,7 +217,7 @@ test('browser failures offer retry or an explicit device code without polling a 
   assert.equal(polls.size, 1)
 })
 
-test('a browser retry opens only the new authorization page after the callback becomes available', async t => {
+test('a browser retry only opens the new link on an explicit click', async t => {
   const url = 'https://example.invalid/authorize'
   const responses = [
     { status: 'error', session_id: 'first', flow: 'browser', callback_error: { reason: 'unavailable', port: 1455, code: 99 } },
@@ -229,15 +231,58 @@ test('a browser retry opens only the new authorization page after the callback b
   assert.deepEqual(opened, [])
   await click('Retry')
   assert.deepEqual(calls.map(c => c.body.flow), ['browser', 'browser'])
+  assert.deepEqual(opened, [])
+  await click('Open Authorization Link')
   assert.deepEqual(opened, [url])
   assert.equal(polls.size, 1)
   assert.doesNotMatch(text(), /Use Device Code|OS error 99/)
 })
 
+test('remote sign-in accepts a pasted callback without opening the browser or printing the URL', async t => {
+  const started = { status: 'pending', session_id: 'remote', flow: 'browser', authorize_url: 'https://example.invalid/authorize', manual_callback: true }
+  let attempts = 0
+  const { click, text, calls, polls, opened } = await mount(t, fixture(), url => {
+    if (url === '/oauth/start') return started
+    if (url === '/oauth/remote/callback') {
+      if (++attempts === 1) throw new Error('400 callback_mismatch simulated-code')
+      return { accepted: true }
+    }
+    return { ...started, status: 'approved' }
+  })
+  await click('+ Add ChatGPT Account')
+  await click('browser')
+  await click('Start Sign-In')
+  assert.deepEqual(opened, [])
+  const input = document.querySelector('input[name="callback-url"]')
+  assert.equal(input.type, 'password')
+  const value = 'http://localhost:1455/auth/callback?state=example&code=simulated-code'
+  await act(async () => {
+    input.value = value
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await click('Confirm')
+  assert.equal(calls.at(-1).url, '/oauth/remote/callback')
+  assert.equal(calls.at(-1).method, 'POST')
+  assert.equal(calls.at(-1).body.callback_url, value)
+  assert.doesNotMatch(text(), /simulated-code/)
+  assert.match(text(), /this sign-in/)
+  await click('Confirm')
+  assert.equal(attempts, 2)
+  assert.equal(input.value, '')
+  assert.equal(document.querySelector('input[name="callback-url"]'), null)
+  assert.match(text(), /Checking the sign-in/)
+  assert.equal([...document.querySelectorAll('button')].some(b => b.textContent === 'Open Authorization Link'), false)
+  await act(async () => { for (const poll of [...polls]) await poll() })
+  assert.equal(document.querySelector('input[name="callback-url"]'), null)
+  assert.deepEqual(opened, [])
+})
+
 test('pinning only submits an eligible model and the chosen seat', async t => {
   const data = fixture()
   data.accounts[1].model_cooldowns = [{ model: 'model-a', kind: 'entitlement', until: Date.now() / 1000 + 3600 }]
-  const { click, calls, text } = await mount(t, data)
+  const { click, calls, text } = await mount(t, data, () => ({
+    ...data, snapshot_us: 2, activate_result: { provider: 'codex-bob', model: 'model-b' }
+  }))
   await click('codex-bob')
   assert.match(text(), /No eligible account/)
   await click('Apply')
@@ -250,10 +295,40 @@ test('pinning only submits an eligible model and the chosen seat', async t => {
   assert.equal(calls[0].body.model, 'model-b')
 })
 
+test('a rejected quota check offers sign-in and an early recheck on the affected account', async t => {
+  const data = fixture()
+  data.settings.ui_language = 'vi'
+  data.accounts[0].status = 'dead'
+  data.accounts[0].status_detail = 'quota_401'
+  data.accounts[0].quota.last_error = 'Quota check returned HTTP 401. Sign in again.'
+  data.summary.next_slot = 2
+  data.summary.eligible = 1
+  data.summary.dead = 1
+  const { text, click, calls } = await mount(t, data, url =>
+    url === '/oauth/start' ? { status: 'pending', session_id: 'reauth-1', flow: 'device_code', user_code: 'code-1' } : data
+  )
+  assert.match(text(), /HTTP 401.*đăng nhập lại/)
+  assert.match(text(), /30 phút/)
+  assert.match(text(), /từ lượt chat kế tiếp.*Messaging Gateway/)
+  assert.match(text(), /Desktop.*TUI/)
+  assert.doesNotMatch(text(), /Quota check returned/)
+  const destructiveBadges = [...document.querySelectorAll('[data-badge="destructive"]')].map(el => el.textContent)
+  assert.equal(destructiveBadges.includes('1 cần đăng nhập lại'), true)
+  await click('Kiểm tra hạn mức')
+  const checks = calls.filter(call => call.url === '/refresh-quota')
+  assert.deepEqual(checks.map(call => call.body), [{ entry_id: 'alice', force: true }])
+  await click('Đăng nhập lại')
+  assert.match(text(), /đúng tài khoản ChatGPT/)
+  assert.doesNotMatch(text(), /nick ChatGPT thứ 2/)
+  await click('Bắt đầu đăng nhập lại')
+  const startCall = calls.find(call => call.url === '/oauth/start')
+  assert.equal(startCall?.body?.target_entry_id, 'alice')
+})
+
 test('Vietnamese diagnostics flag an old backend and show model-specific availability', async t => {
   const data = fixture()
   data.settings.ui_language = 'vi'
-  data.diagnostics.protocol = 6
+  data.diagnostics.protocol = 7
   data.accounts[1].quota.last_error = 'Invalid quota record'
   data.accounts[0].model_blocked = true
   data.accounts[0].model_cooldowns = [{ model: 'model-a', until: Date.now() / 1000 + 3600, kind: 'window' }]
@@ -367,6 +442,35 @@ for (const [locale, label, card] of [['vi', 'Đã tắt', 'Đã tắt · giữ v
   })
 }
 
+test('an outdated switch refreshes before requesting the new confirmation', async t => {
+  const current = fixture()
+  current.accounts[0].status = 'parked'
+  current.summary.eligible = 1
+  let requests = 0
+  const { calls, click, text } = await mount(t, fixture(), url => {
+    if (url.endsWith('/park') && ++requests === 1) throw new Error('409 park_changed')
+    return current
+  })
+  await act(async () => document.querySelectorAll('[role=switch]')[1].click())
+  await waitForUi(() => text().includes('last account ready'))
+  assert.match(text(), /last account ready/)
+  assert.equal(requests, 1)
+  await click('Turn off')
+  assert.deepEqual(Array.from(calls.at(-1).body.confirmations), ['last'])
+})
+
+test('the arrow includes the visible order and reloads after a conflict', async t => {
+  const { calls, notices } = await mount(t, fixture(), url => {
+    if (url.endsWith('/promote')) throw new Error('409 order_changed')
+    return fixture()
+  })
+  await act(async () => document.querySelector('[data-tip="Move down to #2"] button').click())
+  assert.deepEqual(Array.from(calls[0].body.expected_order), ['alice', 'bob'])
+  assert.equal(calls[0].body.priority, 1)
+  assert.equal(calls.at(-1).url, '/state')
+  assert.match(notices[0], /order changed/)
+})
+
 test('turning off the last ready account asks once and uses its ID', async t => {
   const data = fixture()
   data.accounts[1].status = 'parked'
@@ -379,6 +483,7 @@ test('turning off the last ready account asks once and uses its ID', async t => 
   assert.equal(calls.filter(c => c.method === 'POST').length, 0)
   await click('Turn off')
   assert.deepEqual(calls.filter(c => c.method === 'POST').map(c => c.url), ['/accounts/alice/park'])
+  assert.deepEqual(Array.from(calls.find(c => c.method === 'POST').body.confirmations), ['last'])
 })
 
 async function waitForUi(condition) {
@@ -468,6 +573,91 @@ async function selectPing(name, value) {
   })
 }
 
+for (const [lang, retry, failed, invalid] of [
+  ['en', 'Retry', 'Could not load the schedule preview', 'Check the time and time zone'],
+  ['vi', 'Thử lại', 'Chưa tải được lịch xem trước', 'Kiểm tra lại giờ và múi giờ']
+]) {
+  test('schedule preview distinguishes invalid input from a temporary error in ' + lang, async t => {
+    const data = fixture()
+    data.settings.ui_language = lang
+    let error = 503
+    const { calls, click, text } = await mount(t, data, url => {
+      if (url.endsWith('/ping-models')) return { models: ['a', 'b'], suggested_model: 'a' }
+      if (url === '/ping-preview') {
+        if (error) throw new Error(String(error))
+        return { times: [Date.now() / 1000 + 500], daily_max: 3 }
+      }
+      return data
+    })
+    await act(async () => document.querySelector('button[aria-label^="Auto-ping"]').click())
+    await selectPing('ping-mode', 'schedule')
+    assert.ok(text().includes(failed))
+    assert.ok(!text().includes(invalid))
+    const first = calls.find(c => c.url === '/ping-preview').body
+    assert.equal(first.expected_model, 'a')
+    error = 0
+    await click(retry)
+    assert.deepEqual(calls.at(-1).body, first)
+    assert.ok(document.querySelector('[data-schedule-preview]'))
+    error = 422
+    await selectPing('ping-model', 'b')
+    assert.ok(text().includes(invalid))
+    assert.ok(!text().includes(failed))
+    assert.equal(calls.at(-1).body.model, 'b')
+    assert.equal(document.querySelector('[name=ping-model]').value, 'b')
+  })
+}
+
+test('reload keeps the edited schedule and displays the newer model for comparison', async t => {
+  const data = fixture()
+  data.accounts[0].auto_ping = { mode: 'reset', model: 'small', revision: 'A' }
+  const latest = structuredClone(data)
+  latest.accounts[0].auto_ping = { mode: 'reset', model: 'large', revision: 'B' }
+  const { client, calls, click, text } = await mount(t, data, url => {
+    if (url.endsWith('/ping-models')) return { models: ['small', 'other', 'large'], suggested_model: 'small' }
+    if (url === '/ping-preview') return { times: [Date.now() / 1000 + 500], daily_max: 3 }
+    return latest
+  })
+  await act(async () => document.querySelector('button[aria-label^="Auto-ping"]').click())
+  await selectPing('ping-mode', 'schedule')
+  await selectPing('ping-model', 'other')
+  await act(async () => client.invalidateQueries())
+  await waitForUi(() => text().includes('Reload settings'))
+  await click('Reload settings')
+  assert.match(text(), /Saved settings.*large.*Your draft/)
+  assert.equal(document.querySelector('[name=ping-mode]').value, 'schedule')
+  assert.equal(document.querySelector('[name=ping-model]').value, 'other')
+  assert.equal(calls.filter(c => c.url.endsWith('/auto-ping')).length, 0)
+  await click('Save')
+  const saved = calls.find(c => c.url.endsWith('/auto-ping')).body
+  assert.equal(saved.expected_revision, 'B')
+  assert.equal(saved.model, 'other')
+  assert.equal(saved.schedule.start, '09:30')
+})
+
+test('visible schedule refreshes at the slot boundary without changing the draft', async t => {
+  const data = fixture()
+  let now = Date.now()
+  const slot = now / 1000 + 300
+  t.mock.method(Date, 'now', () => now)
+  Object.defineProperty(document, 'hidden', { configurable: true, value: false })
+  t.after(() => { delete document.hidden })
+  const { calls } = await mount(t, data, url => {
+    if (url.endsWith('/ping-models')) return { models: ['small'], suggested_model: 'small' }
+    if (url !== '/ping-preview') return data
+    const next = now < slot * 1000 ? slot : slot + 18000
+    return { times: [next], refresh_at: next, daily_max: 3 }
+  })
+  await act(async () => document.querySelector('button[aria-label^="Auto-ping"]').click())
+  await selectPing('ping-mode', 'schedule')
+  now += 310000
+  await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+  const previews = calls.filter(c => c.url === '/ping-preview')
+  assert.equal(previews.length, 2)
+  assert.deepEqual(previews[1].body, previews[0].body)
+  assert.equal(Date.parse(document.querySelector('[data-schedule-preview] time').dateTime), (slot + 18000) * 1000)
+})
+
 test('the schedule draft follows pool pause, resume and changes to other accounts', async t => {
   const data = fixture()
   data.accounts[0].auto_ping = { mode: 'off', revision: '' }
@@ -535,6 +725,42 @@ test('a revision conflict blocks resubmission until the latest settings are revi
   await click('Save')
   assert.equal(calls.filter(c => c.url.endsWith('/auto-ping')).length, 1)
 })
+
+test('returning to the window rechecks only an overdue snapshot and shows uncertainty', async t => {
+  const data = fixture()
+  data.summary.unknown = 2
+  data.next_check_at = Date.now() / 1000 - 2
+  const fresh = { ...data, next_check_at: Date.now() / 1000 + 120, summary: { ...data.summary, unknown: 0 } }
+  const { calls, text, client } = await mount(t, data, () => fresh)
+  assert.match(text(), /2 eligible with unverified quota/)
+  await act(async () => client.getQueryCache().onFocus())
+  await waitForUi(() => !text().includes('eligible with unverified quota'))
+  await act(async () => client.getQueryCache().onFocus())
+  assert.deepEqual(calls.map(c => c.url), ['/state'])
+})
+
+for (const [command, path, reason] of [
+  [null, '/refresh-quota', 'quota'], ['refresh-quotas', '/refresh-quota', 'quota'],
+  ['balance-pool', '/balance', 'balance'], ['use-for-main-chat', '/activate-model', 'activate_model']
+]) {
+  test('full reply covers the earlier event for ' + (command || 'Settings'), async t => {
+    const data = { ...fixture(), snapshot_us: 10 }
+    const next = { ...fixture(), snapshot_us: 30, quota_stale: false }
+    if (path === '/balance') next.balance_result = { changed: false }
+    else if (path === '/activate-model') next.activate_result = { model: 'model-a', provider: 'openai-codex' }
+    else next.refresh_result = { updated: 2 }
+    const pending = Promise.withResolvers()
+    const { widgets, calls, click, client } = await mount(t, data, url => url === '/state' ? next : pending.promise)
+    if (command) await act(async () => { void widgets[command].data.run() })
+    else await click('Refresh All Quotas')
+    await act(async () => {
+      widgets['plugin.codex-multi-account.updated']({ payload: { reason, observed_us: 20 } })
+      pending.resolve(next)
+    })
+    assert.deepEqual(calls.map(c => c.url), [path])
+    assert.equal(client.getQueryData(['plugin', 'codex-multi-account', 'state', 'default']).snapshot_us, 30)
+  })
+}
 
 for (const situation of ['complete', 'partial', 'lost', 'in-progress', 'newer event']) {
   test('background quota refresh with settings and chip · ' + situation, async t => {
@@ -688,3 +914,159 @@ for (const [locale, count] of [['vi', 1], ['en', 3], ['vi', 6]]) {
     assert.equal(calls.filter(c => c.url.endsWith('/auto-ping')).length, 0)
   })
 }
+
+test('dialog outer shells omit overflow-y-auto so nested dropdowns stay unclipped', async t => {
+  const data = fixture()
+  const { click } = await mount(t, data, url =>
+    url.endsWith('/ping-models') ? { models: ['small'], suggested_model: 'small' } : data
+  )
+  await click('+ Add ChatGPT Account')
+  const addClasses = document.querySelector('[data-dialog-content]').className.split(/\s+/)
+  assert.equal(addClasses.includes('overflow-y-auto'), false)
+  assert.equal(addClasses.includes('max-h-[90vh]'), true)
+  await click('Cancel')
+  await act(async () => document.querySelector('button[aria-label="Auto-ping · alice"]').click())
+  const pingClasses = document.querySelector('[data-dialog-content]').className.split(/\s+/)
+  assert.equal(pingClasses.includes('overflow-y-auto'), false)
+  assert.equal(pingClasses.includes('max-h-[90vh]'), true)
+})
+
+for (const [lang, flow, addBtn, startBtn, rawMsg, expected, generic] of [
+  ['vi', 'browser', '+ Thêm tài khoản ChatGPT', 'Bắt đầu đăng nhập', 'Browser sign-in timed out after 5 minutes.', /hết hạn sau 5 phút/, /Đăng nhập thất bại/],
+  ['en', 'device_code', '+ Add ChatGPT Account', 'Start Sign-In', 'Device verification code expired after 15 minutes.', /expired after 15 minutes/, /Sign-in failed/]
+]) {
+  test('expired ' + flow + ' sign-in shows localized timeout copy in ' + lang, async t => {
+    const data = fixture()
+    data.settings.ui_language = lang
+    const started = flow === 'browser'
+      ? { status: 'pending', session_id: 'exp-1', flow, authorize_url: 'https://example.invalid/authorize', manual_callback: true }
+      : { status: 'pending', session_id: 'exp-1', flow, user_code: 'CODE-1' }
+    const { click, polls, text } = await mount(t, data, url => {
+      if (url === '/oauth/start') return started
+      if (url === '/oauth/exp-1') return { ...started, status: 'expired', error: null, message: rawMsg }
+      return data
+    })
+    await click(addBtn)
+    await click(flow)
+    await click(startBtn)
+    await act(async () => { for (const poll of [...polls]) await poll() })
+    assert.match(text(), expected)
+    assert.doesNotMatch(text(), generic)
+  })
+}
+
+test('Settings action toasts follow Hermes app locale when ui_language is auto', async t => {
+  const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { language: 'en-US' } })
+  t.after(() => {
+    if (prevNav) Object.defineProperty(globalThis, 'navigator', prevNav)
+    else delete globalThis.navigator
+  })
+  const data = fixture()
+  data.settings.ui_language = 'auto'
+  const { click, notices } = await mount(t, data, url => {
+    if (url === '/refresh-quota') return { ...data, refresh_result: { updated: 2 } }
+    if (url === '/balance') return { ...data, balance_result: { changed: false } }
+    return data
+  }, { appLocale: 'vi' })
+  await click('Làm mới hạn mức')
+  await click('Cân bằng')
+  assert.deepEqual(notices, [
+    'Đã cập nhật số liệu hạn mức 5 giờ / 7 ngày từ OpenAI.',
+    'Thứ tự ưu tiên đã phù hợp.'
+  ])
+})
+
+test('manual callback blocks IME keyCode 229 Enter, hides form on accept, and resists stale pending polls', async t => {
+  const started = { status: 'pending', session_id: 'remote', flow: 'browser', authorize_url: 'https://example.invalid/authorize', manual_callback: true }
+  const stalePoll = Promise.withResolvers()
+  let pollCalls = 0
+  const { click, calls, polls, text } = await mount(t, fixture(), url => {
+    if (url === '/oauth/start') return started
+    if (url === '/oauth/remote/callback') return { accepted: true }
+    if (url === '/oauth/remote') {
+      if (++pollCalls === 1) return stalePoll.promise
+      return { ...started, authorize_url: null, status: 'error', error: 'OpenAI authorization was declined.' }
+    }
+    return fixture()
+  })
+  await click('+ Add ChatGPT Account')
+  await click('browser')
+  await click('Start Sign-In')
+  const [checkStatus] = polls
+  const inFlightPoll = checkStatus()
+  const input = document.querySelector('input[name="callback-url"]')
+  await act(async () => {
+    input.value = 'http://localhost:1455/auth/callback?state=s1&code=c1'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await act(async () => {
+    input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, bubbles: true }))
+  })
+  assert.equal(calls.filter(c => c.url === '/oauth/remote/callback').length, 0)
+  await act(async () => {
+    input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, bubbles: true }))
+  })
+  assert.equal(calls.filter(c => c.url === '/oauth/remote/callback').length, 1)
+  assert.equal(document.querySelector('input[name="callback-url"]'), null)
+  assert.match(text(), /Checking the sign-in/)
+  assert.equal([...document.querySelectorAll('button')].some(b => b.textContent === 'Open Authorization Link' || b.textContent === 'Copy sign-in link'), false)
+  await act(async () => {
+    stalePoll.resolve({ ...started })
+    await inFlightPoll
+  })
+  assert.equal(document.querySelector('input[name="callback-url"]'), null)
+  assert.match(text(), /Checking the sign-in/)
+  assert.equal([...document.querySelectorAll('button')].some(b => b.textContent === 'Open Authorization Link'), false)
+  await act(async () => { for (const poll of [...polls]) await poll() })
+  assert.match(text(), /OpenAI authorization was declined\./)
+  assert.equal([...document.querySelectorAll('button')].some(b => b.textContent === 'Retry'), true)
+})
+
+test('cancelling a pending browser sign-in disables open and copy buttons until cancelled', async t => {
+  const started = { status: 'pending', session_id: 'cancel-1', flow: 'browser', authorize_url: 'https://example.invalid/authorize', manual_callback: true }
+  const cancelling = Promise.withResolvers()
+  const { click } = await mount(t, fixture(), (url, method) => {
+    if (url === '/oauth/start') return started
+    if (url === '/oauth/cancel-1' && method === 'DELETE') return cancelling.promise
+    return started
+  })
+  await click('+ Add ChatGPT Account')
+  await click('browser')
+  await click('Start Sign-In')
+  await click('Cancel')
+  const openBtn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Open Authorization Link')
+  const copyBtn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Copy sign-in link')
+  assert.equal(openBtn.disabled, true)
+  assert.equal(copyBtn.disabled, true)
+  await act(async () => {
+    cancelling.resolve({ status: 'cancelled', cancelled: true })
+  })
+})
+
+test('re-auth modal shows same-account guidance and all-dead status bar surfaces re-auth', async t => {
+  const data = fixture()
+  data.accounts[0].is_primary_singleton = true
+  data.accounts[0].status = 'dead'
+  data.accounts[1].status = 'dead'
+  data.accounts[1].status_detail = 'quota_401'
+  data.accounts[1].quota.last_error = 'Quota check returned HTTP 401. Sign in again.'
+  data.summary = { ...data.summary, healthy: 0, eligible: 0, dead: 2, next_slot: null }
+  const { click, text } = await mount(t, data)
+  const destructiveBadges = [...document.querySelectorAll('[data-badge="destructive"]')].map(el => el.textContent)
+  assert.equal(destructiveBadges.includes('0/2 Ready'), true)
+  assert.equal(destructiveBadges.includes('2 Re-auth'), true)
+  assert.match(text(), /Reconnect in Settings → Providers → Accounts\./)
+  assert.match(text(), /30 minutes.*Check Quota/)
+  const checkButtons = [...document.querySelectorAll('button')].filter(b => b.textContent === 'Check Quota')
+  assert.deepEqual(checkButtons.map(b => b.disabled), [true, false])
+  const chip = [...document.querySelectorAll('button')].find(b => b.textContent.startsWith('GPT '))
+  assert.equal(chip.querySelector('[data-status-dot]').getAttribute('data-status-dot'), 'bad')
+  assert.match(chip.closest('[data-tip]').getAttribute('data-tip'), /2 Re-auth/)
+  await click('+ Add ChatGPT Account')
+  assert.match(text(), /second ChatGPT subscription/)
+  await click('Cancel')
+  await click('Re-auth')
+  assert.match(text(), /Same-account check:.*same ChatGPT account and workspace/)
+  assert.doesNotMatch(text(), /second ChatGPT subscription/)
+})

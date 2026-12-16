@@ -211,9 +211,9 @@ def codex_headers_for_token(token: Any, *, base_url: str = "https://chatgpt.com/
 
 
 def suggest_account_label(identity: AccountIdentity, existing_labels: Iterable[str], explicit_label: str = "") -> str:
-    taken = {normalize_nfc(item).lower() for item in existing_labels if normalize_nfc(item) and not is_generic_auth_label(item)}
+    taken = {truncate_codepoints(item, 40).casefold() for item in existing_labels if normalize_nfc(item) and not is_generic_auth_label(item)}
     preferred = truncate_codepoints(explicit_label, 40)
-    if preferred and preferred.lower() not in taken:
+    if preferred and preferred.casefold() not in taken:
         return preferred
 
     base = preferred
@@ -225,12 +225,15 @@ def suggest_account_label(identity: AccountIdentity, existing_labels: Iterable[s
     if not base:
         base = "codex-account"
 
-    if base.lower() not in taken:
+    if base.casefold() not in taken:
         return base
     suffix = 2
-    while f"{base}-{suffix}".lower() in taken:
+    while True:
+        ending = f"-{suffix}"
+        candidate = truncate_codepoints(base, 40 - len(ending)) + ending
+        if candidate.casefold() not in taken:
+            return candidate
         suffix += 1
-    return f"{base}-{suffix}"
 
 
 def _ascii_slug_base(text: str) -> str:

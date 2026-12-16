@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
 _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -61,13 +62,28 @@ reset_account_cooldown = _service.reset_account_cooldown
 set_pool_strategy = _service.set_pool_strategy
 unpark_account = _service.unpark_account
 update_plugin_settings = _service.update_plugin_settings
-sync_virtual_providers = importlib.import_module(f"{_PKG}.virtual_providers").sync_virtual_providers
+_providers = importlib.import_module(f"{_PKG}.virtual_providers")
 
 logger = logging.getLogger(__name__)
-router = APIRouter()
+
+
+class PoolRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def handle_request(request):
+            try:
+                return await handle(request)
+            except _service.StateUnavailable as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        return handle_request
+
+
+router = APIRouter(route_class=PoolRoute)
 
 try:
-    sync_virtual_providers()
+    _providers.sync_virtual_providers()
 except Exception:
     logger.debug("Initial virtual provider sync skipped on router import", exc_info=True)
 
@@ -82,6 +98,8 @@ class PingSchedule(BaseModel, extra="forbid"):
 class PreviewBody(BaseModel, extra="forbid"):
     entry_id: str
     schedule: PingSchedule
+    model: str | None = Field(default=None, max_length=128)
+    expected_model: str | None = Field(default=None, max_length=128)
 
 
 class PauseBody(BaseModel, extra="forbid"):
@@ -108,6 +126,10 @@ class StartOAuthBody(BaseModel):
     target_entry_id: str | None = None
 
 
+class BrowserCallbackBody(BaseModel, extra="forbid"):
+    callback_url: str
+
+
 class ImportJsonBody(BaseModel):
     payload: Any
     label: str = Field(default="")
@@ -115,8 +137,13 @@ class ImportJsonBody(BaseModel):
 
 
 class MovePriorityBody(BaseModel):
-    priority: int = Field(default=0, ge=0)
+    priority: int = Field(default=0, ge=0, strict=True)
     origin: Literal["arrow", "promote"] | None = None
+    expected_order: list[str] | None = None
+
+
+class ParkBody(BaseModel):
+    confirmations: set[Literal["pinned", "last"]] = Field(default_factory=set)
 
 
 class RenameLabelBody(BaseModel):
@@ -149,6 +176,8 @@ class ActivateModelBody(BaseModel):
 
 
 def _unwrap_or_400(result: dict[str, Any]) -> dict[str, Any]:
+    if result.get("conflict"):
+        raise HTTPException(status_code=409, detail=result["conflict"])
     if not result.get("ok"):
         raise HTTPException(status_code=400, detail=str(result.get("error") or "Operation failed"))
     return result.get("data") or {}
@@ -156,8 +185,9 @@ def _unwrap_or_400(result: dict[str, Any]) -> dict[str, Any]:
 
 @router.get("/state")
 def api_get_state(refresh_quota: bool = False) -> dict[str, Any]:
-    sync_virtual_providers()
-    return get_pool_overview(refresh_quota=refresh_quota, force_quota=False)
+    if refresh_quota:
+        refresh_quotas(force=False)
+    return _providers.dashboard_overview()
 
 
 @router.post("/refresh-quota")
@@ -179,6 +209,15 @@ def api_start_oauth(body: StartOAuthBody) -> dict[str, Any]:
     if (res.get("data") or {}).get("callback_error"):
         return res["data"]
     return _unwrap_or_400(res)
+
+
+@router.post("/oauth/{session_id}/callback")
+def api_browser_callback(session_id: str, body: BrowserCallbackBody) -> dict[str, bool]:
+    result = OAUTH_MANAGER.submit_browser_callback(session_id, body.callback_url)
+    if result in ("accepted", "declined"):
+        return {"accepted": True}
+    status = {"session_missing": 404, "session_closed": 409}.get(result, 400)
+    raise HTTPException(status_code=status, detail=result)
 
 
 @router.get("/oauth/{session_id}")
@@ -214,14 +253,20 @@ def api_import_json(body: ImportJsonBody) -> dict[str, Any]:
 
 @router.post("/accounts/{entry_id}/promote")
 def api_promote_account(entry_id: str, body: MovePriorityBody | None = None) -> dict[str, Any]:
-    target_prio = body.priority if body is not None else 0
-    _unwrap_or_400(promote_account(AccountId(entry_id), target_prio, origin=body.origin if body else None))
-    return get_pool_overview(refresh_quota=False)
+    move = body or MovePriorityBody()
+    result = _unwrap_or_400(promote_account(
+        AccountId(entry_id), move.priority, origin=move.origin, expected_order=move.expected_order,
+    ))
+    state = get_pool_overview(refresh_quota=False)
+    state["move_result"] = result
+    return state
 
 
 @router.post("/ping-preview")
 def api_ping_preview(body: PreviewBody) -> dict[str, Any]:
-    return _unwrap_or_400(_ping.preview(body.entry_id, body.schedule.model_dump()))
+    return _unwrap_or_400(_ping.preview(
+        body.entry_id, body.schedule.model_dump(), model=body.model, expected_model=body.expected_model,
+    ))
 
 
 @router.post("/ping-pause")
@@ -245,8 +290,8 @@ def api_configure_ping(entry_id: str, body: PingBody) -> dict[str, Any]:
 
 
 @router.post("/accounts/{entry_id}/park")
-def api_park_account(entry_id: str) -> dict[str, Any]:
-    _unwrap_or_400(park_account(AccountId(entry_id)))
+def api_park_account(entry_id: str, body: ParkBody | None = None) -> dict[str, Any]:
+    _unwrap_or_400(park_account(AccountId(entry_id), confirmations=body.confirmations if body else set()))
     return get_pool_overview(refresh_quota=False)
 
 

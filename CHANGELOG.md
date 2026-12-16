@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ## [Unreleased]
 
 ### Added
+- Start browser sign-in from Desktop without opening a tab automatically. Open the link on demand or paste the returned localhost URL from another device in the same dialog.
 - Turn accounts on or off while preserving their position, provider ID and cooldowns. Desktop asks before pausing the pinned seat or last eligible account.
 - Configure opt-in Auto-ping per account after reset or on a daily schedule. Preview local times and pool limits, pause all pings, and see separate model and quota confirmations.
 - Show the expected Fill First slot, model-specific restrictions, reset times, a bounded local history and plugin diagnostics in Desktop.
@@ -14,6 +15,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Clear a single model restriction from an account card or with `codex-pool reset <target> <model>`.
 
 ### Changed
+- Update Desktop and Gateway together for protocol 8. The Gateway checks the displayed account order, the reasons for switching off a pinned or last eligible account, and the selected seat and model before saving.
+- Reuse complete action responses in Settings and the command palette. Recheck overdue quota when Desktop becomes visible and show the number of eligible accounts with unverified quota.
+- Keep Auto-ping drafts during a pool pause or a settings conflict. Preview the selected model and schedule together and retry temporary preview errors without losing edits.
 - Show when Auto-ping can next run, with the five-hour minimum and skipped slots reflected in the preview.
 - Show the saved and proposed Auto models together when they differ, refresh open schedule previews on pool changes, and report mixed quota results in both languages.
 - Record the source and slot numbers of priority changes separately from fallback selection. Reuse complete quota responses across Desktop views.
@@ -30,7 +34,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Recommend the top-ranked live Codex model in `codex_pool.service._recommended_codex_model()` instead of preferring `gpt-6-sol` when newer models lead the catalog.
 
 ### Fixed
-- Reject conflicting Auto-ping edits from stale windows and preserve pending checks on identical retries. Update Desktop and Gateway together for protocol 7.
+- Clarify when Fill First takes effect across Desktop and docs: it applies to new shared Codex chats and the next Messaging Gateway turn, while already-open Desktop or TUI tabs may stay on their current account until rebuilt or rotated by Hermes.
+- Recover a rejected quota check with one targeted credential renewal. Keep persistent HTTP 401 accounts paused in pool eligibility until re-authenticated or re-verified, back off automatic quota rechecks for 30 minutes, and surface re-auth status in the Desktop header, status chip, and account card.
+- Fix Desktop sign-in dialog dropdown clipping, localized browser/device sign-in expiry messages, auto-locale Settings toast language, IME composition Enter handling in manual callback paste, instant post-confirm processing state with stale-poll protection, and same-account re-auth guidance.
+- Reject conflicting Auto-ping edits from stale windows and preserve pending checks on identical retries.
+- Protect schedules, labels and Reset receipts when profile state cannot be read. Recover abandoned preparations while holding attempts that may have reached the provider.
+- Keep an account out of rotation if re-enabling fails. Verify the saved order by ID and report history write failures separately.
+- Reject empty command targets, unexpected flags and out-of-range moves. Preserve numeric suffixes on long duplicate labels and read legacy off values correctly.
+- Recheck a late five-hour window when the remaining scheduled interval allows both idle readings.
 - Recheck Reset ownership and account eligibility immediately before dispatch. Release cancelled reservations while retaining holds for uncertain responses.
 - Keep account switches and Auto-ping controls in place, allow re-enabling a pinned seat, and preserve runtime deadlines when a park operation is interrupted.
 - Ignore stale Desktop snapshots, isolate individual Auto-ping preparation and window errors and accept quota timestamps rounded to the current microsecond.

@@ -42,7 +42,7 @@ import {
 } from '@hermes/plugin-sdk'
 
 const PLUGIN_ID = 'codex-multi-account'
-const PROTOCOL = 7
+const PROTOCOL = 8
 const DESKTOP_VERSION = '1.3.0'
 const SETTINGS_PAGE_ID = 'accounts'
 const QUERY_ROOT = ['plugin', PLUGIN_ID, 'state']
@@ -50,7 +50,7 @@ const REFRESH_INTERVAL_PRESETS = [1, 3, 5, 10, 15, 30, 60]
 const LOW_QUOTA_WARN_PCT = 10
 const PREFETCH_COOLDOWN_MS = 30_000
 const lastPrefetchByProfile = new Map()
-const quotaChecks = new Map()
+const pendingUpdates = new Map()
 
 const MESSAGES = {
   en: {
@@ -60,6 +60,7 @@ const MESSAGES = {
     quotaZeroBadge: n => `${n} Quota 0%`,
     cooldownBadge: n => `${n} Cooldown`,
     parkedBadge: n => `${n} off`,
+    reauthBadge: n => `${n} Re-auth`,
     checkingBtn: 'Checking...',
     refreshAllBtn: 'Refresh All Quotas',
     balanceBtn: 'Balance Least-Used',
@@ -69,19 +70,25 @@ const MESSAGES = {
     errorTitle: 'Could not load Codex Multi-Account pool',
     errorDesc: 'Ensure the Python plugin codex-multi-account is enabled and Hermes backend is running.',
     retryBtn: 'Retry',
+    stateUnavailable: 'Cannot read state.json. Check file access and JSON contents, then retry.',
     loginLost: 'Lost connection to sign-in. Try again.',
     signInFailed: 'Sign-in failed. Check your account and try again.',
+    browserExpired: 'Browser sign-in timed out after 5 minutes. Start sign-in again.',
+    deviceExpired: 'Device verification code expired after 15 minutes. Start sign-in again.',
     startFailed: 'Could not start sign-in. Retry or switch methods.',
     importFailed: 'Could not import accounts. Check the JSON and account selection.',
     importEntry: n => `Entry ${n}`,
     importSummary: r => `Added ${r.added} · reconnected ${r.reauthenticated} · duplicates ${r.already_exists} · failed ${r.failed} · skipped ${r.skipped}`,
-    browserPending: 'Complete sign-in in the browser.',
+    browserPending: 'Open the link here or copy it to another device.',
     duplicateHint: 'Choose a different account or workspace.',
     renameFailed: 'Could not save this label. Refresh the list and retry.',
     resetFailed: 'Reset unconfirmed. Refresh quota before trying again.',
     resetSuccess: 'Reset redeemed.',
     actionFailed: 'Action failed. Refresh the account list and retry.',
     accountGone: 'This account is no longer in the list. Check the updated accounts.',
+    orderChanged: 'The order changed. Check the updated list before moving this account.',
+    parkChanged: 'Account availability changed. Review the updated warning before turning the account off.',
+    selectionChanged: 'This account or model is no longer available. Choose again.',
     switchFailed: 'Could not switch chat. Check account and model availability.',
     switchDone: 'Main chat now uses the Codex pool.',
     quotaFailed: 'Could not update quota. Check your connection and retry.',
@@ -89,6 +96,7 @@ const MESSAGES = {
     refreshSkipped: 'No quota updates were needed or available.',
     balanceFailed: 'Could not balance the pool. Check for an account with verified quota.',
     balanceDone: 'Updated the preferred account.',
+    historyFailed: 'Priority changed. Could not save the history entry.',
     incomparable: 'Priority kept. These accounts have no shared quota window to compare.',
     balanceSame: 'Priority already matches the available accounts.',
     paletteManage: 'Manage ChatGPT accounts and quotas',
@@ -125,7 +133,7 @@ const MESSAGES = {
     resetRefresh: 'Refresh its quota before redeeming again.',
     autoReset: 'Automatically redeem one reset',
     autoResetDesc: 'Only after the default Codex pool returns HTTP 429 for a request and every account is confirmed exhausted. Other cases require manual confirmation.',
-    reviewOrder: 'Use the arrows to set priority, even while an account is out of quota.',
+    reviewOrder: 'Fill First applies to new shared Codex chats and the next Messaging Gateway turn. Already-open Desktop or TUI tabs may stay on their current account until rebuilt or rotated by Hermes.',
     partial: count => `Could not update ${count} account(s). Last known values are shown.`,
     expected: (slot, label) => 'Pool priority #' + slot + ' · ' + label,
     pinnedChat: slot => 'Main chat pinned to #' + slot,
@@ -141,7 +149,7 @@ const MESSAGES = {
     reauthRequired: 'Re-auth Required',
     cooldown: wait => (wait ? `Cooldown (${wait})` : 'Cooldown'),
     primarySlot: 'Primary Slot',
-    primarySlotTip: 'Seeded from Settings > Providers > Accounts. Can be reordered, renamed, or switched off here.',
+    primarySlotTip: 'Seeded from Settings → Providers → Accounts. Can be reordered, renamed, or switched off here.',
     poolSlot: 'Pool Slot',
     seatActiveTip: 'Selectable as an independent provider in Models, True-MoA, and Subagent Delegation.',
     seatPausedTip: 'Virtual provider is paused automatically while quota is at 0% so True-MoA and pickers avoid 429s.',
@@ -173,11 +181,16 @@ const MESSAGES = {
     previewCurrent: 'The current slot is still open.',
     poolMaximum: n => `Pool limit · up to ${n} attempts per day`,
     scheduleError: 'Check the time and time zone.',
+    previewFailed: 'Could not load the schedule preview. Your edits are still here.',
+    savedPing: 'Saved settings',
+    draftKept: 'Your draft is below. Saving will replace these settings.',
+    unverified: n => n + ' eligible with unverified quota',
     scheduleHelp: 'Slots are 5 hours apart. The Gateway skips active windows. Schedule each account in one app to avoid duplicate pings from 9Router.',
     resumePings: 'Resume auto-ping',
     pausePings: 'Pause all auto-pings',
     moreActions: 'More actions',
     reconnectPrimary: 'Reconnect in Settings → Providers → Accounts.',
+    quota401Hint: 'Paused after HTTP 401. Automatic quota checks back off for 30 minutes; sign in again or use Check Quota to recheck early.',
     pingModel: 'Model for this account',
     autoChange: (saved, next) => 'Saved model: ' + saved + '. Saving will switch to ' + next + '.',
     checkingModels: 'Checking available models…',
@@ -229,7 +242,7 @@ const MESSAGES = {
     switchingBtn: 'Switching...',
     switchedChatToast: (prov, model) => `Main Chat switched to ${prov} / ${model}.`,
     strategyTitle: 'Pool Selection Strategy',
-    strategyDesc: 'Fill First skips unavailable accounts and returns to the first eligible slot on the next turn. Balance changes priority.',
+    strategyDesc: 'Fill First skips unavailable accounts and uses the first eligible slot for new chats and the next Messaging Gateway turn; already-open Desktop/TUI tabs may stay on their current account until rebuilt or rotated by Hermes. Balance changes priority.',
     strategyLabels: {
       fill_first: 'Fill First (Prompt Cache optimal)',
       least_used: 'Least Used (lowest requests)',
@@ -263,6 +276,8 @@ const MESSAGES = {
     browserTipBody1: 'Your default browser is likely still signed into Account #1. Copy the verification link and open it in an ',
     browserTipHighlight: 'Incognito / Private window',
     browserTipBody2: ' (or another browser profile) so you sign into your second ChatGPT subscription.',
+    reauthTipLead: 'Same-account check: ',
+    reauthTipBody: 'Sign in with the same ChatGPT account and workspace for this slot. If your browser is signed into a different account, open the link in an Incognito / Private window.',
     labelInputTitle: 'Account label (optional)',
     labelInputPlaceholder: 'e.g. Work Pro, Personal Plus',
     methodTitle: 'Sign-in method',
@@ -298,8 +313,15 @@ const MESSAGES = {
     copyIncognitoUrlBtn: 'Copy URL for Incognito',
     waitingVerify: 'Waiting for OpenAI verification... this dialog closes automatically once approved.',
     openAuthLinkBtn: 'Open Authorization Link',
-    copyIncognitoLinkBtn: 'Copy Link for Incognito',
-    listeningCallback: 'Listening on http://127.0.0.1:1455/auth/callback...',
+    copyIncognitoLinkBtn: 'Copy sign-in link',
+    listeningCallback: 'Waiting for the browser to return…',
+    manualCallback: 'Paste the callback URL (optional)',
+    remoteHint: 'On another device, copy the full localhost URL after signing in, even if the page fails to load. Paste it here within 5 minutes.',
+    confirmCallback: 'Confirm',
+    callbackInvalid: 'Paste the full localhost URL for this sign-in.',
+    callbackClosed: 'This sign-in has ended or already received a response.',
+    callbackRetry: 'Could not submit the URL. Check the connection and try again.',
+    callbackProcessing: 'Checking the sign-in…',
     duplicateBadge: 'Duplicate',
     duplicateTitle: 'Same ChatGPT account detected',
     tryAnotherBtn: 'Try Again with Another Account',
@@ -331,8 +353,9 @@ const MESSAGES = {
     pageSubtitle: 'Quản lý tài khoản ChatGPT, hạn mức và thứ tự ưu tiên.',
     readyBadge: (ok, total) => `${ok}/${total} khả dụng`,
     quotaZeroBadge: n => `${n} hết hạn mức`,
-    cooldownBadge: n => `${n} Đang nghỉ`,
+    cooldownBadge: n => `${n} đang nghỉ`,
     parkedBadge: n => `${n} đã tắt`,
+    reauthBadge: n => `${n} cần đăng nhập lại`,
     checkingBtn: 'Đang kiểm tra...',
     refreshAllBtn: 'Làm mới hạn mức',
     balanceBtn: 'Cân bằng',
@@ -342,19 +365,25 @@ const MESSAGES = {
     errorTitle: 'Không tải được trạng thái Codex Multi-Account',
     errorDesc: 'Hãy kiểm tra plugin Python codex-multi-account đã bật và dịch vụ nền Hermes đang chạy.',
     retryBtn: 'Thử lại',
+    stateUnavailable: 'Không đọc được state.json. Kiểm tra quyền đọc và nội dung JSON rồi thử lại.',
     loginLost: 'Mất kết nối khi đăng nhập. Hãy thử lại.',
     signInFailed: 'Đăng nhập thất bại. Hãy kiểm tra tài khoản rồi thử lại.',
+    browserExpired: 'Phiên đăng nhập trình duyệt đã hết hạn sau 5 phút. Hãy bắt đầu đăng nhập lại.',
+    deviceExpired: 'Mã xác nhận thiết bị đã hết hạn sau 15 phút. Hãy bắt đầu đăng nhập lại.',
     startFailed: 'Chưa thể bắt đầu đăng nhập. Hãy thử lại hoặc đổi phương thức.',
     importFailed: 'Chưa nhập được tài khoản. Hãy kiểm tra JSON và tài khoản đã chọn.',
     importEntry: n => `Mục ${n}`,
     importSummary: r => `Đã thêm ${r.added} · đăng nhập lại ${r.reauthenticated} · trùng ${r.already_exists} · lỗi ${r.failed} · bỏ qua ${r.skipped}`,
-    browserPending: 'Hoàn tất đăng nhập trong trình duyệt.',
+    browserPending: 'Mở liên kết tại đây hoặc sao chép sang máy khác.',
     duplicateHint: 'Hãy chọn tài khoản hoặc không gian làm việc khác.',
     renameFailed: 'Chưa lưu được tên. Hãy làm mới danh sách rồi thử lại.',
     resetFailed: 'Chưa xác nhận được vé Reset. Hãy làm mới hạn mức trước khi thử lại.',
     resetSuccess: 'Đã dùng vé Reset.',
     actionFailed: 'Thao tác thất bại. Hãy làm mới danh sách tài khoản rồi thử lại.',
     accountGone: 'Tài khoản này đã bị gỡ. Hãy kiểm tra lại danh sách tài khoản.',
+    orderChanged: 'Thứ tự đã thay đổi. Kiểm tra danh sách mới trước khi di chuyển tài khoản.',
+    parkChanged: 'Trạng thái tài khoản đã đổi. Kiểm tra lại cảnh báo trước khi tắt.',
+    selectionChanged: 'Tài khoản hoặc model vừa chọn đã ngừng khả dụng. Hãy chọn lại.',
     switchFailed: 'Chưa chuyển được cuộc trò chuyện. Hãy kiểm tra tài khoản và model.',
     switchDone: 'Chat mặc định đã chuyển sang Codex Pool.',
     quotaFailed: 'Chưa cập nhật được hạn mức. Hãy kiểm tra kết nối rồi thử lại.',
@@ -362,6 +391,7 @@ const MESSAGES = {
     refreshSkipped: 'Chưa có hạn mức nào cần cập nhật hoặc đủ điều kiện để kiểm tra.',
     balanceFailed: 'Chưa thể cân bằng. Hãy kiểm tra lại hạn mức các tài khoản.',
     balanceDone: 'Đã cập nhật tài khoản ưu tiên.',
+    historyFailed: 'Đã đổi thứ tự ưu tiên nhưng chưa lưu được lịch sử.',
     incomparable: 'Giữ thứ tự vì các tài khoản thiếu dữ liệu cùng cửa sổ hạn mức để so sánh.',
     balanceSame: 'Thứ tự ưu tiên đã phù hợp.',
     paletteManage: 'Quản lý tài khoản và hạn mức ChatGPT',
@@ -398,7 +428,7 @@ const MESSAGES = {
     resetRefresh: 'Làm mới hạn mức của tài khoản này trước khi dùng vé tiếp.',
     autoReset: 'Tự động dùng một vé Reset',
     autoResetDesc: 'Chỉ dùng vé khi yêu cầu qua Codex Pool mặc định gặp lỗi 429 và tất cả tài khoản đều đã xác nhận hết hạn mức. Trường hợp khác cần bạn xác nhận.',
-    reviewOrder: 'Dùng mũi tên để đặt thứ tự ưu tiên, kể cả khi tài khoản đang hết hạn mức.',
+    reviewOrder: 'Fill First áp dụng cho phiên chat Codex dùng chung mới và từ lượt chat kế tiếp trên Messaging Gateway. Tab chat Desktop hoặc TUI đang mở có thể giữ tài khoản hiện tại đến khi phiên được tạo lại hoặc Hermes xoay vòng.',
     partial: count => `Chưa cập nhật được ${count} tài khoản. Đang hiển thị số liệu gần nhất.`,
     expected: (slot, label) => 'Ưu tiên nhóm #' + slot + ' · ' + label,
     pinnedChat: slot => 'Chat chính ghim #' + slot,
@@ -414,7 +444,7 @@ const MESSAGES = {
     reauthRequired: 'Cần đăng nhập lại',
     cooldown: wait => (wait ? `Tạm nghỉ (${wait})` : 'Tạm nghỉ'),
     primarySlot: 'Khe gốc',
-    primarySlotTip: 'Đồng bộ từ Settings > Providers > Accounts. Có thể đổi tên, đổi thứ tự hoặc tắt ngay tại đây.',
+    primarySlotTip: 'Đồng bộ từ Cài đặt → Nhà cung cấp → Tài khoản. Có thể đổi tên, đổi thứ tự hoặc tắt ngay tại đây.',
     poolSlot: 'Khe Pool',
     seatActiveTip: 'Có thể chọn làm nhà cung cấp độc lập trong Models, True-MoA và Subagent.',
     seatPausedTip: 'Ghế riêng tự động tạm ẩn khi tài khoản cạn 0% để True-MoA và bảng chọn Model không đâm vào lỗi 429.',
@@ -446,11 +476,16 @@ const MESSAGES = {
     previewCurrent: 'Vẫn còn trong thời gian cho phép của mốc hiện tại.',
     poolMaximum: n => `Tối đa ${n} lượt thử mỗi ngày cho cả pool`,
     scheduleError: 'Kiểm tra lại giờ và múi giờ.',
+    previewFailed: 'Chưa tải được lịch xem trước. Nội dung vừa nhập vẫn được giữ.',
+    savedPing: 'Cấu hình đã lưu',
+    draftKept: 'Bản nháp của bạn ở bên dưới. Bấm Lưu để thay thế cấu hình này.',
+    unverified: n => n + ' tài khoản khả dụng chưa xác minh hạn mức',
     scheduleHelp: 'Các mốc cách nhau 5 giờ. Gateway bỏ qua cửa sổ đang hoạt động. Chỉ đặt lịch ở một ứng dụng để tránh ping trùng với 9Router.',
     resumePings: 'Tiếp tục Auto-ping',
     pausePings: 'Dừng toàn bộ Auto-ping',
     moreActions: 'Thêm thao tác',
     reconnectPrimary: 'Kết nối lại trong Cài đặt → Nhà cung cấp → Tài khoản.',
+    quota401Hint: 'Tài khoản tạm dừng sau lỗi HTTP 401. Tự động kiểm tra hạn mức giãn cách 30 phút; hãy đăng nhập lại hoặc bấm Kiểm tra hạn mức để kiểm tra sớm.',
     pingModel: 'Model cho tài khoản này',
     autoChange: (saved, next) => 'Đang dùng ' + saved + '. Khi lưu sẽ chuyển sang ' + next + '.',
     checkingModels: 'Đang kiểm tra model…',
@@ -490,6 +525,7 @@ const MESSAGES = {
     lastPoolNote: msg => `Ghi chú Pool: ${msg}`,
     quotaNote: msg => `Ghi chú hạn mức: ${msg}`,
     quotaErrors: {
+      'Quota check returned HTTP 401. Sign in again.': 'Máy chủ từ chối kiểm tra hạn mức (HTTP 401). Hãy đăng nhập lại.',
       'Invalid quota record': 'Dữ liệu hạn mức bị lỗi. Hãy làm mới hạn mức của tài khoản này.',
       'Missing access token': 'Thiếu thông tin đăng nhập. Hãy kết nối lại tài khoản.',
       'Usage snapshot unavailable': 'Chưa đọc được hạn mức. Hãy thử lại sau.',
@@ -510,7 +546,7 @@ const MESSAGES = {
     switchingBtn: 'Đang chuyển...',
     switchedChatToast: (prov, model) => `Đã chuyển khung Chat chính sang ${prov} / ${model}.`,
     strategyTitle: 'Chế độ xoay vòng tài khoản',
-    strategyDesc: 'Fill First giữ thứ tự đã đặt và quay về tài khoản ưu tiên khi dùng được ở lượt tiếp theo. Bấm Cân bằng để đổi thứ tự.',
+    strategyDesc: 'Fill First bỏ qua tài khoản chưa khả dụng và dùng khe ưu tiên đầu tiên cho phiên mới cùng lượt kế tiếp trên Messaging Gateway; tab Desktop/TUI đang mở có thể giữ tài khoản hiện tại đến khi tạo lại hoặc Hermes xoay vòng. Bấm Cân bằng để đổi thứ tự.',
     strategyLabels: {
       fill_first: 'Fill First (Ưu tiên #1, tối ưu bộ nhớ đệm)',
       least_used: 'Least Used (Chọn tài khoản ít lượt gọi nhất)',
@@ -544,6 +580,8 @@ const MESSAGES = {
     browserTipBody1: 'Trình duyệt mặc định thường vẫn đang lưu nick ChatGPT số 1. Hãy bấm sao chép đường dẫn và dán vào ',
     browserTipHighlight: 'Cửa sổ ẩn danh (Incognito / Private)',
     browserTipBody2: ' hoặc hồ sơ trình duyệt khác để đăng nhập đúng nick ChatGPT thứ 2.',
+    reauthTipLead: 'Lưu ý đăng nhập đúng tài khoản: ',
+    reauthTipBody: 'Hãy đăng nhập đúng tài khoản ChatGPT và không gian làm việc của khe này. Nếu trình duyệt đang đăng nhập tài khoản khác, hãy mở liên kết trong Cửa sổ ẩn danh (Incognito / Private).',
     labelInputTitle: 'Tên gợi nhớ cho tài khoản (không bắt buộc)',
     labelInputPlaceholder: 'Ví dụ: Nick Chính, Công Việc Pro',
     methodTitle: 'Phương thức đăng nhập',
@@ -576,11 +614,18 @@ const MESSAGES = {
     deviceStep1: '1. Sao chép mã 1 lần bên dưới và mở trang xác nhận của OpenAI (nên mở bằng Cửa sổ ẩn danh):',
     copyCodeBtn: 'Chép mã',
     openDeviceBtn: 'Mở trang nhập mã OpenAI',
-    copyIncognitoUrlBtn: 'Chép link mở tab ẩn danh',
+    copyIncognitoUrlBtn: 'Sao chép liên kết cho tab ẩn danh',
     waitingVerify: 'Đang chờ bạn xác nhận trên OpenAI... hộp thoại sẽ tự đóng ngay khi hoàn tất.',
     openAuthLinkBtn: 'Mở trang xác thực',
-    copyIncognitoLinkBtn: 'Chép link mở tab ẩn danh',
-    listeningCallback: 'Đang lắng nghe phản hồi tại http://127.0.0.1:1455/auth/callback...',
+    copyIncognitoLinkBtn: 'Sao chép liên kết',
+    listeningCallback: 'Đang chờ trình duyệt phản hồi…',
+    manualCallback: 'Dán URL callback (tùy chọn)',
+    remoteHint: 'Nếu đăng nhập trên máy khác, hãy sao chép toàn bộ URL localhost sau khi đăng nhập, kể cả khi trang báo lỗi kết nối. Dán vào đây trong vòng 5 phút.',
+    confirmCallback: 'Xác nhận',
+    callbackInvalid: 'Hãy dán đầy đủ URL localhost của đúng phiên đăng nhập này.',
+    callbackClosed: 'Phiên đã kết thúc hoặc đã nhận được phản hồi.',
+    callbackRetry: 'Chưa gửi được URL. Kiểm tra kết nối rồi thử lại.',
+    callbackProcessing: 'Đang xác minh đăng nhập…',
     duplicateBadge: 'Trùng tài khoản',
     duplicateTitle: 'Phát hiện trùng tài khoản ChatGPT đã có',
     tryAnotherBtn: 'Thử lại bằng tài khoản khác',
@@ -626,6 +671,7 @@ function notifyRefresh(result, copy) {
 
 function balanceMessage(result, copy) {
   if (result?.reason === 'incomparable') return copy.incomparable
+  if (result?.history_saved === false) return copy.historyFailed
   return result?.changed ? copy.balanceDone : copy.balanceSame
 }
 
@@ -814,6 +860,12 @@ function ChatModelBanner({ chatModel, accounts, busy, copy, onActivate }) {
   }, [defaultTarget])
 
   useEffect(() => {
+    if (draftTarget !== 'openai-codex' && !activeSeatAccounts.some(a => a.virtual_provider_id === draftTarget)) {
+      setDraftTarget(defaultTarget)
+    }
+  }, [draftTarget, defaultTarget, activeSeatAccounts])
+
+  useEffect(() => {
     setDraftModel(defaultModel)
   }, [defaultModel])
 
@@ -909,6 +961,65 @@ function callbackErrorText(issue, copy) {
   return issue.code == null ? message : message + ' (' + copy.callbackCode(issue.code) + ')'
 }
 
+function ManualCallback({ ctx, sessionId, copy, cancelling, onAccepted }) {
+  const [value, setValue] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+  const [error, setError] = useState('')
+  const inputRef = useRef(null)
+  const disabled = submitting || cancelling
+  function clearInput() {
+    if (inputRef.current) inputRef.current.value = ''
+    setValue('')
+  }
+  async function confirm() {
+    if (!value.trim() || disabled) return
+    setSubmitting(true)
+    setError('')
+    try {
+      const res = await ctx.rest('/oauth/' + encodeURIComponent(sessionId) + '/callback', {
+        method: 'POST', body: { callback_url: value.trim() }
+      })
+      if (res?.accepted) {
+        clearInput()
+        onAccepted?.(sessionId)
+      } else {
+        setError(copy.callbackRetry)
+        setSubmitting(false)
+      }
+    } catch (err) {
+      const message = String(err?.message || '')
+      if (/session_closed|session_missing/.test(message)) {
+        clearInput()
+        setError(copy.callbackClosed)
+      } else {
+        setError(/invalid_callback|callback_mismatch/.test(message) ? copy.callbackInvalid : copy.callbackRetry)
+      }
+      setSubmitting(false)
+    }
+  }
+  return h('div', { className: 'grid gap-2 text-xs' },
+    h('label', { htmlFor: 'codex-callback-url', className: 'font-medium' }, copy.manualCallback),
+    h('div', { className: 'flex items-center gap-2' },
+      h('input', {
+        ref: inputRef,
+        id: 'codex-callback-url', name: 'callback-url', type: 'password', autoComplete: 'off', spellCheck: false,
+        className: 'min-w-0 flex-1 rounded-md border border-(--ui-stroke-secondary) bg-(--ui-bg-primary) px-2 py-2',
+        placeholder: 'http://localhost:1455/auth/callback?…', value, disabled,
+        onInput: e => { setValue(e.currentTarget.value); setError('') },
+        onKeyDown: e => {
+          if (isSubmitEnter(e)) {
+            e.preventDefault()
+            void confirm()
+          }
+        }
+      }),
+      h(Button, { size: 'sm', type: 'button', disabled: disabled || !value.trim(), onClick: confirm }, copy.confirmCallback)
+    ),
+    error && h('span', { role: 'alert', className: 'text-destructive' }, error),
+    h('span', { className: 'text-muted-foreground' }, copy.remoteHint)
+  )
+}
+
 function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy, browserReady }) {
   const [draftLabel, setDraftLabel] = useState('')
   const [flow, setFlow] = useState('device_code')
@@ -923,10 +1034,12 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy, 
   const [readingFiles, setReadingFiles] = useState(false)
   const [invalidSelection, setInvalidSelection] = useState(false)
   const signInAttempt = useRef(0)
+  const acceptedCallbackSession = useRef(null)
   const [cancelling, setCancelling] = useState(false)
 
   useEffect(() => {
     if (open) {
+      acceptedCallbackSession.current = null
       setDraftLabel(targetAccount ? targetAccount.label || '' : '')
       setFlow('device_code')
       setSession(null)
@@ -962,7 +1075,11 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy, 
           return
         }
         setLocalError('')
-        setSession(latest)
+        setSession(
+          latest.status === 'pending' && latest.session_id === acceptedCallbackSession.current
+            ? { ...latest, authorize_url: '' }
+            : latest
+        )
         if (latest.status === 'approved') {
           host.notify(copy.signInSaved)
           onSuccess()
@@ -1095,6 +1212,15 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy, 
     }
   }
 
+  function handleCallbackAccepted(acceptedId) {
+    acceptedCallbackSession.current = acceptedId
+    setSession(current =>
+      current && current.session_id === acceptedId && current.status === 'pending'
+        ? { ...current, authorize_url: '' }
+        : current
+    )
+  }
+
   async function handleStart(method = flow) {
     if (starting) return
     if (method === 'browser' && !browserReady) {
@@ -1102,6 +1228,7 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy, 
       return
     }
     const attempt = ++signInAttempt.current
+    acceptedCallbackSession.current = null
     setFlow(method)
     setSession(null)
     setStarting(true)
@@ -1121,9 +1248,6 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy, 
         return
       }
       setSession(started)
-      if (started.authorize_url) {
-        await ctx.os.openExternal(started.authorize_url)
-      }
     } catch (err) {
       if (attempt === signInAttempt.current) setLocalError(errorText(err, copy.startFailed))
     } finally {
@@ -1138,17 +1262,25 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy, 
   const duplicateHit = session && session.status === 'already_exists'
   const failedSession = session && (session.status === 'error' || session.status === 'expired')
   const callbackIssue = failedSession && session.callback_error
+  const expiredMessage = session?.status === 'expired'
+    ? (session.flow === 'browser'
+      ? copy.browserExpired
+      : session.flow === 'device_code'
+        ? copy.deviceExpired
+        : errorText({ message: session.error || session.message }, copy.signInFailed))
+    : ''
   const failureMessage = callbackIssue
     ? callbackErrorText(callbackIssue, copy)
-    : errorText({ message: session?.error }, copy.signInFailed)
+    : expiredMessage || errorText({ message: session?.error || session?.message }, copy.signInFailed)
   const startLabel = isReauth ? copy.startReauthBtn : copy.startSigninBtn
+  const tipBoxClass = 'rounded-lg border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary) px-3 py-2.5 text-xs leading-relaxed text-muted-foreground'
 
   return h(
     Dialog,
     { open, onOpenChange: next => !next && void handleCancel() },
     h(
       DialogContent,
-      { className: 'max-w-lg' },
+      { className: 'max-h-[90vh] max-w-lg' },
       h(
         DialogHeader,
         null,
@@ -1161,24 +1293,25 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy, 
         isJsonFlow
           ? h(
               'div',
-              {
-                className:
-                  'rounded-lg border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary) px-3 py-2.5 text-xs leading-relaxed text-muted-foreground'
-              },
+              { className: tipBoxClass },
               h('span', { className: 'font-medium text-foreground' }, copy.jsonTipLead),
               copy.jsonTipBody
             )
-          : h(
-              'div',
-              {
-                className:
-                  'rounded-lg border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary) px-3 py-2.5 text-xs leading-relaxed text-muted-foreground'
-              },
-              h('span', { className: 'font-medium text-foreground' }, copy.browserTipLead),
-              copy.browserTipBody1,
-              h('span', { className: 'font-medium text-foreground' }, copy.browserTipHighlight),
-              copy.browserTipBody2
-            ),
+          : isReauth
+            ? h(
+                'div',
+                { className: tipBoxClass },
+                h('span', { className: 'font-medium text-foreground' }, copy.reauthTipLead),
+                copy.reauthTipBody
+              )
+            : h(
+                'div',
+                { className: tipBoxClass },
+                h('span', { className: 'font-medium text-foreground' }, copy.browserTipLead),
+                copy.browserTipBody1,
+                h('span', { className: 'font-medium text-foreground' }, copy.browserTipHighlight),
+                copy.browserTipBody2
+              ),
         (!session || failedSession) &&
           !importReport &&
           h(
@@ -1220,6 +1353,7 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy, 
                     setJsonFiles([])
                     setJsonText('')
                     setFlow(val)
+                    acceptedCallbackSession.current = null
                     setSession(null)
                     setLocalError('')
                   }
@@ -1361,7 +1495,7 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy, 
               'div',
               { className: 'flex items-center justify-between gap-2 rounded-lg border border-(--ui-stroke-secondary) bg-background px-3 py-2.5' },
               h('code', { className: 'font-mono text-lg font-semibold tracking-widest text-foreground' }, session.user_code),
-              h(CopyButton, { text: session.user_code || '', label: copy.copyCodeBtn, buttonVariant: 'secondary', buttonSize: 'sm' })
+              h(CopyButton, { text: session.user_code || '', label: copy.copyCodeBtn, buttonVariant: 'secondary', buttonSize: 'sm', disabled: cancelling })
             ),
             h(
               'div',
@@ -1370,6 +1504,7 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy, 
                 Button,
                 {
                   size: 'sm',
+                  disabled: cancelling,
                   onClick: () => void ctx.os.openExternal(session.verification_url || 'https://auth.openai.com/codex/device')
                 },
                 copy.openDeviceBtn
@@ -1378,7 +1513,8 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy, 
                 text: session.verification_url || 'https://auth.openai.com/codex/device',
                 label: copy.copyIncognitoUrlBtn,
                 buttonVariant: 'outline',
-                buttonSize: 'sm'
+                buttonSize: 'sm',
+                disabled: cancelling
               })
             ),
             h(
@@ -1392,29 +1528,32 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy, 
           h(
             'div',
             { className: 'grid gap-3 rounded-xl border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary) p-4' },
-            h('div', { className: 'text-xs text-muted-foreground' }, copy.browserPending),
-            h(
+            session.authorize_url && h('div', { className: 'text-xs text-muted-foreground' }, copy.browserPending),
+            session.authorize_url && h(
               'div',
               { className: 'flex flex-wrap items-center gap-2' },
               h(
                 Button,
-                { size: 'sm', onClick: () => session.authorize_url && void ctx.os.openExternal(session.authorize_url) },
+                { size: 'sm', disabled: cancelling, onClick: () => session.authorize_url && void ctx.os.openExternal(session.authorize_url) },
                 copy.openAuthLinkBtn
               ),
-              session.authorize_url &&
-                h(CopyButton, {
-                  text: session.authorize_url,
-                  label: copy.copyIncognitoLinkBtn,
-                  buttonVariant: 'outline',
-                  buttonSize: 'sm'
-                })
+              h(CopyButton, {
+                text: session.authorize_url,
+                label: copy.copyIncognitoLinkBtn,
+                buttonVariant: 'outline',
+                buttonSize: 'sm',
+                disabled: cancelling
+              })
             ),
             h(
               'div',
               { className: 'flex items-center gap-2 text-xs text-muted-foreground' },
               h(StatusDot, { tone: 'good', className: 'animate-pulse' }),
-              copy.listeningCallback
-            )
+              session.authorize_url ? copy.listeningCallback : copy.callbackProcessing
+            ),
+            session.manual_callback && session.authorize_url && h(ManualCallback, {
+              key: session.session_id, ctx, sessionId: session.session_id, copy, cancelling, onAccepted: handleCallbackAccepted
+            })
           ),
         duplicateHit &&
           h(
@@ -1436,6 +1575,7 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy, 
                   size: 'sm',
                   variant: 'secondary',
                   onClick: () => {
+                    acceptedCallbackSession.current = null
                     setSession(null)
                     setLocalError('')
                   }
@@ -1635,13 +1775,18 @@ function RedeemResetDialog({ account, open, onClose, onRedeem, copy }) {
   )
 }
 
+function pingModel(config) {
+  return config.auto_selected || !config.model ? 'auto' : config.model
+}
+
 function PingDialog({ account, initial, pool, ctx, copy, lang, onClose, onSaved, onReview }) {
   const current = initial.auto_ping || { mode: 'off' }
   const revision = current.revision || ''
   const [conflict, setConflict] = useState(false)
   const stale = conflict || revision !== (account.auto_ping?.revision || '')
   const [mode, setMode] = useState(current.mode)
-  const [model, setModel] = useState(current.auto_selected || !current.model ? 'auto' : current.model)
+  const [model, setModel] = useState(pingModel(current))
+  const [comparing, setComparing] = useState(false)
   const [catalog, setCatalog] = useState(null)
   const [reload, setReload] = useState(0)
   const models = catalog?.models || []
@@ -1658,7 +1803,9 @@ function PingDialog({ account, initial, pool, ctx, copy, lang, onClose, onSaved,
     start: '09:30', count: 3, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', catch_up: false
   })
   const [preview, setPreview] = useState(null)
-  const [invalid, setInvalid] = useState(false)
+  const [previewError, setPreviewError] = useState('')
+  const [previewAttempt, setPreviewAttempt] = useState(0)
+  const retryPreview = () => setPreviewAttempt(n => n + 1)
   const zones = useMemo(() => [...new Set(['Asia/Ho_Chi_Minh', 'UTC', ...(Intl.supportedValuesOf?.('timeZone') || [])])], [])
   const changeSchedule = fields => {
     setPreview(null)
@@ -1666,26 +1813,47 @@ function PingDialog({ account, initial, pool, ctx, copy, lang, onClose, onSaved,
   }
 
   useEffect(() => {
-    if (mode !== 'schedule' || !allowed) return
+    if (mode !== 'schedule' || !allowed || !resolved) return
     let cancelled = false
     setPreview(null)
-    setInvalid(false)
+    setPreviewError('')
     if (!schedule.start || !zones.includes(schedule.timezone)) {
       try {
         if (!schedule.start || !schedule.timezone) throw new Error()
         new Intl.DateTimeFormat('en', { timeZone: schedule.timezone })
       } catch {
-        setInvalid(true)
+        setPreviewError('invalid')
         return
       }
     }
-    ctx.rest('/ping-preview', { method: 'POST', body: { entry_id: account.id, schedule } }).then(result => {
-      if (!cancelled) setPreview(result)
-    }).catch(() => {
-      if (!cancelled) setInvalid(true)
+    const body = { entry_id: account.id, schedule, model }
+    if (model === 'auto') body.expected_model = resolved
+    ctx.rest('/ping-preview', { method: 'POST', body }).then(result => {
+      if (cancelled) return
+      if (!Array.isArray(result?.times) || !result.times.length) setPreviewError('offline')
+      else setPreview(result)
+    }).catch(err => {
+      if (cancelled) return
+      const invalid = [400, 422].includes(err?.status) || /\b(?:400|422)\b|^schedule$/.test(err?.message || '')
+      setPreviewError(invalid ? 'invalid' : 'offline')
     })
     return () => { cancelled = true }
-  }, [mode, schedule, allowed, account.id, account.auto_ping?.last, account.auto_ping?.slot, account.auto_ping?.reason, pool?.paused, pool?.daily_max, pool?.configured, ctx, zones])
+  }, [mode, schedule, model, resolved, allowed, account.id, account.auto_ping?.last, account.auto_ping?.slot, account.auto_ping?.reason, revision, pool?.paused, pool?.daily_max, pool?.configured, ctx, zones, previewAttempt])
+
+  const expires = preview?.refresh_at * 1000
+  const expired = expires <= Date.now()
+  useEffect(() => {
+    if (mode !== 'schedule' || !allowed || !expires || !resolved) return
+    const timer = setTimeout(retryPreview, Math.max(250, expires - Date.now() + 50))
+    const onVisible = () => {
+      if (!document.hidden && Date.now() >= expires) retryPreview()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [expires, expired, mode, allowed, resolved])
 
   useEffect(() => {
     if (!active || !allowed) return
@@ -1706,7 +1874,19 @@ function PingDialog({ account, initial, pool, ctx, copy, lang, onClose, onSaved,
     setSaving(true)
     setError('')
     try {
-      onReview(await ctx.rest('/state'))
+      const latest = onReview(await ctx.rest('/state'))
+      if (!latest) return
+      const saved = latest.auto_ping || { mode: 'off' }
+      const edited = mode !== current.mode || model !== pingModel(current) ||
+        (mode === 'schedule' && Object.keys(schedule).some(key => schedule[key] !== current.schedule?.[key]))
+      if (!edited) {
+        setMode(saved.mode)
+        setModel(pingModel(saved))
+        if (saved.schedule) setSchedule(saved.schedule)
+      }
+      setComparing(edited)
+      setConflict(false)
+      if (edited) setReload(n => n + 1)
     } catch {
       setError(copy.actionFailed)
     } finally {
@@ -1714,8 +1894,12 @@ function PingDialog({ account, initial, pool, ctx, copy, lang, onClose, onSaved,
     }
   }
 
-  const canSave = !saving && !stale && (!active || (allowed && available && (mode !== 'schedule' || preview)))
+  const canSave = !saving && !stale && (!active || (allowed && available && (mode !== 'schedule' || (preview && !expired))))
   async function save() {
+    if (mode === 'schedule' && expires <= Date.now()) {
+      retryPreview()
+      return
+    }
     if (!canSave) return
     setSaving(true)
     setError('')
@@ -1745,12 +1929,19 @@ function PingDialog({ account, initial, pool, ctx, copy, lang, onClose, onSaved,
   })
   const fieldClass = 'w-full min-w-0 rounded-md border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary) px-2 py-2 text-sm'
   return h(Dialog, { open: true, onOpenChange: shown => !shown && !saving && onClose() },
-    h(DialogContent, { className: 'max-h-[90vh] max-w-sm overflow-y-auto' },
+    h(DialogContent, { className: 'max-h-[90vh] max-w-sm' },
       h(DialogHeader, null,
         h(DialogTitle, { className: 'break-all' }, 'Auto-ping · ' + account.label),
         h(DialogDescription, null, mode === 'schedule' ? copy.scheduleHelp : copy.pingHelp)
       ),
       h('div', { className: 'grid min-w-0 gap-3 text-sm' },
+        comparing && !stale && h('div', { role: 'status', className: 'grid gap-1 rounded-md border p-2 text-xs' },
+          h('strong', null, copy.savedPing),
+          [copy.ping[current.mode], current.auto_selected && 'Auto', current.model, current.schedule?.start,
+            current.schedule?.timezone, current.schedule && '×' + current.schedule.count, current.schedule?.catch_up && copy.catchUp
+          ].filter(Boolean).join(' · '),
+          copy.draftKept
+        ),
         h('label', null, copy.pingMode,
           h('select', { name: 'ping-mode', value: mode, className: fieldClass, disabled: saving, onChange: e => {
             if (e.target.value === 'off') {
@@ -1799,7 +1990,10 @@ function PingDialog({ account, initial, pool, ctx, copy, lang, onClose, onSaved,
             h('span', null, copy.poolMaximum(preview.daily_max))
           )
         ),
-        mode === 'schedule' && invalid && h('span', { role: 'alert', className: 'text-destructive' }, copy.scheduleError),
+        mode === 'schedule' && allowed && previewError && h('div', { role: 'alert', className: 'grid gap-2 text-destructive' },
+          previewError === 'invalid' ? copy.scheduleError : copy.previewFailed,
+          previewError === 'offline' && h(Button, { size: 'sm', variant: 'outline', onClick: retryPreview }, copy.retryBtn)
+        ),
         active && allowed && h(Fragment, null,
           h('label', null, copy.pingModel,
             h('select', { name: 'ping-model', className: fieldClass, disabled: saving || !models.length, value: model,
@@ -1983,7 +2177,7 @@ function AccountCard({
                   variant: 'ghost',
                   className: 'px-2',
                   'aria-label': copy.moveUpTip(Math.max(1, account.index - 1)),
-                  disabled: busy || account.index <= 1,
+                  disabled: busy || !compatible || account.index <= 1,
                   onClick: () => onMovePriority(account.id, account.index - 2)
                 },
                 UpIcon ? h(UpIcon, { className: 'size-3.5' }) : '↑'
@@ -1999,7 +2193,7 @@ function AccountCard({
                   variant: 'ghost',
                   className: 'px-2',
                   'aria-label': copy.moveDownTip(Math.min(totalAccounts, account.index + 1)),
-                  disabled: busy || account.index >= totalAccounts,
+                  disabled: busy || !compatible || account.index >= totalAccounts,
                   onClick: () => onMovePriority(account.id, account.index)
                 },
                 DownIcon ? h(DownIcon, { className: 'size-3.5' }) : '↓'
@@ -2035,12 +2229,14 @@ function AccountCard({
           ),
         h(
           Button,
-          { size: 'sm', variant: 'ghost', disabled: busy || !enabled || account.status === 'dead', onClick: () => onRefreshOne(account.id) },
+          { size: 'sm', variant: 'ghost', disabled: busy || !enabled || (account.status === 'dead' && account.status_detail !== 'quota_401'), onClick: () => onRefreshOne(account.id) },
           copy.checkQuotaBtn
         ),
         account.is_primary_singleton && account.status === 'dead' &&
           h('span', { className: 'text-xs' }, copy.reconnectPrimary)
-      )
+      ),
+      account.status === 'dead' && account.status_detail === 'quota_401' &&
+        h('div', { role: 'status', className: 'text-xs text-destructive' }, copy.quota401Hint)
     ),
     h(
       'div',
@@ -2119,7 +2315,7 @@ function AccountCard({
             h(StatusDot, { tone: 'warn' }),
             copy.lastPoolNote(account.last_error_message)
           ),
-        q.last_error && h('span', { className: 'text-muted-foreground/80' }, copy.quotaNote(Object.hasOwn(copy.quotaErrors, q.last_error) ? copy.quotaErrors[q.last_error] : q.last_error))
+        q.last_error && h('span', { className: account.status === 'dead' ? 'text-destructive' : 'text-muted-foreground/80' }, copy.quotaNote(Object.hasOwn(copy.quotaErrors, q.last_error) ? copy.quotaErrors[q.last_error] : q.last_error))
       )
   )
 }
@@ -2138,34 +2334,57 @@ function applyPoolState(client, queryKey, next) {
   return client.setQueryData(queryKey, current => newestPoolState(current, next))
 }
 
-async function refreshStaleQuota(ctx, queryKey) {
+async function postPoolUpdate(ctx, queryKey, path, body, ownMutation = false) {
   const profile = queryKey.at(-1)
   const previous = queryClient.getQueryState(queryKey)
-  const check = { observed: 0 }
-  quotaChecks.set(profile, check)
+  const group = pendingUpdates.get(profile) || { pending: 0, observed: 0, recheck: false }
+  if (group.pending) group.recheck = true
+  group.pending++
+  pendingUpdates.set(profile, group)
   let next
   try {
-    next = await ctx.rest('/refresh-quota', { method: 'POST', body: { force: false } })
-  } catch {
-    // A lost reply can still follow a successful quota update.
-    next = null
+    next = await ctx.rest(path, { method: 'POST', body })
+    return next
   } finally {
-    quotaChecks.delete(profile)
+    const current = queryClient.getQueryState(queryKey)
+    const result = next?.refresh_result
+    const outcome = { '/refresh-quota': result, '/balance': next?.balance_result, '/activate-model': next?.activate_result }[path]
+    const complete = outcome && Array.isArray(next?.accounts) && next.accounts.length === next.summary?.total &&
+      next.diagnostics?.protocol === PROTOCOL && next.settings && next.chat_model && Number.isFinite(next.snapshot_us)
+    const refreshed = path !== '/refresh-quota' || (next?.quota_stale === false &&
+      Number.isInteger(result?.updated) && result.updated >= 0 && !result.in_progress && !Object.keys(result.errors || {}).length)
+    const concurrent = previous?.dataUpdateCount !== current?.dataUpdateCount ||
+      current?.fetchStatus === 'fetching' || queryClient.isMutating() > Number(ownMutation) ||
+      group.observed > (next?.snapshot_us || 0) || current?.data?.snapshot_us > next?.snapshot_us
+    group.recheck ||= !complete || !refreshed || concurrent
+    if (--group.pending === 0) {
+      pendingUpdates.delete(profile)
+      if (group.recheck) await queryClient.invalidateQueries({ queryKey, exact: true })
+      else applyPoolState(queryClient, queryKey, next)
+    }
+    invalidateModelAndReadinessCaches(queryClient, path === '/activate-model')
   }
-  const current = queryClient.getQueryState(queryKey)
-  const result = next?.refresh_result
-  const complete = Array.isArray(next?.accounts) && next.accounts.length === next.summary?.total &&
-    next.diagnostics?.protocol === PROTOCOL && next.settings && next.chat_model && next.quota_stale === false &&
-    Number.isInteger(result?.updated) && result.updated >= 0 && !result.in_progress && !Object.keys(result.errors || {}).length
-  const concurrent = previous?.dataUpdateCount !== current?.dataUpdateCount ||
-    current?.fetchStatus === 'fetching' || queryClient.isMutating() > 0 ||
-    check.observed > (next?.snapshot_us || 0) || previous?.data?.snapshot_us > next?.snapshot_us
-  if (complete && !concurrent) {
-    applyPoolState(queryClient, queryKey, next)
-  } else {
-    await queryClient.invalidateQueries({ queryKey, exact: true })
+}
+
+async function runPoolAction(ctx, path, body, queryKey, copy = paletteCopy()) {
+  const key = queryKey || [...QUERY_ROOT, host.state.profile?.get?.() || 'default']
+  try {
+    const data = await postPoolUpdate(ctx, key, path, body, Boolean(queryKey))
+    if (!data?.refresh_result && !data?.balance_result && !data?.activate_result) throw new Error()
+    if (path === '/refresh-quota') {
+      notifyRefresh(data?.refresh_result, copy)
+    } else if (path === '/balance') {
+      host.notify(balanceMessage(data?.balance_result, copy))
+    } else {
+      const info = data?.activate_result
+      host.notify(info ? copy.switchedChatToast(info.provider, info.model) : copy.switchDone)
+    }
+  } catch (err) {
+    const fallback = { '/refresh-quota': copy.quotaFailed, '/balance': copy.balanceFailed, '/activate-model': copy.switchFailed }
+    if (err?.message?.includes('account_not_found')) host.notifyError(copy.accountGone)
+    else if (err?.message?.includes('selection_changed')) host.notifyError(copy.selectionChanged)
+    else host.notifyError(errorText(err, fallback[path]))
   }
-  return true
 }
 
 function usePoolState(ctx, queryKey) {
@@ -2174,6 +2393,10 @@ function usePoolState(ctx, queryKey) {
     structuralSharing: newestPoolState,
     queryFn: () => ctx.rest('/state'),
     staleTime: 15_000,
+    refetchOnWindowFocus: current => {
+      const deadline = current.state.data?.next_check_at
+      return deadline && deadline * 1000 <= Date.now() ? 'always' : true
+    },
     refetchInterval: current => {
       const due = current.state.data?.next_check_at
       return due ? Math.max(5_000, Math.min(60_000, due * 1000 - Date.now() + 500)) : 60_000
@@ -2186,7 +2409,10 @@ function usePoolState(ctx, queryKey) {
       queryKey: [...queryKey, 'refresh'],
       staleTime: 10_000,
       retry: false,
-      queryFn: () => refreshStaleQuota(ctx, queryKey)
+      queryFn: async () => {
+        await postPoolUpdate(ctx, queryKey, '/refresh-quota', { force: false })
+        return true
+      }
     }).catch(() => queryClient.invalidateQueries({ queryKey, exact: true, refetchType: 'none' }))
   }, [ctx, queryKey, due, query.dataUpdatedAt])
   return query
@@ -2247,6 +2473,14 @@ function CodexMultiAccountSettingsPage({ ctx }) {
   return h(ProfileSettings, { key: activeProfile || 'default', ctx, activeProfile })
 }
 
+function parkReasons(account, data) {
+  if (!account || account.status === 'parked') return []
+  const reasons = []
+  if (account.assigned_seat_id && data.chat_model?.provider === account.assigned_seat_id) reasons.push('pinned')
+  if (account.status === 'ok' && !account.model_blocked && data.summary?.eligible === 1) reasons.push('last')
+  return reasons
+}
+
 function ProfileSettings({ ctx, activeProfile }) {
   const qc = useQueryClient()
   const i18nCtx = typeof useI18n === 'function' ? useI18n() : null
@@ -2281,9 +2515,23 @@ function ProfileSettings({ ctx, activeProfile }) {
 
   const runAction = useMutation({
     mutationFn: ({ path, method = 'POST', body }) => ctx.rest(path, { method, body }),
-    onSuccess: (nextData, { checkReadiness }) => refreshPoolState(nextData, checkReadiness),
-    onError: (err, { inDialog }) => {
-      if (err?.message?.includes('account_not_found')) {
+    onSuccess: (nextData, { checkReadiness }) => {
+      if (nextData?.move_result?.history_saved === false) host.notify(copy.historyFailed)
+      return refreshPoolState(nextData, checkReadiness)
+    },
+    onError: async (err, { inDialog, parkId }) => {
+      if (err?.message?.includes('park_changed')) {
+        setParkTarget(null)
+        await qc.invalidateQueries({ queryKey })
+        host.notifyError(copy.parkChanged)
+        const updated = qc.getQueryData(queryKey)
+        const account = updated?.accounts?.find(row => row.id === parkId)
+        if (parkReasons(account, updated).length) setParkTarget(parkId)
+        return
+      }
+      if (err?.message?.includes('order_changed')) {
+        host.notifyError(copy.orderChanged)
+      } else if (err?.message?.includes('account_not_found')) {
         setRenameTarget(null)
         setRemoveTarget(null)
         setRedeemTarget(null)
@@ -2296,52 +2544,8 @@ function ProfileSettings({ ctx, activeProfile }) {
     }
   })
 
-  const activateModelMutation = useMutation({
-    mutationFn: ({ provider, model }) =>
-      ctx.rest('/activate-model', {
-        method: 'POST',
-        body: { provider, model }
-      }),
-    onSuccess: nextData => {
-      refreshPoolState(nextData, true)
-      const activeRes = nextData?.activate_result
-      if (activeRes?.provider && activeRes?.model) {
-        host.notify(copy.switchedChatToast(activeRes.provider, activeRes.model))
-      }
-    },
-    onError: err => {
-      host.notifyError(errorText(err, copy.switchFailed))
-    }
-  })
-
-  const refreshQuotasMutation = useMutation({
-    mutationFn: ({ entryId = null, force = true, silent = false } = {}) =>
-      ctx.rest('/refresh-quota', {
-        method: 'POST',
-        body: { entry_id: entryId, force }
-      }).then(res => ({ res, silent })),
-    onSuccess: ({ res, silent }) => {
-      refreshPoolState(res, false)
-      if (!silent) notifyRefresh(res?.refresh_result, copy)
-    },
-    onError: (err, vars) => {
-      if (err?.message?.includes('account_not_found')) {
-        host.notifyError(copy.accountGone)
-        return qc.invalidateQueries({ queryKey })
-      }
-      if (!vars?.silent) host.notifyError(errorText(err, copy.quotaFailed))
-    }
-  })
-
-  const balanceMutation = useMutation({
-    mutationFn: () => ctx.rest('/balance', { method: 'POST', body: {} }),
-    onSuccess: nextData => {
-      refreshPoolState(nextData, false)
-      host.notify(balanceMessage(nextData?.balance_result, copy))
-    },
-    onError: err => {
-      host.notifyError(errorText(err, copy.balanceFailed))
-    }
+  const poolAction = useMutation({
+    mutationFn: ({ path, body }) => runPoolAction(ctx, path, body, queryKey, copy)
   })
 
   const accounts = Array.isArray(data.accounts) ? data.accounts : []
@@ -2362,7 +2566,9 @@ function ProfileSettings({ ctx, activeProfile }) {
         ErrorState,
         {
           title: copy.errorTitle,
-          description: stateQuery.error instanceof Error ? stateQuery.error.message : copy.errorDesc
+          description: String(stateQuery.error?.message).includes('state.json')
+            ? copy.stateUnavailable
+            : stateQuery.error?.message || copy.errorDesc
         },
         h(
           'div',
@@ -2374,27 +2580,22 @@ function ProfileSettings({ ctx, activeProfile }) {
   }
 
   const summary = data.summary || { total: 0, healthy: 0, parked: 0, quota_exhausted: 0, exhausted: 0, dead: 0 }
+  const deadCount = summary.dead ?? accounts.filter(a => a.status === 'dead').length
   const strategy = data.strategy || 'fill_first'
   const anyBusy =
     runAction.isPending ||
-    refreshQuotasMutation.isPending ||
-    balanceMutation.isPending ||
-    activateModelMutation.isPending
+    poolAction.isPending
   const activeSeatIds = accounts.map(a => a.virtual_provider_id).filter(Boolean)
   const resetOption = accounts.find(a => a.id === data.reset_target)
   const resetOwner = accounts.find(a => a.index === data.reset_owner_slot)
   const redeemAccount = accounts.find(a => a.id === redeemTarget)
   const pingAccount = accounts.find(a => a.id === pingTarget?.id)
   const parkAccount = accounts.find(a => a.id === parkTarget && a.status !== 'parked')
-  const parkWarning = account => {
-    if (!account || account.status === 'parked') return ''
-    const pinned = account.assigned_seat_id && data.chat_model?.provider === account.assigned_seat_id
-    const last = account.status === 'ok' && !account.model_blocked && summary.eligible === 1
-    return [pinned && copy.turnOffPin, last && copy.turnOffLast].filter(Boolean).join(' ')
-  }
+  const parkWarning = account => parkReasons(account, data)
+    .map(reason => reason === 'pinned' ? copy.turnOffPin : copy.turnOffLast).join(' ')
   const toggle = account => {
     const action = account.status === 'parked' ? 'unpark' : 'park'
-    runAction.mutate({ path: '/accounts/' + encodeURIComponent(account.id) + '/' + action, body: {} })
+    runAction.mutate({ path: '/accounts/' + encodeURIComponent(account.id) + '/' + action, body: {}, parkId: account.id })
   }
   const currentRefreshMin = Number(settings.quota_refresh_minutes) || 5
   const intervalChoices = REFRESH_INTERVAL_PRESETS.includes(currentRefreshMin)
@@ -2417,9 +2618,19 @@ function ProfileSettings({ ctx, activeProfile }) {
           h('h2', { className: 'text-base font-semibold text-foreground' }, copy.pageTitle),
           h(
             Badge,
-            { variant: (summary.eligible ?? summary.healthy) > 0 ? 'success' : summary.total > 0 ? 'warn' : 'muted' },
+            {
+              variant:
+                (summary.eligible ?? summary.healthy) > 0
+                  ? 'success'
+                  : deadCount > 0
+                    ? 'destructive'
+                    : summary.total > 0
+                      ? 'warn'
+                      : 'muted'
+            },
             copy.readyBadge(summary.eligible ?? summary.healthy, summary.enabled ?? summary.total)
           ),
+          deadCount > 0 && h(Badge, { variant: 'destructive' }, copy.reauthBadge(deadCount)),
           (summary.quota_exhausted || 0) > 0 && h(Badge, { variant: 'warn' }, copy.quotaZeroBadge(summary.quota_exhausted)),
           summary.exhausted > 0 && h(Badge, { variant: 'warn' }, copy.cooldownBadge(summary.exhausted)),
           summary.parked > 0 && h(Badge, { variant: 'muted' }, copy.parkedBadge(summary.parked))
@@ -2446,9 +2657,9 @@ function ProfileSettings({ ctx, activeProfile }) {
               size: 'sm',
               variant: 'outline',
               disabled: anyBusy,
-              onClick: () => refreshQuotasMutation.mutate({ entryId: null, force: true, silent: false })
+              onClick: () => poolAction.mutate({ path: '/refresh-quota', body: { entry_id: null, force: true } })
             },
-            refreshQuotasMutation.isPending ? copy.checkingBtn : copy.refreshAllBtn
+            poolAction.isPending && poolAction.variables?.path === '/refresh-quota' ? copy.checkingBtn : copy.refreshAllBtn
           ),
         accounts.length > 1 &&
           h(
@@ -2457,7 +2668,7 @@ function ProfileSettings({ ctx, activeProfile }) {
               size: 'sm',
               variant: 'secondary',
               disabled: anyBusy,
-              onClick: () => balanceMutation.mutate()
+              onClick: () => poolAction.mutate({ path: '/balance', body: {} })
             },
             copy.balanceBtn
           ),
@@ -2486,12 +2697,13 @@ function ProfileSettings({ ctx, activeProfile }) {
     h(ChatModelBanner, {
       chatModel: data.chat_model,
       accounts,
-      busy: anyBusy,
+      busy: anyBusy || data.diagnostics?.protocol !== PROTOCOL || data.diagnostics?.restart_required,
       copy,
-      onActivate: (provider, model) => activateModelMutation.mutate({ provider, model })
+      onActivate: (provider, model) => poolAction.mutate({ path: '/activate-model', body: { provider, model } })
     }),
     accounts.length > 0 && h('div', { className: 'grid gap-1 text-xs text-muted-foreground' },
       summary.model && h('span', null, copy.selection(summary.model)),
+      summary.unknown > 0 && h('span', { role: 'status' }, copy.unverified(summary.unknown)),
       strategy === 'fill_first' && accounts.length > 1 && h('span', null, copy.reviewOrder),
       data.reset_pending && h('span', { role: 'status' },
         resetOwner
@@ -2522,8 +2734,11 @@ function ProfileSettings({ ctx, activeProfile }) {
               busy: anyBusy,
               copy,
               lang,
-              onMovePriority: (id, priority, origin = 'arrow') =>
-                runAction.mutate({ path: `/accounts/${encodeURIComponent(id)}/promote`, body: { priority, origin } }),
+              onMovePriority: (id, priority, origin = 'arrow') => {
+                const body = { priority, origin }
+                if (origin === 'arrow') body.expected_order = accounts.map(row => row.id)
+                runAction.mutate({ path: '/accounts/' + encodeURIComponent(id) + '/promote', body })
+              },
               compatible: data.diagnostics?.protocol === PROTOCOL && !data.diagnostics?.restart_required,
               onToggle: account => parkWarning(account) ? setParkTarget(account.id) : toggle(account),
               onPing: () => setPingTarget(acc),
@@ -2535,7 +2750,7 @@ function ProfileSettings({ ctx, activeProfile }) {
               },
               onRenameClick: target => setRenameTarget(target),
               onRemoveClick: target => setRemoveTarget(target),
-              onRefreshOne: id => refreshQuotasMutation.mutate({ entryId: id, force: true, silent: false })
+              onRefreshOne: id => poolAction.mutate({ path: '/refresh-quota', body: { entry_id: id, force: true } })
             })
           )
         ),
@@ -2678,22 +2893,28 @@ function ProfileSettings({ ctx, activeProfile }) {
       }
     }),
     pingAccount && data.diagnostics?.protocol === PROTOCOL && !data.diagnostics?.restart_required && h(PingDialog, {
-      key: pingAccount.id + ':' + (pingTarget.auto_ping?.revision || ''),
+      key: pingAccount.id,
       initial: pingTarget, account: pingAccount, pool: data.ping_pool, ctx, copy, lang, onSaved: refreshPoolState, onClose: () => setPingTarget(null),
       onReview: updated => {
         const latest = refreshPoolState(updated)
-        setPingTarget(latest?.accounts?.find(a => a.id === pingAccount.id) || null)
+        const row = latest?.accounts?.find(a => a.id === pingAccount.id)
+        setPingTarget(row || null)
+        return row
       }
     }),
     h(ConfirmDialog, {
-      open: Boolean(parkAccount),
+      key: parkAccount?.id + ':' + parkWarning(parkAccount),
+      open: Boolean(parkAccount && parkWarning(parkAccount)),
       onClose: () => setParkTarget(null),
       title: copy.turnOffTitle(parkAccount?.label),
       description: parkWarning(parkAccount),
       confirmLabel: copy.turnOff,
       onConfirm: async () => {
         if (!parkAccount || anyBusy) return
-        await runAction.mutateAsync({ path: '/accounts/' + encodeURIComponent(parkAccount.id) + '/park', body: {}, inDialog: true })
+        await runAction.mutateAsync({
+          path: '/accounts/' + encodeURIComponent(parkAccount.id) + '/park',
+          body: { confirmations: parkReasons(parkAccount, data) }, parkId: parkAccount.id, inDialog: true
+        })
         setParkTarget(null)
       }
     }),
@@ -2735,16 +2956,19 @@ function CodexPoolStatusbarChip({ ctx }) {
   const percentages = windows.map(({ left }) => displayPercent(left) + '%')
   const next = preferred ? ' · → #' + preferred.index : ''
   const leftText = percentages.length ? ' · ' + percentages.join('/') : ''
+  const deadCount = data.summary.dead ?? accounts.filter(a => a.status === 'dead').length
   const low = windows.some(({ left }) => left <= LOW_QUOTA_WARN_PCT)
-  const tone = healthy === 0 ? 'bad' : low || preferred?.quota?.uncertain ? 'warn' : 'good'
+  const tone = healthy === 0 ? 'bad' : low || preferred?.quota?.uncertain || deadCount > 0 ? 'warn' : 'good'
   const primary = accounts[0]
   const chat = data.chat_model
   const pinned = chat?.using_codex_seat && accounts.find(a => a.assigned_seat_id === chat.provider)
+  const primaryDeadShown = preferred?.index > 1 && deadCount === 1 && primary?.status === 'dead'
   const tipText = [
     copy.poolCounts(data.summary.total, total, healthy),
     preferred ? copy.expected(preferred.index, preferred.label) : copy.readyBadge(healthy, total),
     ...windows.map(({ label, left }) => copy[label] + ' · ' + copy.quotaLeft(displayPercent(left))),
     preferred?.index > 1 && '#1 ' + statusMeta(primary, data.summary.next_slot, copy, lang).text,
+    deadCount > 0 && !primaryDeadShown && copy.reauthBadge(deadCount),
     data.summary.model,
     pinned && copy.pinnedChat(pinned.index),
     chat?.seat_paused && copy.pinUnavailable,
@@ -2821,16 +3045,16 @@ export default {
   name: 'Codex Multi-Account',
   register(ctx) {
     const syncUiCaches = event => {
-      const observed = event?.payload?.reason === 'quota' && event.payload.observed_us
+      const observed = event?.payload?.observed_us
       queryClient.invalidateQueries({
         queryKey: QUERY_ROOT,
         predicate: query => {
           if (query.queryKey.length !== QUERY_ROOT.length + 1) return false
-          if (!observed) return true
-          if (query.state.data?.snapshot_us >= observed) return false
-          const check = quotaChecks.get(query.queryKey.at(-1))
-          if (!check) return true
-          check.observed = Math.max(check.observed, observed)
+          if (observed && query.state.data?.snapshot_us >= observed) return false
+          const group = pendingUpdates.get(query.queryKey.at(-1))
+          if (!group) return true
+          if (observed) group.observed = Math.max(group.observed, observed)
+          else group.recheck = true
           return false
         }
       })
@@ -2885,19 +3109,7 @@ export default {
           get label() { return 'Codex Multi-Account · ' + paletteCopy().paletteSwitch },
           icon: icons.Cpu || icons.Check,
           keywords: ['codex', 'chatgpt', 'model', 'main', 'switch', 'pool'],
-          run: () => {
-            ctx
-              .rest('/activate-model', { method: 'POST', body: { provider: 'openai-codex', model: '' } })
-              .then(res => {
-                syncUiCaches()
-                if (typeof window !== 'undefined') window.dispatchEvent(new Event('focus'))
-                const info = res?.activate_result
-                host.notify(
-                  info ? paletteCopy().switchedChatToast(info.provider, info.model) : paletteCopy().switchDone
-                )
-              })
-              .catch(err => host.notifyError(errorText(err, paletteCopy().switchFailed)))
-          }
+          run: () => runPoolAction(ctx, '/activate-model', { provider: 'openai-codex', model: '' })
         }
       },
       {
@@ -2908,15 +3120,7 @@ export default {
           get label() { return 'Codex Multi-Account · ' + paletteCopy().paletteBalance },
           icon: icons.RefreshCw,
           keywords: ['codex', 'chatgpt', 'balance', 'quota', 'rotate'],
-          run: () => {
-            ctx
-              .rest('/balance', { method: 'POST', body: {} })
-              .then(res => {
-                syncUiCaches()
-                host.notify(balanceMessage(res?.balance_result, paletteCopy()))
-              })
-              .catch(err => host.notifyError(errorText(err, paletteCopy().balanceFailed)))
-          }
+          run: () => runPoolAction(ctx, '/balance', {})
         }
       },
       {
@@ -2927,16 +3131,7 @@ export default {
           get label() { return 'Codex Multi-Account · ' + paletteCopy().paletteRefresh },
           icon: icons.RefreshCw,
           keywords: ['codex', 'chatgpt', 'quota', 'usage', 'refresh'],
-          run: () => {
-            ctx
-              .rest('/refresh-quota', { method: 'POST', body: { entry_id: null, force: true } })
-              .then(res => {
-                syncUiCaches()
-                const copy = MESSAGES[resolveUiLang(res.settings?.ui_language, 'en')] || MESSAGES.en
-                notifyRefresh(res.refresh_result, copy)
-              })
-              .catch(err => host.notifyError(errorText(err, paletteCopy().quotaFailed)))
-          }
+          run: () => runPoolAction(ctx, '/refresh-quota', { entry_id: null, force: true })
         }
       }
     ])

@@ -22,7 +22,9 @@ from . import CODEX_DEFAULT_BASE_URL, CODEX_PROVIDER_ID, SHARED_RUNTIME
 from .jwt_meta import build_seat_env_var, codex_headers_for_token, extract_account_identity, resolve_display_label
 from .availability import account_status, locked_pool
 from .service import (
+    StateUnavailable,
     _ensure_seat_map,
+    _pool_snapshot,
     load_plugin_state,
     read_plugin_settings,
     save_plugin_state,
@@ -374,6 +376,15 @@ def _disable_seat_profile(seat_provider_id: str) -> None:
         register_provider(existing)
 
 
+def dashboard_overview() -> dict:
+    with _SYNC_LOCK:
+        with locked_pool():
+            snapshot = _pool_snapshot()
+        expose = snapshot.overview["settings"]["expose_account_providers"]
+        _sync_seats(snapshot.entries, snapshot.state, expose, snapshot.models)
+        return snapshot.overview
+
+
 def sync_virtual_providers() -> list[str]:
     """Synchronize registered `codex-<seat>` virtual providers with the active pool, quota state, and toggle setting."""
     with _SYNC_LOCK:
@@ -384,106 +395,113 @@ def sync_virtual_providers() -> list[str]:
                 pool = load_pool(CODEX_PROVIDER_ID)
                 entries = pool.entries()
                 state = load_plugin_state()
-                seat_slugs, changed = _ensure_seat_map(entries, state)
+                _, changed = _ensure_seat_map(entries, state)
                 if changed:
                     save_plugin_state(state)
+        except StateUnavailable:
+            raise
         except Exception:
             logger.debug("Virtual provider sync skipped during bootstrap", exc_info=True)
             return []
 
-        parked_ids = set(state.get("parked_ids") or [])
-        overrides = state.get("label_overrides") or {}
-        quota_cache = state.get("quota_cache") or {}
-        home = get_hermes_home()
-        known_seats = SHARED_RUNTIME.active_seats.get(home, set(state["registered_seat_ids"]) | set(state["retired_seat_ids"]))
-        now = time.time()
+        return _sync_seats(entries, state, expose_enabled, resolve_available_codex_models())
 
-        rows = read_credential_pool()
-        for seat_id in known_seats | set(state["registered_seat_ids"]) | set(state["retired_seat_ids"]):
-            if any(isinstance(row, dict) and row.get("source") == POINTER_SOURCE for row in rows.get(seat_id) or []):
-                _clear_pointer_rows(seat_id)
 
-        if not expose_enabled or not entries:
-            for seat_id in known_seats:
-                _disable_seat_profile(seat_id)
-            SHARED_RUNTIME.active_seats[home] = set()
-            return []
+def _sync_seats(entries, state, expose_enabled, models):
+    seat_slugs = state["seat_slugs"]
+    parked_ids = set(state.get("parked_ids") or [])
+    overrides = state.get("label_overrides") or {}
+    quota_cache = state.get("quota_cache") or {}
+    home = get_hermes_home()
+    known_seats = SHARED_RUNTIME.active_seats.get(home, set(state["registered_seat_ids"]) | set(state["retired_seat_ids"]))
+    now = time.time()
 
-        curated_models = tuple(resolve_available_codex_models())
-        sole_cred = sum(e.last_status != STATUS_DEAD for e in entries) <= 1
-        active_seats: list[str] = []
-        for idx, entry in enumerate(entries):
-            seat_id = seat_slugs.get(entry.id)
-            if not seat_id:
+    rows = read_credential_pool()
+    for seat_id in known_seats | set(state["registered_seat_ids"]) | set(state["retired_seat_ids"]):
+        if any(isinstance(row, dict) and row.get("source") == POINTER_SOURCE for row in rows.get(seat_id) or []):
+            _clear_pointer_rows(seat_id)
+
+    if not expose_enabled or not entries:
+        for seat_id in known_seats:
+            _disable_seat_profile(seat_id)
+        SHARED_RUNTIME.active_seats[home] = set()
+        return []
+
+    curated_models = tuple(models)
+    sole_cred = sum(e.last_status != STATUS_DEAD for e in entries) <= 1
+    active_seats: list[str] = []
+    for idx, entry in enumerate(entries):
+        seat_id = seat_slugs.get(entry.id)
+        if not seat_id:
+            continue
+        cached_q = quota_cache.get(entry.id) if isinstance(quota_cache.get(entry.id), dict) else None
+        eff_status, _rem, _detail = account_status(
+            entry,
+            parked_ids,
+            now,
+            cached_q=cached_q,
+            sole_credential=sole_cred,
+        )
+        if eff_status != "ok":
+            continue
+
+        identity = extract_account_identity(entry.access_token)
+        display_label = resolve_display_label(
+            entry.label,
+            overrides.get(entry.id),
+            identity,
+            fallback_index=idx + 1,
+        )
+        plan_suffix = f" ({identity.plan_display})" if identity.plan_display else ""
+        email_note = f" - {identity.email}" if identity.email else ""
+
+        name = f"Codex · {display_label}{plan_suffix}"
+        description = f"Pinned ChatGPT Codex seat '{display_label}'{email_note}"
+        existing = get_provider_profile(seat_id)
+        if isinstance(existing, CodexSeatProfile):
+            if (
+                existing.listed() and existing.entry_id == entry.id and existing.principal == identity.principal_key
+                and existing.display_name == name and existing.description == description
+                and existing.static_models == curated_models and existing.fallback_models == curated_models
+            ):
+                active_seats.append(seat_id)
                 continue
-            cached_q = quota_cache.get(entry.id) if isinstance(quota_cache.get(entry.id), dict) else None
-            eff_status, _rem, _detail = account_status(
-                entry,
-                parked_ids,
-                now,
-                cached_q=cached_q,
-                sole_credential=sole_cred,
-            )
-            if eff_status != "ok":
-                continue
+            if existing.profile_home == home:
+                existing.seat_enabled = False
+                existing.invalidate_catalog_cache()
+        profile = CodexSeatProfile(
+            name=seat_id,
+            api_mode="codex_responses",
+            display_name=name,
+            description=description,
+            principal=identity.principal_key,
+            hidden=False,
+            env_vars=(build_seat_env_var(seat_id),),
+            base_url="",
+            auth_type="api_key",
+            supports_streaming=True,
+            supports_health_check=False,
+            supports_model_listing=True,
+            supports_vision=True,
+            supports_vision_tool_messages=True,
+            fallback_models=curated_models,
+            default_aux_model="gpt-6-luna",
+            hostnames=(),
+            ambient_credentials=True,
+            static_models=curated_models,
+            picker_after=CODEX_PROVIDER_ID,
+            registry_after=CODEX_PROVIDER_ID,
+            entry_id=entry.id,
+            seat_enabled=True,
+        )
+        profile.picker_catalog = profile._catalog_for_picker
+        register_provider(profile)
+        active_seats.append(seat_id)
 
-            identity = extract_account_identity(entry.access_token)
-            display_label = resolve_display_label(
-                entry.label,
-                overrides.get(entry.id),
-                identity,
-                fallback_index=idx + 1,
-            )
-            plan_suffix = f" ({identity.plan_display})" if identity.plan_display else ""
-            email_note = f" - {identity.email}" if identity.email else ""
-
-            name = f"Codex · {display_label}{plan_suffix}"
-            description = f"Pinned ChatGPT Codex seat '{display_label}'{email_note}"
-            existing = get_provider_profile(seat_id)
-            if isinstance(existing, CodexSeatProfile):
-                if (
-                    existing.listed() and existing.entry_id == entry.id and existing.principal == identity.principal_key
-                    and existing.display_name == name and existing.description == description
-                    and existing.static_models == curated_models and existing.fallback_models == curated_models
-                ):
-                    active_seats.append(seat_id)
-                    continue
-                if existing.profile_home == home:
-                    existing.seat_enabled = False
-                    existing.invalidate_catalog_cache()
-            profile = CodexSeatProfile(
-                name=seat_id,
-                api_mode="codex_responses",
-                display_name=name,
-                description=description,
-                principal=identity.principal_key,
-                hidden=False,
-                env_vars=(build_seat_env_var(seat_id),),
-                base_url="",
-                auth_type="api_key",
-                supports_streaming=True,
-                supports_health_check=False,
-                supports_model_listing=True,
-                supports_vision=True,
-                supports_vision_tool_messages=True,
-                fallback_models=curated_models,
-                default_aux_model="gpt-6-luna",
-                hostnames=(),
-                ambient_credentials=True,
-                static_models=curated_models,
-                picker_after=CODEX_PROVIDER_ID,
-                registry_after=CODEX_PROVIDER_ID,
-                entry_id=entry.id,
-                seat_enabled=True,
-            )
-            profile.picker_catalog = profile._catalog_for_picker
-            register_provider(profile)
-            active_seats.append(seat_id)
-
-        for stale_seat in known_seats - set(active_seats):
-            _disable_seat_profile(stale_seat)
-        SHARED_RUNTIME.active_seats[home] = set(active_seats)
-        return active_seats
+    for stale_seat in known_seats - set(active_seats):
+        _disable_seat_profile(stale_seat)
+    SHARED_RUNTIME.active_seats[home] = set(active_seats)
+    return active_seats
 
 
 def deactivate_virtual_providers_in_memory() -> None:
