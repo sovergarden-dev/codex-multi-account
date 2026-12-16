@@ -4,6 +4,18 @@ All notable changes to the **Codex Multi-Account** plugin are documented in this
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2026-12-17
+
+### Changed
+- Register Hermes `post_api_request` hook and tighten `inspect_quota` polling to 1 minute within 15 percentage points of an enabled reserve floor, updating Desktop and `README.md` caveats to document single-turn tool-loop credential pinning in Hermes 1.0.3.
+- Recompute pending Auto-ping `weekly` wait schedules immediately when reserve settings change, and share pause-precedence ordering between `account_status` and `_reconcile`.
+
+### Fixed
+- Preserve longer native cooldowns behind shorter proactive reserve markers by tracking `cleared_at` provenance, retaining non-reset held snapshots on natural marker expiry, and extending the disk marker deadline to cover the masked native cooldown.
+- Mask probe-clearable `402 billing` cooldowns matching Hermes's classifier under active reserve floors while still preventing `clear_held_quota_runtime` from dropping billing cooldowns on reset redemption.
+- Keep active `quota_reserved` windows protected across partial usage snapshots, reconcile pauses after `_prepare_entry_token` OAuth refreshes, validate `state.json` before writing reserve settings with rollback on reconciliation errors, read reserve policy inside `locked_pool()` across refresh and Auto-ping dispatch paths, and expose `quota.quota_exhausted` so Desktop reset dialogs do not require Force when a window already reached 100%.
+- Pin fake clock timestamps before configuring accounts in `test_ping_blocks_unsafe_accounts_and_conflicting_updates` to eliminate sub-second Windows timer flakiness.
+
 ## [1.5.0] - 2026-12-16
 
 ### Added

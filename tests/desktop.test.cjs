@@ -1141,6 +1141,32 @@ test('5h and 7d reserve floor controls use draft-then-commit validation and surf
   assert.deepEqual(calls[2], { url: '/settings', method: 'POST', body: { reserve_5h_enabled: false } })
 })
 
+test('RedeemResetDialog allows unforced confirm when quota.quota_exhausted is true behind weekly reserve', async t => {
+  const data = fixture()
+  data.accounts[0].status = 'quota_reserved'
+  data.accounts[0].status_detail = '7d'
+  data.accounts[0].quota = { session_used_pct: 100, weekly_used_pct: 80, banked_resets: 1, quota_exhausted: true }
+  data.accounts[1].quota = { session_used_pct: 10, weekly_used_pct: 10, banked_resets: 1, quota_exhausted: false }
+
+  const { calls, click, text } = await mount(t, data)
+  const redeemButtons = [...document.querySelectorAll('button')].filter(b => b.textContent === 'Redeem Reset (1)')
+  assert.equal(redeemButtons.length, 2)
+
+  await act(async () => redeemButtons[0].click())
+  assert.doesNotMatch(text(), /not at 0% remaining yet/)
+  const confirmBtn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Redeem 1 Reset Credit')
+  assert.equal(confirmBtn.disabled, false)
+  await act(async () => confirmBtn.click())
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { url: '/accounts/alice/redeem-reset', method: 'POST', body: { force: false } })
+
+  await act(async () => redeemButtons[1].click())
+  assert.match(text(), /not at 0% remaining yet/)
+  const lockedBtn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Redeem 1 Reset Credit')
+  assert.equal(lockedBtn.disabled, true)
+  await click('Cancel')
+})
+
 test('Desktop EN and VI message dictionaries keep full key parity including nested objects', () => {
   const entry = fs.readFileSync(path.join(__dirname, '..', 'desktop', 'plugin.js'), 'utf8')
   const match = entry.match(/const MESSAGES = (\{[\s\S]*?\n\})\n/)

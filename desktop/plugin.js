@@ -43,7 +43,7 @@ import {
 
 const PLUGIN_ID = 'codex-multi-account'
 const PROTOCOL = 9
-const DESKTOP_VERSION = '1.5.0'
+const DESKTOP_VERSION = '1.5.1'
 const SETTINGS_PAGE_ID = 'accounts'
 const QUERY_ROOT = ['plugin', PLUGIN_ID, 'state']
 const REFRESH_INTERVAL_PRESETS = [1, 3, 5, 10, 15, 30, 60]
@@ -260,7 +260,7 @@ const MESSAGES = {
     autoPromoteTitle: 'Auto-Promote Least-Used Account on New Session',
     autoPromoteDesc: 'Before a new chat session sends its first message, promotes the healthy account with the most remaining 7d/5h quota to #1 without switching mid-conversation.',
     refreshIntervalTitle: 'Quota Cache Refresh Interval',
-    refreshIntervalDesc: 'Check quota on session open, after a turn and in Desktop. A window reset triggers an earlier check.',
+    refreshIntervalDesc: 'Check quota on session open, during Codex runs, after turns and in Desktop. Tightens to 1 minute near an enabled reserve floor or window reset.',
     intervalLabel: mins => (mins === 5 ? '5 minutes (Default)' : `${mins} minute${mins === 1 ? '' : 's'}`),
     reserve5hTitle: 'Keep minimum 5h quota remaining',
     reserve5hDesc: 'Automatically skip an account when remaining 5h quota reaches or drops below this percentage.',
@@ -270,7 +270,7 @@ const MESSAGES = {
     reserveSaveBtn: 'Save %',
     reserveFloorHint: pct => `Reserve floor <=${pct}%`,
     reserveInvalidPct: 'Enter a whole number between 1 and 99.',
-    reserveCaveat: 'Checked on each refresh cycle (quota_refresh_minutes), open session, and turn, so usage can dip slightly past your target between checks. If every pooled account is off or reserved, Hermes can fall back to the single primary login.',
+    reserveCaveat: 'Usage is checked on each refresh cycle (quota_refresh_minutes), during Codex runs, on session open and after turns, tightening to 1 minute as remaining quota nears your target. An already-running single turn with multiple tool calls keeps its current account until the turn ends or hits HTTP 429, while new turns, chats and subagents skip reserved accounts. If every pooled account is off or reserved, Hermes can fall back to the single primary login.',
     languageTitle: 'Plugin Interface Language',
     languageDesc: 'Choose Vietnamese or English for this Codex Multi-Account management page and dialogs.',
     languageChoices: {
@@ -576,7 +576,7 @@ const MESSAGES = {
     autoPromoteTitle: 'Tự đẩy tài khoản còn nhiều hạn mức nhất lên #1 khi mở cuộc trò chuyện mới',
     autoPromoteDesc: 'Trước tin nhắn đầu tiên của phiên chat mới, tự đưa tài khoản còn dư nhiều hạn mức 7d/5h nhất lên #1 mà không ngắt quãng giữa cuộc trò chuyện đang chạy.',
     refreshIntervalTitle: 'Chu kỳ tự cập nhật hạn mức',
-    refreshIntervalDesc: 'Kiểm tra khi mở phiên, sau mỗi lượt chat và trên Desktop. Kiểm tra sớm hơn khi đến giờ hồi.',
+    refreshIntervalDesc: 'Kiểm tra khi mở phiên, trong lúc chạy Codex, sau mỗi lượt chat và trên Desktop. Tự rút về 1 phút khi gần ngưỡng giữ lại hoặc gần giờ hồi.',
     intervalLabel: mins => (mins === 5 ? '5 phút (Mặc định)' : `${mins} phút`),
     reserve5hTitle: 'Giữ lại tối thiểu hạn mức 5 giờ',
     reserve5hDesc: 'Tự động bỏ qua tài khoản khi phần hạn mức 5 giờ còn lại chạm hoặc xuống dưới mức này.',
@@ -586,7 +586,7 @@ const MESSAGES = {
     reserveSaveBtn: 'Lưu %',
     reserveFloorHint: pct => `Ngưỡng giữ lại <=${pct}%`,
     reserveInvalidPct: 'Hãy nhập số nguyên từ 1 đến 99.',
-    reserveCaveat: 'Hạn mức được kiểm tra theo chu kỳ làm mới (quota_refresh_minutes), khi mở phiên và sau mỗi lượt chat, nên có thể lố nhẹ giữa các lần kiểm tra. Nếu mọi tài khoản trong Pool đều tắt hoặc chạm ngưỡng giữ lại, Hermes có thể quay về tài khoản đăng nhập gốc.',
+    reserveCaveat: 'Hạn mức được kiểm tra theo chu kỳ làm mới (quota_refresh_minutes), trong lúc chạy Codex, khi mở phiên và sau mỗi lượt chat, tự rút về 1 phút khi gần chạm ngưỡng giữ lại. Một lượt chat đang chạy dở nhiều bước gọi công cụ vẫn giữ tài khoản hiện tại đến khi kết thúc lượt hoặc gặp HTTP 429, còn lượt mới, phiên mới và subagent sẽ tự bỏ qua tài khoản chạm ngưỡng. Nếu mọi tài khoản trong Pool đều tắt hoặc chạm ngưỡng giữ lại, Hermes có thể quay về tài khoản đăng nhập gốc.',
     languageTitle: 'Ngôn ngữ trang quản lý Plugin',
     languageDesc: 'Chọn Tiếng Việt hoặc Tiếng Anh cho toàn bộ nút bấm, giải thích và hộp thoại trong trang Codex Multi-Account.',
     languageChoices: {
@@ -1733,7 +1733,7 @@ function RedeemResetDialog({ account, open, onClose, onRedeem, copy }) {
   const [err, setErr] = useState('')
 
   const banked = account?.quota?.banked_resets || 0
-  const isExhausted = account?.status === 'quota_exhausted'
+  const isExhausted = account?.status === 'quota_exhausted' || Boolean(account?.quota?.quota_exhausted)
 
   useEffect(() => {
     if (open) {
