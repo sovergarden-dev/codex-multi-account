@@ -4,6 +4,16 @@ All notable changes to the **Codex Multi-Account** plugin are documented in this
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-16
+
+### Added
+- Configurable independent 5h (`reserve_5h_enabled`, `reserve_5h_pct`) and 7d (`reserve_7d_enabled`, `reserve_7d_pct`) quota reserve floors (`1` to `99` remaining %, off and `10%` by default), pausing eligible accounts (`quota_reserved`) with probe-immune `503 proactive_window_pause` markers without burning banked resets (`100%` only).
+- Protocol 9 Desktop UI controls (`ReserveSettingRow` with draft-then-commit validation), `Reserved` status/header badges, reserve-adjusted status-bar and meter warning thresholds, CLI `RESERVED` indicators, and Auto-ping weekly/5h reserve scheduling awareness.
+
+### Fixed
+- Preserve native Hermes cooldown provenance (`last_error_code`, `last_error_reason`, `last_error_message`, `failure_reason`, `cooldown_kind`, `transient_strikes`, `transient_at`) in sibling `state["runtime_meta"]` across parks, 401 pauses, and proactive quota pauses, with two-phase crash-safe writes, principal-change/DEAD/external-clear cleanup, and conservative fallback for legacy numeric-only `runtime_until` state.
+- Mask longer native rate-limit cooldowns behind active probe-immune reserve pauses until the reserve window clears, preventing Hermes background probes from reopening a reserved account prematurely.
+
 ## [1.4.1] - 2026-12-16
 
 ### Fixed
@@ -133,3 +143,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Non-blocking Device Code and Browser PKCE (`localhost:1455` with automatic fallback) OAuth flows with duplicate-principal detection.
 - Desktop settings UI (`Settings > Plugins > Codex Multi-Account`), status-bar indicator, Command Palette actions, 5h/7d quota bars, Park/Unpark/Promote/Reset/Rename/Remove controls, and pool selection strategy switcher.
 - Toggleable per-account virtual `ProviderProfile` seats (`codex-<seat>`) with pointer-backed `credential_pool` entries for simultaneous assignment across Models, True-MoA, and Subagent Delegation.
+
+[1.5.0]: https://github.com/sovergarden-dev/codex-multi-account/compare/1.4.1...1.5.0
