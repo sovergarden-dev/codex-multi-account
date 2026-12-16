@@ -3,7 +3,7 @@
   "label": "Codex Multi-Account",
   "description": "Manage multiple ChatGPT/Codex OAuth accounts, 5h/7d quotas, banked resets, rotation strategy, and virtual model seats",
   "icon": "Users",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "api": "plugin_api.py",
   "tab": {
     "hidden": true

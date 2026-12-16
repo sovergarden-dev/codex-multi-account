@@ -4,7 +4,7 @@ All notable changes to the **Codex Multi-Account** plugin are documented in this
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.4.0] - 2026-12-16
 
 ### Added
 - Start browser sign-in from Desktop without opening a tab automatically. Open the link on demand or paste the returned localhost URL from another device in the same dialog.
