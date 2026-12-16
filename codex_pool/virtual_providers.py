@@ -7,7 +7,7 @@ import logging
 import os
 from pathlib import Path
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -181,14 +181,166 @@ def _fetch_live_codex_models(token: str, base_url: str, *, verified_only: bool =
     return None
 
 
-@dataclass
+def _seat_bindings() -> dict[str, dict[Path, dict[str, Any]]]:
+    return vars(SHARED_RUNTIME).setdefault("seat_bindings", {})
+
+
+@dataclass(init=False)
 class CodexSeatProfile(ProviderProfile):
     """Virtual provider pinned to one `PooledCredential` in `credential_pool['openai-codex']`."""
 
-    entry_id: str = field(default="", kw_only=True)
-    seat_enabled: bool = field(default=True, kw_only=True)
-    profile_home: Path = field(default_factory=get_hermes_home, kw_only=True)
-    principal: str = field(default="", kw_only=True, repr=False)
+    def __init__(
+        self,
+        *args: Any,
+        entry_id: str = "",
+        seat_enabled: bool = True,
+        profile_home: Path | None = None,
+        principal: str = "",
+        bindings: dict[Any, dict[str, Any]] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        target_home = get_hermes_home() if profile_home is None else profile_home
+        object.__setattr__(self, "_fallback_home", target_home)
+        object.__setattr__(self, "_init_home", target_home)
+        object.__setattr__(
+            self,
+            "_bindings",
+            {
+                target_home: {
+                    "entry_id": entry_id,
+                    "principal": principal,
+                    "display_name": "",
+                    "description": "",
+                    "static_models": (),
+                    "fallback_models": (),
+                    "seat_enabled": bool(seat_enabled),
+                    "hidden": False,
+                    "profile_home": target_home,
+                }
+            },
+        )
+        try:
+            super().__init__(*args, **kwargs)
+        finally:
+            object.__setattr__(self, "_init_home", None)
+        if bindings is not None:
+            copied = {home: dict(data) for home, data in bindings.items()}
+            object.__setattr__(self, "_bindings", copied)
+            if profile_home is None and target_home not in copied and copied:
+                object.__setattr__(self, "_fallback_home", next(iter(copied)))
+        if self.picker_catalog is None:
+            self.picker_catalog = self._catalog_for_picker
+
+    @property
+    def bindings(self) -> dict[Any, dict[str, Any]]:
+        return self._bindings
+
+    def _current_binding(self) -> dict[str, Any] | None:
+        return self._bindings.get(get_hermes_home())
+
+    def _writable_binding(self) -> dict[str, Any]:
+        home = getattr(self, "_init_home", None) or get_hermes_home()
+        binding = self._bindings.get(home)
+        if binding is None:
+            binding = {
+                "entry_id": "",
+                "principal": "",
+                "display_name": "",
+                "description": "",
+                "static_models": (),
+                "fallback_models": (),
+                "seat_enabled": False,
+                "hidden": True,
+                "profile_home": home,
+            }
+            self._bindings[home] = binding
+        return binding
+
+    @property
+    def entry_id(self) -> str:
+        binding = self._current_binding()
+        return str(binding.get("entry_id") or "") if binding is not None else ""
+
+    @entry_id.setter
+    def entry_id(self, value: str) -> None:
+        self._writable_binding()["entry_id"] = str(value or "")
+
+    @property
+    def principal(self) -> str:
+        binding = self._current_binding()
+        return str(binding.get("principal") or "") if binding is not None else ""
+
+    @principal.setter
+    def principal(self, value: str) -> None:
+        self._writable_binding()["principal"] = str(value or "")
+
+    @property
+    def display_name(self) -> str:
+        binding = self._current_binding()
+        return str(binding.get("display_name") or "") if binding is not None else ""
+
+    @display_name.setter
+    def display_name(self, value: str) -> None:
+        self._writable_binding()["display_name"] = str(value or "")
+
+    @property
+    def description(self) -> str:
+        binding = self._current_binding()
+        return str(binding.get("description") or "") if binding is not None else ""
+
+    @description.setter
+    def description(self, value: str) -> None:
+        self._writable_binding()["description"] = str(value or "")
+
+    @property
+    def static_models(self) -> tuple:
+        binding = self._current_binding()
+        return tuple(binding.get("static_models") or ()) if binding is not None else ()
+
+    @static_models.setter
+    def static_models(self, value: Any) -> None:
+        self._writable_binding()["static_models"] = tuple(value or ())
+
+    @property
+    def fallback_models(self) -> tuple:
+        binding = self._current_binding()
+        return tuple(binding.get("fallback_models") or ()) if binding is not None else ()
+
+    @fallback_models.setter
+    def fallback_models(self, value: Any) -> None:
+        self._writable_binding()["fallback_models"] = tuple(value or ())
+
+    @property
+    def seat_enabled(self) -> bool:
+        binding = self._current_binding()
+        return bool(binding.get("seat_enabled", False)) if binding is not None else False
+
+    @seat_enabled.setter
+    def seat_enabled(self, value: bool) -> None:
+        self._writable_binding()["seat_enabled"] = bool(value)
+
+    @property
+    def hidden(self) -> bool:
+        binding = self._current_binding()
+        return bool(binding.get("hidden", True)) if binding is not None else True
+
+    @hidden.setter
+    def hidden(self, value: bool) -> None:
+        self._writable_binding()["hidden"] = bool(value)
+
+    @property
+    def profile_home(self) -> Path:
+        binding = self._current_binding()
+        if binding is not None:
+            return binding.get("profile_home", get_hermes_home())
+        if len(self._bindings) == 1:
+            only = next(iter(self._bindings.values()))
+            return only.get("profile_home", self._fallback_home)
+        return self._fallback_home
+
+    @profile_home.setter
+    def profile_home(self, value: Path) -> None:
+        self._writable_binding()["profile_home"] = value
 
     def _resolve_live_entry(self, *, force_refresh: bool = False) -> PooledCredential | None:
         if not self.listed() or not self.entry_id:
@@ -217,7 +369,11 @@ class CodexSeatProfile(ProviderProfile):
         return entry
 
     def listed(self) -> bool:
-        return self.seat_enabled and not self.hidden and self.profile_home == get_hermes_home()
+        binding = self._current_binding()
+        if binding is None:
+            return False
+        home = get_hermes_home()
+        return bool(binding.get("seat_enabled", True)) and not bool(binding.get("hidden", False)) and binding.get("profile_home", home) == home
 
     def api_mode_for_model(self, model: str, *, api_key: str | None = None) -> str | None:
         del model, api_key
@@ -366,11 +522,16 @@ def _clear_pointer_rows(seat_provider_id: str) -> None:
 
 
 def _disable_seat_profile(seat_provider_id: str) -> None:
+    home = get_hermes_home()
+    per_home = _seat_bindings().get(seat_provider_id)
+    if isinstance(per_home, dict) and home in per_home:
+        per_home[home]["seat_enabled"] = False
+        per_home[home]["hidden"] = True
     try:
         existing = get_provider_profile(seat_provider_id)
     except Exception:
         existing = None
-    if isinstance(existing, CodexSeatProfile) and existing.profile_home == get_hermes_home() and (existing.seat_enabled or not existing.hidden):
+    if isinstance(existing, CodexSeatProfile) and home in existing.bindings and (existing.seat_enabled or not existing.hidden):
         existing.invalidate_catalog_cache()
         existing.seat_enabled = False
         existing.hidden = True
@@ -414,7 +575,11 @@ def _sync_seats(entries, state, expose_enabled, models, *, reserve=None):
     overrides = state.get("label_overrides") or {}
     quota_cache = state.get("quota_cache") or {}
     home = get_hermes_home()
-    known_seats = SHARED_RUNTIME.active_seats.get(home, set(state["registered_seat_ids"]) | set(state["retired_seat_ids"]))
+    seat_bindings = _seat_bindings()
+    known_seats = set(SHARED_RUNTIME.active_seats.get(home, set(state["registered_seat_ids"]) | set(state["retired_seat_ids"])))
+    for seat_id, bindings in seat_bindings.items():
+        if home in bindings:
+            known_seats.add(seat_id)
     now = time.time()
 
     rows = read_credential_pool()
@@ -459,7 +624,23 @@ def _sync_seats(entries, state, expose_enabled, models, *, reserve=None):
 
         name = f"Codex · {display_label}{plan_suffix}"
         description = f"Pinned ChatGPT Codex seat '{display_label}'{email_note}"
+        per_home = seat_bindings.setdefault(seat_id, {})
         existing = get_provider_profile(seat_id)
+        if isinstance(existing, CodexSeatProfile):
+            for other_home, other_data in existing.bindings.items():
+                if other_home != home and other_home not in per_home:
+                    per_home[other_home] = dict(other_data)
+        per_home[home] = {
+            "entry_id": entry.id,
+            "principal": identity.principal_key,
+            "display_name": name,
+            "description": description,
+            "static_models": curated_models,
+            "fallback_models": curated_models,
+            "seat_enabled": True,
+            "hidden": False,
+            "profile_home": home,
+        }
         if isinstance(existing, CodexSeatProfile):
             if (
                 existing.listed() and existing.entry_id == entry.id and existing.principal == identity.principal_key
@@ -468,7 +649,7 @@ def _sync_seats(entries, state, expose_enabled, models, *, reserve=None):
             ):
                 active_seats.append(seat_id)
                 continue
-            if existing.profile_home == home:
+            if home in existing.bindings:
                 existing.seat_enabled = False
                 existing.invalidate_catalog_cache()
         profile = CodexSeatProfile(
@@ -495,6 +676,8 @@ def _sync_seats(entries, state, expose_enabled, models, *, reserve=None):
             registry_after=CODEX_PROVIDER_ID,
             entry_id=entry.id,
             seat_enabled=True,
+            profile_home=home,
+            bindings=per_home,
         )
         profile.picker_catalog = profile._catalog_for_picker
         register_provider(profile)
@@ -509,15 +692,25 @@ def _sync_seats(entries, state, expose_enabled, models, *, reserve=None):
 def deactivate_virtual_providers_in_memory() -> None:
     """Unload hook: hide in-memory seat profiles without wiping persisted settings."""
     with _SYNC_LOCK:
+        home = get_hermes_home()
+        seat_bindings = _seat_bindings()
+        known_seats = set(SHARED_RUNTIME.active_seats.pop(home, set()))
         try:
             state = load_plugin_state()
-            known_seats = SHARED_RUNTIME.active_seats.pop(get_hermes_home(), set()) | set(state["registered_seat_ids"])
+            known_seats.update(state["registered_seat_ids"])
         except Exception:
-            known_seats = set()
+            pass
+        for seat_id, bindings in seat_bindings.items():
+            if home in bindings:
+                known_seats.add(seat_id)
         for seat_id in known_seats:
+            per_home = seat_bindings.get(seat_id)
+            if isinstance(per_home, dict) and home in per_home:
+                per_home[home]["seat_enabled"] = False
+                per_home[home]["hidden"] = True
             try:
                 existing = get_provider_profile(seat_id)
-                if isinstance(existing, CodexSeatProfile) and existing.profile_home == get_hermes_home():
+                if isinstance(existing, CodexSeatProfile) and home in existing.bindings:
                     existing.invalidate_catalog_cache()
                     existing.seat_enabled = False
                     existing.hidden = True

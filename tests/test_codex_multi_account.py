@@ -4201,10 +4201,21 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
                 self._drain_refresh_workers()
         self.assertEqual(queued_calls, [(True, "codex-alice"), (True, "codex-bob")])
 
-    def test_refresh_worker_preserves_turn_open_429_reset_and_reload_queues(self) -> None:
+    def _load_plugin_instance(self):
+        spec = importlib.util.spec_from_file_location(
+            "codex_multi_account_pkg",
+            REPO_ROOT / "__init__.py",
+            submodule_search_locations=[str(REPO_ROOT)],
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_seat_active_traffic_refresh_survives_turn_and_open_merges(self) -> None:
         first, second = self._seed_primary_and_secondary()
 
-        def _exercise_busy_seat_with_followup(with_open: bool) -> None:
+        def _run_busy_seat(with_open: bool) -> None:
             self.assertTrue(service.update_plugin_settings({"auto_promote_least_used": True})["ok"])
             self.assertTrue(service.set_pool_strategy("least_used")["ok"])
             entered, release = threading.Event(), threading.Event()
@@ -4232,7 +4243,7 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
                 finally:
                     release.set()
                     self._drain_refresh_workers()
-            self.assertEqual(calls, [{"active_traffic": True, "provider": "codex-a"}, {}])
+            self.assertEqual(calls, [{"active_traffic": True, "provider": "codex-a"}, {}, {"active_traffic": True, "provider": "codex-b"}])
             if with_open:
                 balance_spy.assert_called_once()
             else:
@@ -4240,8 +4251,75 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
 
         for with_open in (False, True):
             with self.subTest(with_open=with_open):
-                _exercise_busy_seat_with_followup(with_open)
+                _run_busy_seat(with_open)
 
+        self.assertTrue(service.update_plugin_settings({"reserve_5h_enabled": True, "reserve_5h_pct": 10, "quota_refresh_minutes": 5})["ok"])
+        now = time.time()
+        entries_map = {e.id: e.access_token for e in load_pool("openai-codex").entries()}
+        state = service.load_plugin_state()
+        state["quota_cache"][first] = {
+            "fetched_at": now - 65, "session_used_pct": 20, "session_reset_at": now + 3600, "session_applicable": True,
+        }
+        state["quota_cache"][second] = {
+            "fetched_at": now - 35, "session_used_pct": 75, "session_reset_at": now + 3600, "session_applicable": True,
+        }
+        service.save_plugin_state(state)
+
+        entered_ttl, release_ttl = threading.Event(), threading.Event()
+        fetched_tokens: list[str | None] = []
+
+        def ttl_usage(provider, *, api_key=None, **kwargs):
+            fetched_tokens.append(api_key)
+            if api_key == entries_map[first] and not entered_ttl.is_set():
+                entered_ttl.set()
+                if not release_ttl.wait(8):
+                    raise TimeoutError
+                return self._sample(now, used=20, weekly=10)
+            return self._sample(now, used=76, weekly=10)
+
+        with (
+            patch("time.time", return_value=now),
+            patch.object(service, "fetch_account_usage", side_effect=ttl_usage),
+        ):
+            plugin_entry._after_api_request(provider="codex-alice")
+            try:
+                self.assertTrue(entered_ttl.wait(8))
+                plugin_entry._after_turn()
+                plugin_entry._on_session_open()
+                plugin_entry._after_api_request(provider="codex-bob")
+            finally:
+                release_ttl.set()
+                self._drain_refresh_workers()
+        self.assertEqual(fetched_tokens, [entries_map[first], entries_map[second]])
+
+        entered_merge, release_merge = threading.Event(), threading.Event()
+        merged_calls = []
+
+        def merge_refresh(**kwargs):
+            merged_calls.append(dict(kwargs))
+            if kwargs.get("provider") == "codex-a":
+                entered_merge.set()
+                if not release_merge.wait(8):
+                    raise TimeoutError
+            return {"ok": True, "data": {"updated": 0, "benches_changed": False, "errors": {}}}
+
+        with (
+            patch.object(plugin_entry, "refresh_quotas", side_effect=merge_refresh),
+            patch.object(plugin_entry, "get_pool_overview") as overview_spy,
+        ):
+            plugin_entry._after_api_request(provider="codex-a")
+            try:
+                self.assertTrue(entered_merge.wait(8))
+                plugin_entry._after_turn()
+                plugin_entry._after_api_request(provider="openai-codex")
+            finally:
+                release_merge.set()
+                self._drain_refresh_workers()
+        self.assertEqual(merged_calls, [{"active_traffic": True, "provider": "codex-a"}, {"active_traffic": True, "provider": None}])
+        overview_spy.assert_called_once()
+
+    def test_429_reset_defers_until_full_pool_refresh_completes(self) -> None:
+        first, second = self._seed_primary_and_secondary()
         self.assertTrue(service.activate_chat_model(model="gpt-6-sol")["ok"])
         self.assertTrue(service.update_plugin_settings({"auto_redeem_reset": True})["ok"])
         self._refresh(first, self._usage(100, seconds=5400, banked=1))
@@ -4308,26 +4386,88 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
             self._drain_refresh_workers()
         self.assertEqual(direct_events, [("refresh", "codex-alice"), ("refresh", None), ("redeem_check", "gpt-6-sol")])
 
-        def load_plugin_instance():
-            spec = importlib.util.spec_from_file_location(
-                "codex_multi_account_pkg",
-                REPO_ROOT / "__init__.py",
-                submodule_search_locations=[str(REPO_ROOT)],
-            )
-            assert spec is not None and spec.loader is not None
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            return mod
-
+    def test_multi_profile_refresh_owners_isolate_queues_across_load_and_unload(self) -> None:
         shared = service.SHARED_RUNTIME
-        old_mod = load_plugin_instance()
-        new_mod = load_plugin_instance()
-        old_calls, new_calls = [], []
+        home_a = self.hermes_home
+        home_b = self.case_dir / "profile_b"
+        home_b.mkdir(parents=True, exist_ok=True)
+        mod_a = self._load_plugin_instance()
+        mod_b = self._load_plugin_instance()
+        entered_a, release_a, b_done = threading.Event(), threading.Event(), threading.Event()
+        calls_a, calls_b = [], []
+        b_threads: list[threading.Thread] = []
+        try:
+            ctx_a = MagicMock(plugin_id="hermes_validate_probe_plugin")
+            ctx_b = MagicMock(plugin_id="hermes_validate_probe_plugin")
+            mod_a.register(ctx_a)
+            self.assertEqual(mod_a.owned_homes, {home_a})
+            self.assertIs(shared.refresh_owners[home_a], mod_a._MODULE_TOKEN)
+
+            def refresh_a(**kwargs):
+                calls_a.append(dict(kwargs))
+                if kwargs.get("provider") == "codex-a":
+                    entered_a.set()
+                    if not release_a.wait(8):
+                        raise TimeoutError
+                return {"ok": True, "data": {"updated": 0, "benches_changed": False, "errors": {}}}
+
+            def refresh_b(**kwargs):
+                calls_b.append(dict(kwargs))
+                b_threads.append(threading.current_thread())
+                b_done.set()
+                return {"ok": True, "data": {"updated": 0, "benches_changed": False, "errors": {}}}
+
+            with (
+                patch.object(mod_a, "refresh_quotas", side_effect=refresh_a),
+                patch.object(mod_b, "refresh_quotas", side_effect=refresh_b),
+            ):
+                mod_a._after_api_request(provider="codex-a")
+                try:
+                    self.assertTrue(entered_a.wait(8))
+                    mod_a._after_api_request(provider="codex-q")
+                    with patch.dict(os.environ, {"HERMES_HOME": str(home_b)}):
+                        mod_b.register(ctx_b)
+                        self.assertEqual(mod_b.owned_homes, {home_b})
+                        self.assertIs(shared.refresh_owners[home_a], mod_a._MODULE_TOKEN)
+                        self.assertIs(shared.refresh_owners[home_b], mod_b._MODULE_TOKEN)
+                        mod_b._after_api_request(provider="codex-b")
+                        self.assertTrue(b_done.wait(8))
+                        b_threads[0].join(8)
+                        self.assertFalse(b_threads[0].is_alive())
+                        mod_b._on_plugin_unload()
+                    self.assertEqual(mod_b.owned_homes, set())
+                    self.assertNotIn(home_b, shared.refresh_owners)
+                    self.assertIs(shared.refresh_owners[home_a], mod_a._MODULE_TOKEN)
+                    self.assertIs(shared.refresh_dispatches[home_a], mod_a._schedule_refresh)
+                    self.assertEqual(shared.pending_refreshes[home_a]["api_providers"], ["codex-q"])
+                finally:
+                    release_a.set()
+                    self._drain_refresh_workers()
+
+            self.assertEqual(calls_a, [{"active_traffic": True, "provider": "codex-a"}, {"active_traffic": True, "provider": "codex-q"}])
+            self.assertEqual(calls_b, [{"active_traffic": True, "provider": "codex-b"}])
+            self.assertNotIn(home_a, shared.pending_refreshes)
+        finally:
+            mod_a._on_plugin_unload()
+            mod_b._on_plugin_unload()
+            self._drain_refresh_workers()
+            for target_home in (home_a, home_b):
+                shared.pending_refreshes.pop(target_home, None)
+                shared.workers.discard(target_home)
+                shared.worker_owners.pop(target_home, None)
+                shared.refresh_owners.pop(target_home, None)
+                shared.refresh_dispatches.pop(target_home, None)
+                shared.legacy_waiters.discard(target_home)
+
+    def test_reload_handoff_preserves_queue_without_pop_drop_and_drains_legacy_worker(self) -> None:
+        shared = service.SHARED_RUNTIME
+        old_mod = self._load_plugin_instance()
+        new_mod = self._load_plugin_instance()
+        third_mod = self._load_plugin_instance()
+        old_calls, new_calls, third_calls = [], [], []
         old_entered, old_release = threading.Event(), threading.Event()
         try:
-            old_ctx = MagicMock(plugin_id="hermes_validate_probe_plugin")
-            new_ctx = MagicMock(plugin_id="hermes_validate_probe_plugin")
-            old_mod.register(old_ctx)
+            old_mod.register(MagicMock(plugin_id="hermes_validate_probe_plugin"))
 
             def old_refresh(**kwargs):
                 old_calls.append(dict(kwargs))
@@ -4348,8 +4488,8 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
                 try:
                     self.assertTrue(old_entered.wait(8))
                     old_mod._on_plugin_unload()
-                    new_mod.register(new_ctx)
-                    self.assertIs(shared.refresh_owner, new_mod._MODULE_TOKEN)
+                    new_mod.register(MagicMock(plugin_id="hermes_validate_probe_plugin"))
+                    self.assertIs(shared.refresh_owners[self.hermes_home], new_mod._MODULE_TOKEN)
                     new_mod._after_api_request(provider="codex-b")
                     new_mod._after_api_request(provider="codex-c")
                     self.assertEqual(shared.pending_refreshes[self.hermes_home]["api_providers"], ["codex-b", "codex-c"])
@@ -4360,30 +4500,214 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
             self.assertEqual(old_calls, [{"active_traffic": True, "provider": "codex-a"}])
             self.assertEqual(new_calls, [{"active_traffic": True, "provider": "codex-b"}, {"active_traffic": True, "provider": "codex-c"}])
             self.assertNotIn(self.hermes_home, shared.workers)
+            self.assertNotIn(self.hermes_home, shared.worker_owners)
             self.assertNotIn(self.hermes_home, shared.pending_refreshes)
 
+            third_mod.register(MagicMock(plugin_id="hermes_validate_probe_plugin"))
             shared.pending_refreshes[self.hermes_home] = {
-                "opening": False, "full_pool": False, "limited_models": [], "api_providers": ["codex-keep"],
+                "opening": False, "full_pool": False, "limited_models": [], "api_providers": ["codex-forwarded"],
                 "owner": new_mod._MODULE_TOKEN, "dispatch": new_mod._schedule_refresh,
             }
-            old_mod._unloaded.clear()
-            with patch.object(threading.Thread, "start", side_effect=RuntimeError("thread cap")):
-                with self.assertRaises(RuntimeError):
-                    old_mod._schedule_refresh(from_api_call=True, provider="codex-x")
-                self.assertIn(self.hermes_home, shared.pending_refreshes)
-                self.assertNotIn(self.hermes_home, shared.workers)
-                with self.assertRaises(RuntimeError):
-                    new_mod._schedule_refresh(from_api_call=True, provider="codex-y")
+            with patch.object(third_mod, "refresh_quotas", side_effect=lambda **kw: (third_calls.append(dict(kw)), {"ok": True, "data": {"updated": 0}})[1]):
+                new_mod._schedule_refresh(_drain_only=True)
+                self._drain_refresh_workers()
+            self.assertEqual(third_calls, [{"active_traffic": True, "provider": "codex-forwarded"}])
+
+            fourth_mod = self._load_plugin_instance()
+            fifth_mod = self._load_plugin_instance()
+            try:
+                shared.pending_refreshes[self.hermes_home] = {
+                    "opening": False, "full_pool": False, "limited_models": ["gpt-6-sol"], "api_providers": [],
+                    "owner": third_mod._MODULE_TOKEN, "dispatch": third_mod._schedule_refresh,
+                }
+                third_mod._on_plugin_unload()
+                self.assertEqual(shared.pending_refreshes[self.hermes_home]["limited_models"], ["gpt-6-sol"])
+                fourth_calls = []
+                with patch.object(fourth_mod, "refresh_quotas", side_effect=lambda **kw: (fourth_calls.append(dict(kw)), {"ok": True, "data": {"updated": 0}})[1]):
+                    fourth_mod.register(MagicMock(plugin_id="hermes_validate_probe_plugin"))
+                    self._drain_refresh_workers()
+                self.assertEqual(fourth_calls, [{}])
                 self.assertNotIn(self.hermes_home, shared.pending_refreshes)
-                self.assertNotIn(self.hermes_home, shared.workers)
+
+                gap_entered, gap_release = threading.Event(), threading.Event()
+                gap_calls_old, gap_calls_new = [], []
+                with patch.object(
+                    fourth_mod,
+                    "refresh_quotas",
+                    side_effect=lambda **kw: (gap_calls_old.append(dict(kw)), gap_entered.set(), gap_release.wait(8), {"ok": True, "data": {"updated": 0}})[3],
+                ):
+                    fourth_mod._after_api_request(provider="codex-gap-a")
+                    self.assertTrue(gap_entered.wait(8))
+                    fourth_mod._after_api_request(provider="codex-gap-b")
+                    fourth_mod._on_plugin_unload()
+                    gap_release.set()
+                    self._drain_refresh_workers()
+                self.assertEqual(gap_calls_old, [{"active_traffic": True, "provider": "codex-gap-a"}])
+                self.assertEqual(shared.pending_refreshes[self.hermes_home]["api_providers"], ["codex-gap-b"])
+                with patch.object(fifth_mod, "refresh_quotas", side_effect=lambda **kw: (gap_calls_new.append(dict(kw)), {"ok": True, "data": {"updated": 0}})[1]):
+                    fifth_mod.register(MagicMock(plugin_id="hermes_validate_probe_plugin"))
+                    self._drain_refresh_workers()
+                self.assertEqual(gap_calls_new, [{"active_traffic": True, "provider": "codex-gap-b"}])
+                self.assertNotIn(self.hermes_home, shared.pending_refreshes)
+            finally:
+                fourth_mod._on_plugin_unload()
+                fifth_mod._on_plugin_unload()
+
+            third_mod.register(MagicMock(plugin_id="hermes_validate_probe_plugin"))
+            legacy_calls = []
+            shared.workers.add(self.hermes_home)
+            shared.worker_owners.pop(self.hermes_home, None)
+            with patch.object(third_mod, "refresh_quotas", side_effect=lambda **kw: (legacy_calls.append(dict(kw)), {"ok": True, "data": {"updated": 0}})[1]):
+                third_mod._after_api_request(provider="codex-legacy")
+                third_mod._after_turn()
+                third_mod._after_turn()
+                self.assertIn(self.hermes_home, shared.legacy_waiters)
+                self.assertEqual(shared.pending_refreshes[self.hermes_home]["api_providers"], ["codex-legacy"])
+                self.assertTrue(shared.pending_refreshes[self.hermes_home]["full_pool"])
+                shared.workers.discard(self.hermes_home)
+                self._drain_refresh_workers()
+            self.assertEqual(legacy_calls, [{}, {"active_traffic": True, "provider": "codex-legacy"}])
+            self.assertNotIn(self.hermes_home, shared.legacy_waiters)
+            self.assertNotIn(self.hermes_home, shared.pending_refreshes)
         finally:
             old_mod._on_plugin_unload()
             new_mod._on_plugin_unload()
+            third_mod._on_plugin_unload()
             self._drain_refresh_workers()
             shared.pending_refreshes.pop(self.hermes_home, None)
             shared.workers.discard(self.hermes_home)
-            shared.refresh_owner = plugin_entry._MODULE_TOKEN
-            shared.refresh_dispatch = plugin_entry._schedule_refresh
+            shared.worker_owners.pop(self.hermes_home, None)
+            shared.refresh_owners.pop(self.hermes_home, None)
+            shared.refresh_dispatches.pop(self.hermes_home, None)
+            shared.legacy_waiters.discard(self.hermes_home)
+
+    def test_refresh_worker_preserves_remaining_work_on_balance_redeem_and_spawn_faults(self) -> None:
+        shared = service.SHARED_RUNTIME
+        self.assertTrue(service.update_plugin_settings({"auto_promote_least_used": True, "auto_redeem_reset": True})["ok"])
+        self.assertTrue(service.set_pool_strategy("least_used")["ok"])
+
+        redeem_calls = []
+
+        def redeem_second_too(model_name):
+            redeem_calls.append(model_name)
+            if model_name == "gpt-6-sol":
+                raise RuntimeError("redeem failed")
+
+        with (
+            patch.object(plugin_entry, "refresh_quotas", return_value={"ok": True, "data": {"updated": 0}}),
+            patch.object(plugin_entry, "balance_least_used", side_effect=RuntimeError("balance boom")),
+            patch.object(plugin_entry, "maybe_redeem_reset", side_effect=redeem_second_too),
+            patch.object(plugin_entry, "get_pool_overview") as overview_spy,
+        ):
+            plugin_entry._schedule_refresh(opening=True, limited_models=["gpt-6-sol", "gpt-6-other"])
+            self._drain_refresh_workers()
+        self.assertEqual(redeem_calls, ["gpt-6-sol", "gpt-6-other"])
+        overview_spy.assert_called_once()
+
+        mod_unload = self._load_plugin_instance()
+        mod_fail = self._load_plugin_instance()
+        try:
+            mod_unload.register(MagicMock(plugin_id="hermes_validate_probe_plugin"))
+            with (
+                patch.object(mod_unload, "refresh_quotas", return_value={"ok": True, "data": {"updated": 0}}),
+                patch.object(mod_unload, "maybe_redeem_reset", side_effect=lambda _m: mod_unload._unloaded.set()),
+            ):
+                mod_unload._schedule_refresh(limited_models=["gpt-6-sol", "gpt-6-other"])
+                self._drain_refresh_workers()
+            self.assertEqual(shared.pending_refreshes[self.hermes_home]["limited_models"], ["gpt-6-other"])
+
+            shared.pending_refreshes.pop(self.hermes_home, None)
+            mod_fail.register(MagicMock(plugin_id="hermes_validate_probe_plugin"))
+            with patch.object(mod_fail, "refresh_quotas", side_effect=RuntimeError("refresh boom")):
+                mod_fail._schedule_refresh(limited_model="gpt-6-sol")
+                self._drain_refresh_workers()
+            self.assertEqual(shared.pending_refreshes[self.hermes_home]["limited_models"], ["gpt-6-sol"])
+
+            shared.pending_refreshes[self.hermes_home] = {
+                "opening": False, "full_pool": False, "limited_models": ["gpt-6-keep"], "api_providers": ["codex-keep"],
+                "owner": mod_fail._MODULE_TOKEN, "dispatch": mod_fail._schedule_refresh,
+            }
+            with patch.object(threading.Thread, "start", side_effect=RuntimeError("thread cap")):
+                with self.assertRaises(RuntimeError):
+                    mod_fail._schedule_refresh(from_api_call=True, provider="codex-y")
+                with self.assertRaises(RuntimeError):
+                    mod_fail._schedule_refresh(opening=True, limited_model="gpt-6-new")
+            self.assertNotIn(self.hermes_home, shared.workers)
+            self.assertNotIn(self.hermes_home, shared.worker_owners)
+            kept = shared.pending_refreshes[self.hermes_home]
+            self.assertTrue(kept["opening"])
+            self.assertEqual(kept["limited_models"], ["gpt-6-keep", "gpt-6-new"])
+            self.assertEqual(kept["api_providers"], ["codex-keep", "codex-y"])
+        finally:
+            mod_unload._on_plugin_unload()
+            mod_fail._on_plugin_unload()
+            self._drain_refresh_workers()
+            shared.pending_refreshes.pop(self.hermes_home, None)
+            shared.workers.discard(self.hermes_home)
+            shared.worker_owners.pop(self.hermes_home, None)
+            shared.refresh_owners.pop(self.hermes_home, None)
+            shared.refresh_dispatches.pop(self.hermes_home, None)
+
+    def test_two_profiles_keep_same_seat_slug_listed_and_isolated_on_disable_or_unload(self) -> None:
+        home_a = self.hermes_home
+        home_b = self.case_dir / "profile_b"
+        home_b.mkdir(parents=True, exist_ok=True)
+        id_a, _ = self._seed_primary_and_secondary()
+        tok_a = next(e.access_token for e in load_pool("openai-codex").entries() if e.id == id_a)
+        virtual_providers.sync_virtual_providers()
+
+        with patch.dict(os.environ, {"HERMES_HOME": str(home_b)}):
+            tok_b = _make_fake_jwt(email="alice-work@example.com", account_id="cccc3333-3333", sub="user-work", plan="pro")
+            res_b = oauth_flow.commit_oauth_tokens(access_token=tok_b, refresh_token="rt-b", explicit_label="alice", source_flow="device_code")
+            self.assertTrue(res_b["ok"])
+            id_b = res_b["data"]["id"]
+            self.assertEqual(virtual_providers.sync_virtual_providers(), ["codex-alice"])
+            self.assertTrue(service.rename_account(id_b, "AliceWork")["ok"])
+            seats_b = virtual_providers.sync_virtual_providers()
+            self.assertEqual(seats_b, ["codex-alice"])
+
+            prof_b = get_provider_profile("codex-alice")
+            self.assertTrue(prof_b.listed())
+            self.assertEqual(prof_b.entry_id, id_b)
+            self.assertIn("AliceWork", prof_b.display_name)
+            self.assertEqual(prof_b.resolve_api_key_secret()[0], tok_b)
+            self.assertGreater(len(prof_b.picker_catalog(False)), 0)
+
+        try:
+            prof_a = get_provider_profile("codex-alice")
+            self.assertTrue(prof_a.listed())
+            self.assertEqual(prof_a.entry_id, id_a)
+            self.assertIn("alice", prof_a.display_name)
+            self.assertEqual(prof_a.resolve_api_key_secret()[0], tok_a)
+            self.assertGreater(len(prof_a.picker_catalog(False)), 0)
+
+            with patch.dict(os.environ, {"HERMES_HOME": str(home_b)}):
+                virtual_providers.deactivate_virtual_providers_in_memory()
+                disabled_b = get_provider_profile("codex-alice")
+                self.assertFalse(disabled_b.listed())
+                self.assertIsNone(disabled_b.resolve_api_key_secret())
+                self.assertEqual(disabled_b.picker_catalog(False), [])
+            self.assertTrue(get_provider_profile("codex-alice").listed())
+            self.assertEqual(get_provider_profile("codex-alice").resolve_api_key_secret()[0], tok_a)
+
+            with patch.dict(os.environ, {"HERMES_HOME": str(home_b)}):
+                virtual_providers.sync_virtual_providers()
+                self.assertTrue(get_provider_profile("codex-alice").listed())
+                virtual_providers._disable_seat_profile("codex-alice")
+                self.assertFalse(get_provider_profile("codex-alice").listed())
+            self.assertTrue(get_provider_profile("codex-alice").listed())
+            self.assertEqual(get_provider_profile("codex-alice").resolve_api_key_secret()[0], tok_a)
+
+            standalone = virtual_providers.CodexSeatProfile(
+                name="codex-solo", entry_id="solo-1", display_name="Solo",
+                static_models=("gpt-6-sol",), fallback_models=("gpt-6-sol",),
+            )
+            self.assertTrue(standalone.listed())
+            self.assertEqual((standalone.entry_id, standalone.display_name, standalone.profile_home), ("solo-1", "Solo", home_a))
+        finally:
+            with patch.dict(os.environ, {"HERMES_HOME": str(home_b)}):
+                virtual_providers.deactivate_virtual_providers_in_memory()
+            service.SHARED_RUNTIME.seat_bindings.clear()
 
     def test_hermes_plugin_validator_passes_with_zero_errors_and_zero_warnings(self) -> None:
         from hermes_cli.plugin_validate import validate_plugin_dir
