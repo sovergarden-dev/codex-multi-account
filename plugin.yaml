@@ -1,6 +1,6 @@
 manifest_version: 2
 name: codex-multi-account
-version: "1.5.1"
+version: "1.6.0"
 kind: standalone
 description: "Manage multiple ChatGPT/Codex OAuth subscriptions in Hermes Credential Pool, monitor 5h/7d quotas, redeem banked resets, and expose toggleable per-account model providers for Models, True-MoA, and subagents."
 author: "sovergarden-dev"

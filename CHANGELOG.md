@@ -4,6 +4,24 @@ All notable changes to the **Codex Multi-Account** plugin are documented in this
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-17
+
+### Added
+- Add high-contrast fixed-width slot rank badges (`#1`, `#2`, ...) and green left-accent highlighting on the active next-priority Desktop account card.
+- Add independent 5h and 7d reserve floor tick markers with floor headroom tooltips on Desktop quota bars, plus a compact active reserve policy summary strip above the account list.
+
+### Changed
+- Restructure Desktop account cards into a compact 3-tier layout (2-tier for off/parked accounts), moving Auto-ping logs, technical metadata (`id`, turns served, exact timestamps), model cooldown rows, and secondary actions into a collapsible `Details` (`Chi tiết`) panel.
+- Style subscription plan labels as subtle secondary text, hide redundant Pool Slot badges completely and virtual-seat badges when `expose_account_providers` is disabled, and drop contradictory backup suffix text from active next-priority card badges.
+- Tighten Desktop header, `ChatModelBanner`, pool-order summary, and settings row spacing by removing raw config dot-path hints from setting descriptions, and clarify `ping.weekly` copy (`Waiting for weekly quota` / `Chờ hạn mức tuần`) to reflect weekly reserve waits.
+- Tighten active-traffic `post_api_request` quota polling (`codex_pool/availability.py`, `codex_pool/service.py`, `__init__.py`) to 60s when any reserve floor is enabled and 30s when approaching the floor while keeping idle/Desktop/auto-ping TTLs unchanged, and scope virtual-seat `codex-<seat>` traffic to that seat.
+
+### Fixed
+- Hide misleading green quota bars on HTTP 401 (`dead`) and off/parked Desktop account cards, moving any stale cached quota reading into `Details` marked as unverified.
+- Unify duplicated HTTP 401 error messages on `dead` Desktop account cards into a single inline remediation banner.
+- Stop highlighting the Auto-ping button on `dead` or `parked` accounts and replace the bright amber fill with a neutral bordered labeled control using semantic state indicators.
+- Distinguish amber reserve-floor warning and headroom bars from red `0%` exhaustion and muted unverified (`Pending`) quota meters in Desktop.
+
 ## [1.5.1] - 2026-12-17
 
 ### Changed

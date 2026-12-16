@@ -7,7 +7,7 @@ import threading
 from types import SimpleNamespace
 
 PLUGIN_ID = "codex-multi-account"
-PLUGIN_VERSION = "1.5.1"
+PLUGIN_VERSION = "1.6.0"
 CODEX_PROVIDER_ID = "openai-codex"
 CODEX_DEFAULT_BASE_URL = "https://chatgpt.com/backend-api/codex"
 
