@@ -9,13 +9,15 @@ import time
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
+import agent.credential_pool as _credential_pool
 from agent.credential_pool import (
     EXHAUSTED_TTL_401_SECONDS, EXHAUSTED_TTL_429_SECONDS,
     EXHAUSTED_TTL_DEFAULT_SECONDS, EXHAUSTED_TTL_SOLE_CREDENTIAL_SECONDS,
     FAILURE_REASON_BILLING, FAILURE_REASON_BILLING_UNVERIFIED, STATUS_DEAD, STATUS_EXHAUSTED, STATUS_OK,
-    PooledCredential, borrowed_pool_root, load_pool, persist_pool_entries, read_credential_pool,
+    PooledCredential, load_pool, persist_pool_entries, read_credential_pool,
 )
 from plugins.plugin_storage import plugin_data_dir
 
@@ -33,6 +35,28 @@ QUOTA_AUTH_RECHECK_S = 30 * 60
 AUTH_FAILURE_REASON = "auth"
 AUTH_PAUSE_MESSAGE = "HTTP 401. Sign in again."
 _AUTH_CACHE_KEYS = ("auth_failed_at", "auth_token_fp", "auth_refresh_fp", "auth_bench_at")
+
+
+def borrowed_pool_root(provider: str = CODEX_PROVIDER_ID) -> Path | None:
+    resolver = getattr(_credential_pool, "borrowed_pool_root", None)
+    if callable(resolver):
+        return resolver(provider)
+    owns = getattr(_credential_pool, "_profile_owns_pool_provider", None)
+    root = getattr(_credential_pool, "_borrowed_single_use_pool_root", None)
+    if callable(owns) and callable(root):
+        return None if owns(provider) else root()
+    return None
+
+
+def _transient_bench_seconds(strikes: Any) -> int:
+    resolver = getattr(_credential_pool, "transient_bench_seconds", None)
+    if callable(resolver):
+        return resolver(strikes)
+    exhausted_ttl = getattr(_credential_pool, "_exhausted_ttl", None)
+    if callable(exhausted_ttl):
+        return exhausted_ttl(429, cooldown_kind="transient", transient_strikes=strikes)
+    step = strikes if isinstance(strikes, int) and strikes > 0 else 1
+    return (30, 120, 300)[min(step, 3) - 1]
 
 
 @contextmanager
@@ -232,9 +256,7 @@ def runtime_deadline(entry: PooledCredential, sole: bool) -> float | None:
         return started + EXHAUSTED_TTL_401_SECONDS
     ttl = EXHAUSTED_TTL_429_SECONDS if code == 429 else EXHAUSTED_TTL_DEFAULT_SECONDS
     if getattr(entry, "cooldown_kind", None) == "transient":
-        from agent.credential_pool import transient_bench_seconds
-
-        ttl = transient_bench_seconds(entry.transient_strikes)
+        ttl = _transient_bench_seconds(entry.transient_strikes)
     if code != 402 and (entry.failure_reason == FAILURE_REASON_BILLING_UNVERIFIED or (sole and entry.failure_reason != FAILURE_REASON_BILLING)):
         ttl = min(ttl, EXHAUSTED_TTL_SOLE_CREDENTIAL_SECONDS)
     return started + ttl

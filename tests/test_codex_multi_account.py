@@ -15,6 +15,7 @@ import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import time
+from types import SimpleNamespace
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -52,6 +53,7 @@ _ROOT_MOD = importlib.util.module_from_spec(_ROOT_SPEC)
 sys.modules["codex_multi_account_pkg"] = _ROOT_MOD
 _ROOT_SPEC.loader.exec_module(_ROOT_MOD)
 
+availability = importlib.import_module("codex_multi_account_pkg.codex_pool.availability")
 commands = importlib.import_module("codex_multi_account_pkg.codex_pool.commands")
 jwt_meta = importlib.import_module("codex_multi_account_pkg.codex_pool.jwt_meta")
 oauth_flow = importlib.import_module("codex_multi_account_pkg.codex_pool.oauth_flow")
@@ -3198,6 +3200,47 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
             self.assertTrue(service.unpark_account(first)["ok"])
             self.assertEqual(save.call_count, 2)
         self.assertNotIn(first, service.load_plugin_state()["runtime_until"])
+
+    def test_credential_pool_compat_supports_legacy_and_main_hermes_shapes(self) -> None:
+        ping = importlib.import_module("codex_multi_account_pkg.codex_pool.auto_ping")
+        self.assertIs(service.borrowed_pool_root, availability.borrowed_pool_root)
+        self.assertIs(ping.borrowed_pool_root, availability.borrowed_pool_root)
+
+        started = 1_700_000_000.0
+        transient_entry = PooledCredential.from_dict("openai-codex", {
+            "id": "transient-1", "label": "transient", "priority": 0, "source": "manual",
+            "auth_type": AUTH_TYPE_OAUTH, "access_token": "tok",
+            "last_status": "exhausted", "last_status_at": started, "last_error_code": 429,
+            "cooldown_kind": "transient", "transient_strikes": 2,
+        })
+        self.assertIsNone(availability.borrowed_pool_root("openai-codex"))
+        self.assertEqual(availability.runtime_deadline(transient_entry, sole=False), started + 120)
+
+        root_auth = self.case_dir / "root" / "auth.json"
+        legacy_pool = SimpleNamespace(
+            borrowed_pool_root=lambda provider: root_auth if provider == "openai-codex" else None,
+            transient_bench_seconds=lambda strikes: 75 if strikes == 2 else 15,
+        )
+        with patch.object(availability, "_credential_pool", legacy_pool):
+            self.assertEqual(availability.borrowed_pool_root("openai-codex"), root_auth)
+            self.assertIsNone(availability.borrowed_pool_root("other"))
+            self.assertEqual(availability.runtime_deadline(transient_entry, sole=False), started + 75)
+
+        owned_state = {"owns": False}
+        main_pool = SimpleNamespace(
+            _profile_owns_pool_provider=lambda provider: owned_state["owns"] and provider == "openai-codex",
+            _borrowed_single_use_pool_root=lambda: root_auth,
+            _exhausted_ttl=lambda code, *, cooldown_kind=None, transient_strikes=None: 90 if (code, cooldown_kind, transient_strikes) == (429, "transient", 2) else 15,
+        )
+        with patch.object(availability, "_credential_pool", main_pool):
+            self.assertEqual(availability.borrowed_pool_root("openai-codex"), root_auth)
+            owned_state["owns"] = True
+            self.assertIsNone(availability.borrowed_pool_root("openai-codex"))
+            self.assertEqual(availability.runtime_deadline(transient_entry, sole=False), started + 90)
+
+        with patch.object(availability, "_credential_pool", SimpleNamespace()):
+            self.assertIsNone(availability.borrowed_pool_root("openai-codex"))
+            self.assertEqual(availability.runtime_deadline(transient_entry, sole=False), started + 120)
 
     def test_hermes_plugin_validator_passes_with_zero_errors_and_zero_warnings(self) -> None:
         from hermes_cli.plugin_validate import validate_plugin_dir

@@ -16,7 +16,7 @@ from contextvars import copy_context
 from datetime import datetime
 
 import httpx
-from agent.credential_pool import STATUS_DEAD, borrowed_pool_root, load_pool, model_cooldown_until
+from agent.credential_pool import STATUS_DEAD, load_pool, model_cooldown_until
 from agent.secret_scope import (
     build_profile_secret_scope, current_secret_scope, is_multiplex_active, reset_secret_scope, set_secret_scope,
 )
@@ -25,7 +25,7 @@ from hermes_constants import get_hermes_home
 from . import CODEX_DEFAULT_BASE_URL, CODEX_PROVIDER_ID, SHARED_RUNTIME, service
 from . import ping_schedule
 from .ping_schedule import WINDOW
-from .availability import account_status, inspect_quota, locked_pool, timestamp, try_profile_lock
+from .availability import account_status, borrowed_pool_root, inspect_quota, locked_pool, timestamp, try_profile_lock
 from .jwt_meta import codex_headers_for_token, extract_account_identity
 
 AUTO_PREFERENCES = ("gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna")

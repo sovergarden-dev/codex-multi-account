@@ -21,7 +21,6 @@ from agent.credential_pool import (
     STRATEGY_FILL_FIRST,
     SUPPORTED_POOL_STRATEGIES,
     PooledCredential,
-    borrowed_pool_root,
     get_pool_strategy,
     model_cooldown_until,
     load_pool,
@@ -34,9 +33,10 @@ from utils import atomic_json_write
 from . import CODEX_DEFAULT_BASE_URL, CODEX_PROVIDER_ID, PLUGIN_ID, PLUGIN_VERSION, SHARED_RUNTIME
 from . import auto_ping
 from .availability import (
-    PARKED_REASON, QUOTA_AUTH_ERROR, account_status, has_auth_episode, inspect_quota, is_empty_refresh_bench,
-    is_quota_pause, locked_pool, matches_own_refresh_bench, model_limits, normalize_quota_cache, reconcile_pauses,
-    runtime_deadline, save_pool_changes, secret_fingerprint, timestamp, try_profile_lock, valid_percent,
+    PARKED_REASON, QUOTA_AUTH_ERROR, account_status, borrowed_pool_root, has_auth_episode, inspect_quota,
+    is_empty_refresh_bench, is_quota_pause, locked_pool, matches_own_refresh_bench, model_limits,
+    normalize_quota_cache, reconcile_pauses, runtime_deadline, save_pool_changes, secret_fingerprint, timestamp,
+    try_profile_lock, valid_percent,
 )
 from .jwt_meta import (
     build_seat_provider_id,
