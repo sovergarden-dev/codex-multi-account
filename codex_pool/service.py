@@ -35,7 +35,7 @@ from . import auto_ping
 from .availability import (
     PARKED_REASON, QUOTA_AUTH_ERROR, PoolConflict, PoolSaveError, _hold_runtime, account_status, borrowed_pool_root,  # noqa: F401
     clear_held_quota_runtime, has_auth_episode, inspect_quota, is_empty_refresh_bench, is_quota_pause, locked_pool,
-    matches_own_refresh_bench, model_limits, normalize_quota_cache, reconcile_pauses, runtime_deadline,
+    matches_own_refresh_bench, model_limits, normalize_quota_cache, reconcile_pauses, reserve_policy, runtime_deadline,
     save_pool_changes, secret_fingerprint, timestamp, try_profile_lock, valid_percent,
 )
 from .jwt_meta import (
@@ -60,7 +60,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_redeem_reset": False,
     "quota_refresh_minutes": 5,
     "ui_language": "auto",
+    "reserve_5h_enabled": False,
+    "reserve_5h_pct": 10,
+    "reserve_7d_enabled": False,
+    "reserve_7d_pct": 10,
 }
+_RESERVE_TOGGLE_KEYS = ("reserve_5h_enabled", "reserve_7d_enabled")
+_RESERVE_PCT_KEYS = ("reserve_5h_pct", "reserve_7d_pct")
+_RESERVE_KEYS = _RESERVE_TOGGLE_KEYS + _RESERVE_PCT_KEYS
 
 
 def _state_file_path():
@@ -334,10 +341,31 @@ def _plugin_settings(cfg):
             lang = str(raw_settings.get("ui_language") or "").strip().lower()
             if lang in SUPPORTED_UI_LANGUAGES:
                 settings["ui_language"] = lang
+        for key in _RESERVE_TOGGLE_KEYS:
+            if key in raw_settings and type(raw_settings[key]) is bool:
+                settings[key] = raw_settings[key]
+        for key in _RESERVE_PCT_KEYS:
+            value = raw_settings.get(key)
+            if type(value) is int and 1 <= value <= 99:
+                settings[key] = value
     return settings
 
 
+def _validate_reserve_updates(updates: dict[str, Any]) -> str | None:
+    for key in _RESERVE_TOGGLE_KEYS:
+        if key in updates and type(updates[key]) is not bool:
+            return f"{key} must be a boolean."
+    for key in _RESERVE_PCT_KEYS:
+        if key in updates:
+            value = updates[key]
+            if type(value) is not int or not (1 <= value <= 99):
+                return f"{key} must be an integer between 1 and 99."
+    return None
+
+
 def update_plugin_settings(updates: dict[str, Any]) -> dict[str, Any]:
+    if reserve_error := _validate_reserve_updates(updates):
+        return {"ok": False, "error": reserve_error}
     with locked_pool():
         cfg = load_config()
         plugins_block = cfg.setdefault("plugins", {})
@@ -375,8 +403,16 @@ def update_plugin_settings(updates: dict[str, Any]) -> dict[str, Any]:
                 allowed = ", ".join(sorted(SUPPORTED_UI_LANGUAGES))
                 return {"ok": False, "error": f"ui_language must be one of: {allowed}."}
             settings_block["ui_language"] = lang
+        for key in _RESERVE_KEYS:
+            if key in updates:
+                settings_block[key] = updates[key]
 
         save_config(cfg)
+        if any(key in updates for key in _RESERVE_KEYS):
+            state = load_plugin_state()
+            reserve = reserve_policy(_plugin_settings(cfg))
+            if reconcile_pauses(state, reserve=reserve, persist_state=save_plugin_state):
+                save_plugin_state(state)
     from .virtual_providers import sync_virtual_providers
 
     sync_virtual_providers()
@@ -773,7 +809,8 @@ def _refresh_one(entry: PooledCredential, ttl: int, force: bool) -> tuple[str, s
         if is_entry_parked(entry, set(state["parked_ids"])):
             return "skipped", None
         previous = state["quota_cache"].get(entry.id, {})
-        if not force and not inspect_quota(previous, time.time(), ttl, entry=entry)["is_stale"]:
+        reserve = reserve_policy(read_plugin_settings())
+        if not force and not inspect_quota(previous, time.time(), ttl, entry=entry, reserve=reserve)["is_stale"]:
             return "skipped", None
         started = time.time()
         owner = borrowed_pool_root(CODEX_PROVIDER_ID)
@@ -840,9 +877,10 @@ def _refresh_accounts(targets: set[str] | None, *, force: bool, reason: str) -> 
             in_progress += 1
         else:
             skipped += 1
+    reserve = reserve_policy(read_plugin_settings())
     with locked_pool():
         state = load_plugin_state()
-        benches_changed = reconcile_pauses(state, persist_state=save_plugin_state)
+        benches_changed = reconcile_pauses(state, persist_state=save_plugin_state, reserve=reserve)
         if benches_changed:
             save_plugin_state(state)
     if updated or errors or benches_changed or force:
@@ -910,11 +948,12 @@ def _pool_snapshot(*, read_only=False, config=None) -> PoolSnapshot:
     catalog = model_catalog()
     entries = load_pool(CODEX_PROVIDER_ID).entries()
     state = load_plugin_state()
-    changed = not read_only and reconcile_pauses(state, entries, persist_state=save_plugin_state)
+    settings = _plugin_settings(config)
+    reserve = reserve_policy(settings)
+    changed = not read_only and reconcile_pauses(state, entries, persist_state=save_plugin_state, reserve=reserve)
     if changed:
         entries = load_pool(CODEX_PROVIDER_ID).entries()
     strategy = get_pool_strategy(CODEX_PROVIDER_ID) or STRATEGY_FILL_FIRST
-    settings = _plugin_settings(config)
     expose_seats = settings["expose_account_providers"]
     ttl_seconds = settings["quota_refresh_minutes"] * 60
     seat_slugs, seats_changed = _ensure_seat_map(entries, state)
@@ -931,7 +970,7 @@ def _pool_snapshot(*, read_only=False, config=None) -> PoolSnapshot:
         identity = extract_account_identity(entry.access_token)
         raw_cached = quota_cache.get(entry.id) if isinstance(quota_cache.get(entry.id), dict) else {}
         cached_q, _, _ = normalize_quota_cache(entry, raw_cached)
-        q_info = inspect_quota(cached_q, now, ttl_seconds, entry=entry)
+        q_info = inspect_quota(cached_q, now, ttl_seconds, entry=entry, reserve=reserve)
         if entry.last_status != STATUS_DEAD and not is_entry_parked(entry, parked_ids):
             deadlines.append(q_info["next_check_at"])
             any_quota_stale |= q_info["is_stale"]
@@ -941,6 +980,7 @@ def _pool_snapshot(*, read_only=False, config=None) -> PoolSnapshot:
             now,
             cached_q=cached_q,
             sole_credential=sole_cred,
+            reserve=reserve,
         )
         if eff_status == "ok":
             healthy_count += 1
@@ -999,6 +1039,7 @@ def _pool_snapshot(*, read_only=False, config=None) -> PoolSnapshot:
                 "details": _clean_usage_details(cached_q.get("details")),
                 "extra_windows": cached_q.get("extra_windows") or [],
                 "last_error": cached_q.get("last_error"),
+                "reserved_floor_pct": q_info["reserved_floor_pct"],
             },
         })
 
@@ -1037,7 +1078,7 @@ def _pool_snapshot(*, read_only=False, config=None) -> PoolSnapshot:
         "reset_target": reset_target,
         "reset_status": state["redemption"].get("status"),
         "diagnostics": {
-            "backend_version": PLUGIN_VERSION, "protocol": 8,
+            "backend_version": PLUGIN_VERSION, "protocol": 9,
             "restart_required": any(not p.exists() or p.stat().st_mtime_ns != stamp for p, stamp in _LOADED_STAMPS.items()),
             "last_quota_at": max((a["quota"]["fetched_at"] or 0 for a in accounts), default=0),
         },
@@ -1052,6 +1093,7 @@ def _pool_snapshot(*, read_only=False, config=None) -> PoolSnapshot:
             "enabled": sum(a["enabled"] for a in accounts),
             "healthy": healthy_count,
             "parked": sum(1 for a in accounts if a["status"] == "parked"),
+            "quota_reserved": sum(1 for a in accounts if a["status"] == "quota_reserved"),
             "quota_exhausted": sum(1 for a in accounts if a["status"] == "quota_exhausted"),
             "exhausted": sum(1 for a in accounts if a["status"] == "exhausted"),
             "dead": sum(1 for a in accounts if a["status"] == "dead"),
@@ -1187,8 +1229,10 @@ def _set_parked(target: PoolTarget, parked: bool, confirmations: set[str] | None
         state = load_plugin_state()
         parked_ids = set(state["parked_ids"])
         in_store = entry.last_error_reason == PARKED_REASON
+        settings_snapshot = read_plugin_settings()
+        reserve = reserve_policy(settings_snapshot)
         if (entry.id in parked_ids) == in_store == parked:
-            status, _, _ = account_status(entry, parked_ids, time.time(), cached_q=state["quota_cache"].get(entry.id))
+            status, _, _ = account_status(entry, parked_ids, time.time(), cached_q=state["quota_cache"].get(entry.id), reserve=reserve)
             return {"ok": True, "data": {"id": entry.id, "status": status}}
         if parked:
             deadline = runtime_deadline(entry, sum(e.last_status != STATUS_DEAD for e in pool.entries()) <= 1)
@@ -1210,7 +1254,7 @@ def _set_parked(target: PoolTarget, parked: bool, confirmations: set[str] | None
             {k: dict(v) for k, v in state["quota_cache"].items()},
         )
         try:
-            reconcile_pauses(state, pool.entries(), unpark_id=None if parked else entry.id, persist_state=save_plugin_state)
+            reconcile_pauses(state, pool.entries(), unpark_id=None if parked else entry.id, persist_state=save_plugin_state, reserve=reserve)
         except (OSError, PoolConflict):
             if not parked:
                 _restore_park_marker(entry.id)
@@ -1232,12 +1276,12 @@ def _set_parked(target: PoolTarget, parked: bool, confirmations: set[str] | None
         notify_state_updated("remove")
         return {"ok": False, "error": "The account was removed during the update. Refresh the account list."}
     if not parked and live.last_status != STATUS_DEAD:
-        ttl = read_plugin_settings()["quota_refresh_minutes"] * 60
-        if inspect_quota(state["quota_cache"].get(entry.id), time.time(), ttl, entry=live)["is_stale"]:
+        ttl = settings_snapshot["quota_refresh_minutes"] * 60
+        if inspect_quota(state["quota_cache"].get(entry.id), time.time(), ttl, entry=live, reserve=reserve)["is_stale"]:
             refresh_quotas(entry_id=entry.id)
             state = load_plugin_state()
     notify_state_updated("park" if parked else "unpark")
-    status, _, _ = account_status(live, parked_ids, time.time(), cached_q=state["quota_cache"].get(entry.id))
+    status, _, _ = account_status(live, parked_ids, time.time(), cached_q=state["quota_cache"].get(entry.id), reserve=reserve)
     return {"ok": True, "data": {"id": entry.id, "status": status}}
 
 
@@ -1288,7 +1332,7 @@ def reset_account_cooldown(target: PoolTarget | None = None, *, model: str | Non
             cleared = 1
         else:
             cleared = sum(pool.reset_status(e.id) is not None for e in targets if e.last_status == STATUS_EXHAUSTED or e.model_cooldowns)
-        if reconcile_pauses(state, persist_state=save_plugin_state):
+        if reconcile_pauses(state, persist_state=save_plugin_state, reserve=reserve_policy(read_plugin_settings())):
             save_plugin_state(state)
     from .virtual_providers import sync_virtual_providers
 
@@ -1472,7 +1516,7 @@ def _redeem_reserved(target, force, automatic_model):
             if success:
                 clear_held_quota_runtime(state, entry.id)
             save_plugin_state(state)
-            if success and reconcile_pauses(state, persist_state=save_plugin_state):
+            if success and reconcile_pauses(state, persist_state=save_plugin_state, reserve=reserve_policy(read_plugin_settings())):
                 save_plugin_state(state)
     if not success:
         notify_state_updated("reset_check")

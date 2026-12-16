@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 _POOL_DIR = _PLUGIN_ROOT / "codex_pool"
@@ -165,11 +165,16 @@ class StrategyBody(BaseModel):
 
 
 class SettingsBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     expose_account_providers: bool | None = None
     auto_promote_least_used: bool | None = None
     auto_redeem_reset: bool | None = None
     quota_refresh_minutes: int | None = None
     ui_language: str | None = None
+    reserve_5h_enabled: StrictBool | None = None
+    reserve_5h_pct: StrictInt | None = Field(default=None, ge=1, le=99)
+    reserve_7d_enabled: StrictBool | None = None
+    reserve_7d_pct: StrictInt | None = Field(default=None, ge=1, le=99)
 
 
 class ActivateModelBody(BaseModel):
@@ -346,7 +351,11 @@ def api_balance_pool() -> dict[str, Any]:
 
 @router.post("/settings")
 def api_update_settings(body: SettingsBody) -> dict[str, Any]:
-    updates = {k: v for k, v in body.model_dump().items() if v is not None}
+    raw = body.model_dump()
+    for field in body.model_fields_set:
+        if raw.get(field) is None:
+            raise HTTPException(status_code=422, detail=f"{field} cannot be null")
+    updates = {field: raw[field] for field in body.model_fields_set}
     _unwrap_or_400(update_plugin_settings(updates))
     return get_pool_overview(refresh_quota=False)
 

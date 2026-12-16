@@ -20,7 +20,7 @@ from utils import read_json_or_empty
 
 from . import CODEX_DEFAULT_BASE_URL, CODEX_PROVIDER_ID, SHARED_RUNTIME
 from .jwt_meta import build_seat_env_var, codex_headers_for_token, extract_account_identity, resolve_display_label
-from .availability import account_status, locked_pool
+from .availability import account_status, locked_pool, reserve_policy
 from .service import (
     StateUnavailable,
     _ensure_seat_map,
@@ -203,6 +203,7 @@ class CodexSeatProfile(ProviderProfile):
         status, _, _ = account_status(
             entry, set(state["parked_ids"]), time.time(), cached_q=state["quota_cache"].get(entry.id),
             sole_credential=sum(e.last_status != STATUS_DEAD for e in pool.entries()) <= 1,
+            reserve=reserve_policy(read_plugin_settings()),
         )
         if status != "ok":
             return None
@@ -380,8 +381,8 @@ def dashboard_overview() -> dict:
     with _SYNC_LOCK:
         with locked_pool():
             snapshot = _pool_snapshot()
-        expose = snapshot.overview["settings"]["expose_account_providers"]
-        _sync_seats(snapshot.entries, snapshot.state, expose, snapshot.models)
+        settings = snapshot.overview["settings"]
+        _sync_seats(snapshot.entries, snapshot.state, settings["expose_account_providers"], snapshot.models, reserve=reserve_policy(settings))
         return snapshot.overview
 
 
@@ -404,10 +405,10 @@ def sync_virtual_providers() -> list[str]:
             logger.debug("Virtual provider sync skipped during bootstrap", exc_info=True)
             return []
 
-        return _sync_seats(entries, state, expose_enabled, resolve_available_codex_models())
+        return _sync_seats(entries, state, expose_enabled, resolve_available_codex_models(), reserve=reserve_policy(settings))
 
 
-def _sync_seats(entries, state, expose_enabled, models):
+def _sync_seats(entries, state, expose_enabled, models, *, reserve=None):
     seat_slugs = state["seat_slugs"]
     parked_ids = set(state.get("parked_ids") or [])
     overrides = state.get("label_overrides") or {}
@@ -441,6 +442,7 @@ def _sync_seats(entries, state, expose_enabled, models):
             now,
             cached_q=cached_q,
             sole_credential=sole_cred,
+            reserve=reserve,
         )
         if eff_status != "ok":
             continue

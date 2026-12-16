@@ -39,6 +39,22 @@ config_schema:
     type: integer
     default: 5
     description: "Minimum cache TTL in minutes before re-fetching 5h Session and 7d Weekly quota windows from OpenAI."
+  reserve_5h_enabled:
+    type: boolean
+    default: false
+    description: "Skip an account once its 5h remaining quota reaches or drops below reserve_5h_pct%."
+  reserve_5h_pct:
+    type: integer
+    default: 10
+    description: "Minimum remaining quota percentage (1-99) to preserve in the 5h window when reserve_5h_enabled is true."
+  reserve_7d_enabled:
+    type: boolean
+    default: false
+    description: "Skip an account once its 7d remaining quota reaches or drops below reserve_7d_pct%."
+  reserve_7d_pct:
+    type: integer
+    default: 10
+    description: "Minimum remaining quota percentage (1-99) to preserve in the 7d window when reserve_7d_enabled is true."
   ui_language:
     type: string
     default: "auto"

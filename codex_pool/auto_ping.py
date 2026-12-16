@@ -25,7 +25,7 @@ from hermes_constants import get_hermes_home
 from . import CODEX_DEFAULT_BASE_URL, CODEX_PROVIDER_ID, SHARED_RUNTIME, service
 from . import ping_schedule
 from .ping_schedule import WINDOW
-from .availability import account_status, borrowed_pool_root, inspect_quota, locked_pool, timestamp, try_profile_lock
+from .availability import account_status, borrowed_pool_root, inspect_quota, locked_pool, reserve_policy, timestamp, try_profile_lock
 from .jwt_meta import codex_headers_for_token, extract_account_identity
 
 AUTO_PREFERENCES = ("gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna")
@@ -227,7 +227,10 @@ def _blocked(entry, state, now, model=None):
         return "reset_pending"
     if model and model_cooldown_until(entry, model):
         return "restricted"
-    status, _, _ = account_status(entry, set(), now, cached_q=state["quota_cache"].get(entry.id))
+    status, _, _ = account_status(
+        entry, set(), now, cached_q=state["quota_cache"].get(entry.id),
+        reserve=reserve_policy(service.read_plugin_settings()),
+    )
     if status == "dead":
         return "reconnect"
     if status == "exhausted" or state["runtime_until"].get(entry.id, 0) > now:
@@ -408,7 +411,7 @@ def _wait(cfg, reason, until):
     cfg.update(reason=reason, next=until)
 
 
-def _classify_quota(cfg, quota, now):
+def _classify_quota(cfg, quota, now, reserve=None):
     fetched = quota.get("fetched_at", 0)
     deadline = timestamp(quota.get("session_reset_at"))
     weekly = timestamp(quota.get("weekly_reset_at"))
@@ -419,7 +422,10 @@ def _classify_quota(cfg, quota, now):
         or inspect_quota(quota, now, SAMPLE)["uncertain"] or fetched <= quota.get("invalidated_at", 0)
     ):
         return "quota", None
-    if quota["weekly_used_pct"] >= 100:
+    weekly_floor = (reserve or {}).get("weekly")
+    if quota["weekly_used_pct"] >= 100 or (
+        type(weekly_floor) is int and 1 <= weekly_floor <= 99 and float(quota["weekly_used_pct"]) >= (100 - weekly_floor)
+    ):
         return "weekly", weekly
     if quota["session_used_pct"] or abs(deadline - fetched - WINDOW) > 30:
         return "active", deadline
@@ -427,7 +433,7 @@ def _classify_quota(cfg, quota, now):
 
 
 def _observe(entry, cfg, quota, now):
-    kind, deadline = _classify_quota(cfg, quota, now)
+    kind, deadline = _classify_quota(cfg, quota, now, reserve=reserve_policy(service.read_plugin_settings()))
     fetched = quota.get("fetched_at", 0)
     if kind == "quota":
         _wait(cfg, "quota", now + RETRY)
@@ -502,7 +508,7 @@ def _reconcile_wait(state, entry, quota, now):
         or entry.id in state["parked_ids"] or cfg.get("next", 0) <= now
     ):
         return
-    kind, deadline = _classify_quota(cfg, quota, now)
+    kind, deadline = _classify_quota(cfg, quota, now, reserve=reserve_policy(service.read_plugin_settings()))
     if kind == "quota":
         return
     interval = cfg.get("last", 0) + WINDOW

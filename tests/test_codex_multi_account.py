@@ -2779,7 +2779,7 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
         url = f"/accounts/{first}/auto-ping"
         with client, patch.object(api._ping, "live_models", return_value=["small"]):
             initial = client.get("/state").json()
-            self.assertEqual(initial["diagnostics"]["protocol"], 8)
+            self.assertEqual(initial["diagnostics"]["protocol"], 9)
             self.assertEqual(initial["accounts"][0]["auto_ping"]["revision"], "")
             enable = {"mode": "reset", "model": "small", "expected_revision": ""}
             current = client.post(url, json=enable).json()["accounts"][0]["auto_ping"]
@@ -3661,6 +3661,159 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
         load_pool("openai-codex").reset_status(first)
         self.assertTrue(service.unpark_account(first)["ok"])
         self.assertNotIn(first, service.load_plugin_state()["runtime_meta"])
+
+    def test_reserve_floor_boundaries_probe_immunity_virtual_seats_and_reset_isolation(self) -> None:
+        from hermes_cli.auth_codex import _is_codex_rate_limit_shaped, clear_codex_pool_quota_cooldowns
+
+        first, second = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(89.5, seconds=600, weekly=10, week_seconds=50000, banked=1))
+        self._refresh(second, self._usage(10, seconds=600, weekly=10, week_seconds=50000))
+
+        _, client = self._dashboard_client()
+        with client:
+            for bad_body in (
+                {"reserve_5h_pct": 0},
+                {"reserve_5h_pct": 100},
+                {"reserve_5h_pct": True},
+                {"reserve_5h_pct": "10"},
+                {"reserve_5h_pct": None},
+                {"reserve_7d_enabled": "yes"},
+                {"unknown_setting": True},
+            ):
+                with self.subTest(bad_body=bad_body):
+                    self.assertEqual(client.post("/settings", json=bad_body).status_code, 422)
+            for bad_dict in (
+                {"reserve_5h_pct": 0}, {"reserve_5h_pct": 100}, {"reserve_5h_pct": True}, {"reserve_7d_enabled": "on"},
+            ):
+                self.assertFalse(service.update_plugin_settings(bad_dict)["ok"])
+
+            res = service.update_plugin_settings({"reserve_5h_enabled": True, "reserve_5h_pct": 10})
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["data"]["reserve_5h_pct"], 10)
+            self.assertEqual(client.get("/state").json()["accounts"][0]["status"], "ok")
+
+            self._refresh(first, self._usage(90.0, seconds=600, weekly=10, week_seconds=50000, banked=1))
+            overview = client.get("/state").json()
+            acc1 = overview["accounts"][0]
+            self.assertEqual((acc1["status"], acc1["status_detail"]), ("quota_reserved", "5h"))
+            self.assertEqual(acc1["quota"]["reserved_floor_pct"], 10)
+            self.assertEqual(overview["summary"]["quota_reserved"], 1)
+            self.assertEqual(overview["summary"]["quota_exhausted"], 0)
+
+            live = load_pool("openai-codex").entries()[0]
+            self.assertEqual((live.last_status, live.last_error_code, live.last_error_reason), ("exhausted", 503, "proactive_window_pause"))
+            self.assertEqual(live.last_error_message, "Reserve floor reached")
+            self.assertIsNone(live.extra.get("failure_reason"))
+            self.assertFalse(_is_codex_rate_limit_shaped(
+                live.last_error_code, live.last_error_reason, live.last_error_message, live.extra.get("failure_reason"),
+            ))
+            self.assertEqual(clear_codex_pool_quota_cooldowns(live.access_token), 0)
+            self.assertEqual(load_pool("openai-codex").select().id, second)
+
+            seat1, seat2 = acc1["assigned_seat_id"], overview["accounts"][1]["assigned_seat_id"]
+            self.assertFalse(get_provider_profile(seat1).listed())
+            self.assertTrue(get_provider_profile(seat2).listed())
+            self.assertIsNone(get_provider_profile(seat1)._resolve_live_entry())
+
+            self.assertTrue(service.activate_chat_model(provider="openai-codex", model="gpt-6-sol")["ok"])
+            self._refresh(second, self._usage(100, seconds=900, weekly=10, week_seconds=50000))
+            self.assertTrue(service.update_plugin_settings({"auto_redeem_reset": True})["ok"])
+            with patch.object(service, "redeem_codex_reset_credit") as redeem:
+                service.maybe_redeem_reset("gpt-6-sol")
+                redeem.assert_not_called()
+            blocked_view = service.get_pool_overview()
+            self.assertIsNone(blocked_view["reset_target"])
+            self.assertEqual(blocked_view["reset_blocked"], "quota")
+
+            self.assertTrue(client.post("/settings", json={"reserve_5h_enabled": False}).status_code == 200)
+            unpaused_view = client.get("/state").json()
+            self.assertEqual(unpaused_view["settings"]["reserve_5h_pct"], 10)
+            self.assertFalse(unpaused_view["settings"]["reserve_5h_enabled"])
+            self.assertEqual(unpaused_view["accounts"][0]["status"], "ok")
+            self.assertIsNone(load_pool("openai-codex").entries()[0].last_status)
+            self.assertTrue(get_provider_profile(seat1).listed())
+
+            self.assertTrue(service.update_plugin_settings({
+                "reserve_5h_enabled": True, "reserve_5h_pct": 10,
+                "reserve_7d_enabled": True, "reserve_7d_pct": 20,
+            })["ok"])
+            self._refresh(first, self._usage(92, seconds=600, weekly=80, week_seconds=50000))
+            both = service.get_pool_overview()
+            self.assertEqual((both["accounts"][0]["status"], both["accounts"][0]["status_detail"]), ("quota_reserved", "7d"))
+            self.assertEqual(both["accounts"][0]["quota"]["reserved_floor_pct"], 20)
+            self.assertGreater(both["accounts"][0]["cooldown_remaining_seconds"], 40000)
+            status_text = commands.format_pool_status_text(both)
+            self.assertIn("reserve=5h>=10%,7d>=20%", status_text)
+            self.assertIn("RESERVED (7d <=20%", status_text)
+
+        base = time.time()
+        unbounded = availability.inspect_quota(
+            {"fetched_at": base, "session_used_pct": 92, "session_applicable": True},
+            base + 100, reserve={"session": 10, "weekly": None},
+        )
+        self.assertTrue(unbounded["quota_reserved"])
+        self.assertIsNone(unbounded["reserved_remaining"])
+        expired = availability.inspect_quota(
+            {"fetched_at": base, "session_used_pct": 92, "session_applicable": True},
+            base + 3700, reserve={"session": 10, "weekly": None},
+        )
+        self.assertFalse(expired["quota_reserved"])
+
+    def test_reserve_floor_with_auto_ping_and_native_429_or_402_precedence(self) -> None:
+        ping = importlib.import_module("codex_multi_account_pkg.codex_pool.auto_ping")
+        first, second = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(90, seconds=1200, weekly=80, week_seconds=50000))
+        self._refresh(second, self._usage(10, seconds=1200, weekly=10, week_seconds=50000))
+        base = time.time()
+
+        self.assertTrue(service.update_plugin_settings({
+            "reserve_5h_enabled": True, "reserve_5h_pct": 10,
+            "reserve_7d_enabled": True, "reserve_7d_pct": 20,
+        })["ok"])
+        state = service.load_plugin_state()
+        cfg = {"armed": base - 60, "owner": "own", "mode": "reset", "model": "gpt-6-luna"}
+        quota = {**state["quota_cache"][first], "session_applicable": True, "weekly_applicable": True}
+        self.assertIsNone(ping._blocked(load_pool("openai-codex").entries()[0], state, base, "gpt-6-luna"))
+        self.assertEqual(ping._classify_quota(cfg, quota, base, reserve={"session": 10, "weekly": 20})[0], "weekly")
+        self.assertEqual(
+            ping._classify_quota(cfg, {**quota, "weekly_used_pct": 10}, base, reserve={"session": 10, "weekly": None})[0],
+            "active",
+        )
+
+        self.assertTrue(service.update_plugin_settings({"reserve_7d_enabled": False})["ok"])
+        now_429 = time.time() + 1
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        rows[0].update({
+            "last_status": "exhausted", "last_status_at": now_429, "last_error_code": 429,
+            "last_error_reason": "rate_limit", "last_error_message": "Rate limit reached",
+            "last_error_reset_at": now_429 + 7200, "failure_reason": "rate_limit",
+            "cooldown_kind": "transient", "transient_strikes": 3, "transient_at": now_429 - 5,
+        })
+        persist_pool_entries("openai-codex", rows)
+
+        reserved_view = service.get_pool_overview()
+        self.assertEqual(reserved_view["accounts"][0]["status"], "quota_reserved")
+        live = load_pool("openai-codex").entries()[0]
+        self.assertEqual((live.last_error_code, live.last_error_reason, live.last_error_message), (503, "proactive_window_pause", "Reserve floor reached"))
+        self.assertEqual(service.load_plugin_state()["runtime_meta"][first]["transient_strikes"], 3)
+
+        self.assertTrue(service.update_plugin_settings({"reserve_5h_enabled": False})["ok"])
+        restored = load_pool("openai-codex").entries()[0]
+        self.assertEqual((restored.last_error_code, restored.last_error_reason), (429, "rate_limit"))
+        self.assertEqual(restored.extra.get("transient_strikes"), 3)
+
+        now_402 = time.time() + 10
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        rows[0].update({
+            "last_status": "exhausted", "last_status_at": now_402, "last_error_code": 402,
+            "last_error_reason": "billing_limit", "last_error_message": "Billing quota reached",
+            "last_error_reset_at": now_402 + 7200, "failure_reason": "billing",
+        })
+        persist_pool_entries("openai-codex", rows)
+        self.assertTrue(service.update_plugin_settings({"reserve_5h_enabled": True, "reserve_5h_pct": 10})["ok"])
+        billing_view = service.get_pool_overview()
+        self.assertEqual(billing_view["accounts"][0]["status"], "exhausted")
+        self.assertEqual(load_pool("openai-codex").entries()[0].last_error_code, 402)
 
     def test_hermes_plugin_validator_passes_with_zero_errors_and_zero_warnings(self) -> None:
         from hermes_cli.plugin_validate import validate_plugin_dir

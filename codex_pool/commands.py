@@ -51,8 +51,10 @@ def format_pool_status_text(overview: dict[str, Any]) -> str:
         if chat
         else ""
     )
+    reserve_parts = [f"{w}>={settings[f'reserve_{w}_pct']}%" for w in ("5h", "7d") if settings.get(f"reserve_{w}_enabled")]
+    reserve_suffix = f" · reserve={','.join(reserve_parts)}" if reserve_parts else ""
     lines = [
-        f"Codex Multi-Account Pool ({summary['eligible']}/{summary['enabled']} ready · {summary['total']} saved · strategy={overview['strategy']} · virtual_seats={'on' if settings['expose_account_providers'] else 'off'}{chat_part})"
+        f"Codex Multi-Account Pool ({summary['eligible']}/{summary['enabled']} ready · {summary['total']} saved · strategy={overview['strategy']} · virtual_seats={'on' if settings['expose_account_providers'] else 'off'}{reserve_suffix}{chat_part})"
     ]
     expected = summary.get("next_slot")
     if expected:
@@ -82,7 +84,16 @@ def format_pool_status_text(overview: dict[str, Any]) -> str:
             status_label = f"RESTRICTED ({summary['model']})"
         elif q.get("uncertain") and acc["status"] == "ok":
             status_label = "QUOTA UNKNOWN"
-        if acc["status"] == "quota_exhausted":
+        if acc["status"] == "quota_reserved":
+            win = acc.get("status_detail") or ""
+            floor = q.get("reserved_floor_pct")
+            meta_parts = [f"{win} <={floor}%".strip() if floor is not None else win]
+            if acc["cooldown_remaining_seconds"]:
+                mins = max(1, acc["cooldown_remaining_seconds"] // 60)
+                meta_parts.append(f"{mins}m")
+            detail = ", ".join(part for part in meta_parts if part)
+            status_label = f"RESERVED ({detail})" if detail else "RESERVED"
+        elif acc["status"] == "quota_exhausted":
             win = f"{acc['status_detail']} " if acc.get("status_detail") else ""
             if acc["cooldown_remaining_seconds"]:
                 mins = max(1, acc["cooldown_remaining_seconds"] // 60)
