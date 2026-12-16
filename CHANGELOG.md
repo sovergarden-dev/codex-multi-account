@@ -4,6 +4,22 @@ All notable changes to the **Codex Multi-Account** plugin are documented in this
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.2] - 2026-12-17
+
+### Changed
+- Replace static inline sizing and duplicated panel background styles in `desktop/plugin.js` with compiled Tailwind utilities (`bg-(--ui-bg-tertiary)/40`, `max-h-64`, `min-h-64`, `max-w-3xl`, `pb-20`) verified against Desktop's built CSS bundle.
+- Split `test_refresh_worker_preserves_turn_open_429_reset_and_reload_queues` into six focused single-behavior tests in `tests/test_codex_multi_account.py` covering active-traffic merges, 429 reset deferral, multi-profile isolation, reload handoffs, worker fault recovery, and per-home virtual seat isolation, and expand `tests/desktop.test.cjs` for duplicate-label control disambiguation, dialog titles, and missing `useI18n` fallback behavior.
+
+### Fixed
+- Preserve seat-scoped `codex-<seat>` active-traffic refreshes alongside `opening`, `full_pool`, and `limited_models` passes in `__init__.py` (`_pop_next_pass` and `_queue_pending_refresh`) while coalescing `openai-codex` API checks into full-pool passes.
+- Replace process-global refresh ownership in `__init__.py` and `codex_pool/__init__.py` with per-home `refresh_owners`, `refresh_dispatches`, `worker_owners`, `legacy_waiters`, and `owned_homes` (and drop unused `pending_limits`) so loading or unloading one Hermes profile leaves other profiles untouched.
+- Drain consecutive same-owner passes inside one worker loop, retain `pending_refreshes` across `unload()`-before-`register()` gaps and multi-hop or legacy reloads via `_drain_only` handoffs, and drain pre-existing queued work immediately in `register()`.
+- Isolate `balance_least_used()`, `refresh_quotas()`, per-model `maybe_redeem_reset()`, and `get_pool_overview()` faults, mid-loop `_unloaded` interrupts, and `worker.start()` `RuntimeError` failures in `__init__.py` so remaining `limited_models` and queued passes are re-queued instead of dropped.
+- Store per-home `CodexSeatProfile` metadata in `SHARED_RUNTIME.seat_bindings` (`codex_pool/virtual_providers.py`, `codex_pool/__init__.py`) and resolve seat properties and `listed()` by active `HERMES_HOME`, preventing one profile's disable or unload from hiding another profile's matching `codex-<seat>` provider.
+- Hoist `useSafeI18n` to module scope and invoke it unconditionally in `ProfileSettings` and `CodexPoolStatusbarChip` (`desktop/plugin.js`) so Desktop settings never trigger conditional React hook calls.
+- Adjust `resolveQuotaTone` danger and warning `color-mix` weights (`60%` with `#e4425e` fallback, `55%` with `#b45309` fallback) and unify `--ui-status-warning` fallbacks to `#b45309` in `desktop/plugin.js` so small-text contrast meets WCAG AA (`>= 4.5:1`) on both regular and next-priority cards in light and dark themes.
+- Disambiguate duplicate account labels with slot numbers (`(#N)`) via shared `normalizedAccountLabel` and `accountControlLabel` helpers across all `AccountCard` action and reorder `aria-label` attributes, `Details` summaries, and `ProfileSettings` dialog titles while keeping visible button text short.
+
 ## [1.6.1] - 2026-12-17
 
 ### Changed
