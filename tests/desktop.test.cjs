@@ -31,11 +31,15 @@ function fixture() {
     quota: { weekly_used_pct: 15, session_used_pct: 10 }, model_cooldowns: []
   }))
   return {
-    accounts, strategy: 'fill_first', settings: { ui_language: 'en', expose_account_providers: true },
+    accounts, strategy: 'fill_first',
+    settings: {
+      ui_language: 'en', expose_account_providers: true, quota_refresh_minutes: 5,
+      reserve_5h_enabled: false, reserve_5h_pct: 10, reserve_7d_enabled: false, reserve_7d_pct: 10
+    },
     summary: { healthy: 2, eligible: 2, total: 2, next_slot: 1, model: 'model-a' },
     chat_model: { provider: 'openai-codex', model: 'model-a', using_any_codex: true, using_codex_pool: true,
       recommended_model: 'model-a', available_models: ['model-a', 'model-b'] },
-    diagnostics: { backend_version: version, protocol: 8 }
+    diagnostics: { backend_version: version, protocol: 9 }
   }
 }
 
@@ -84,7 +88,8 @@ async function mount(t, state = fixture(), respond = () => state, opts = {}) {
     },
     CopyButton: ({ label, disabled }) => h('button', { type: 'button', disabled }, label), Dialog: ({ open, children }) => open ? h('div', null, children) : null,
     DialogContent: ({ className, children }) => h('div', { 'data-dialog-content': true, className }, children), DialogDescription: box, DialogFooter: box, DialogHeader: box, DialogTitle: box,
-    EmptyState: box, ErrorState: ({ title }) => h('div', null, title), Input: box, ListRow: box, Loader: box,
+    EmptyState: box, ErrorState: ({ title }) => h('div', null, title), Input: props => h('input', props),
+    ListRow: ({ title, description, hint, action, children }) => h('div', null, title, description, hint, action, children), Loader: box,
     MODEL_MENU_ROW_AREA: 'model-menu', PALETTE_AREA: 'palette', STATUSBAR_AREAS: { right: 'right' },
     Select: ({ value, onValueChange }) => {
       const choices = ['browser', 'device_code', 'json'].includes(value) ? ['browser', 'json', 'device_code']
@@ -328,7 +333,7 @@ test('a rejected quota check offers sign-in and an early recheck on the affected
 test('Vietnamese diagnostics flag an old backend and show model-specific availability', async t => {
   const data = fixture()
   data.settings.ui_language = 'vi'
-  data.diagnostics.protocol = 7
+  data.diagnostics.protocol = 8
   data.accounts[1].quota.last_error = 'Invalid quota record'
   data.accounts[0].model_blocked = true
   data.accounts[0].model_cooldowns = [{ model: 'model-a', until: Date.now() / 1000 + 3600, kind: 'window' }]
@@ -1069,4 +1074,86 @@ test('re-auth modal shows same-account guidance and all-dead status bar surfaces
   await click('Re-auth')
   assert.match(text(), /Same-account check:.*same ChatGPT account and workspace/)
   assert.doesNotMatch(text(), /second ChatGPT subscription/)
+})
+
+test('5h and 7d reserve floor controls use draft-then-commit validation and surface reserved state', async t => {
+  const data = fixture()
+  data.accounts[0].status = 'quota_reserved'
+  data.accounts[0].status_detail = '5h'
+  data.accounts[0].virtual_provider_id = null
+  data.accounts[0].assigned_seat_id = 'codex-alice'
+  data.accounts[0].cooldown_remaining_seconds = 1800
+  data.accounts[0].quota = {
+    session_used_pct: 90, weekly_used_pct: 25, reserved_floor_pct: 10,
+    session_reset_at: new Date(Date.now() + 1800_000).toISOString(),
+    weekly_reset_at: new Date(Date.now() + 86400_000).toISOString()
+  }
+  data.settings.reserve_5h_enabled = true
+  data.settings.reserve_5h_pct = 10
+  data.summary = { healthy: 1, eligible: 1, enabled: 2, total: 2, quota_reserved: 1, quota_exhausted: 0, next_slot: 2, model: 'model-a' }
+
+  const setInput = async (label, value) => {
+    const el = document.querySelector(`input[aria-label="${label}"]`)
+    assert.ok(el, 'Missing input ' + label)
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
+    await act(async () => {
+      setter.call(el, String(value))
+      el.dispatchEvent(new window.Event('input', { bubbles: true }))
+    })
+    return el
+  }
+
+  const { calls, text } = await mount(t, data)
+  assert.equal([...document.querySelectorAll('[data-badge="warn"]')].some(el => el.textContent === '1 Reserved'), true)
+  assert.match(text(), /Reserved \(5 hours · <=10%/)
+  assert.equal([...document.querySelectorAll('[data-badge="muted"]')].some(el => el.textContent === 'codex-alice'), true)
+  assert.ok(document.querySelector('[data-tip*="within your reserve floor"]'))
+
+  const input5h = 'Keep minimum 5h quota remaining (%)'
+  const input7d = 'Keep minimum 7d quota remaining (%)'
+  await setInput(input5h, '20')
+  assert.equal(calls.length, 0)
+
+  for (const invalid of ['0', '100', '12.5', 'abc']) {
+    const el = await setInput(input5h, invalid)
+    await act(async () => el.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
+    assert.equal(calls.length, 0)
+    assert.match(document.querySelector('[role=alert]').textContent, /whole number between 1 and 99/)
+  }
+
+  await setInput(input5h, '20')
+  const save5h = document.querySelectorAll('button')
+  const btn5h = [...save5h].find(b => b.textContent === 'Save %')
+  assert.equal(btn5h.disabled, false)
+  await act(async () => btn5h.click())
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { url: '/settings', method: 'POST', body: { reserve_5h_pct: 20 } })
+
+  await setInput(input7d, '35')
+  const switch7d = document.querySelector('button[role="checkbox"][aria-label="Keep minimum 7d quota remaining"]')
+  await act(async () => switch7d.click())
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls[1], { url: '/settings', method: 'POST', body: { reserve_7d_enabled: true, reserve_7d_pct: 35 } })
+
+  const switch5h = document.querySelector('button[role="checkbox"][aria-label="Keep minimum 5h quota remaining"]')
+  await act(async () => switch5h.click())
+  assert.equal(calls.length, 3)
+  assert.deepEqual(calls[2], { url: '/settings', method: 'POST', body: { reserve_5h_enabled: false } })
+})
+
+test('Desktop EN and VI message dictionaries keep full key parity including nested objects', () => {
+  const entry = fs.readFileSync(path.join(__dirname, '..', 'desktop', 'plugin.js'), 'utf8')
+  const match = entry.match(/const MESSAGES = (\{[\s\S]*?\n\})\n/)
+  assert.ok(match, 'MESSAGES definition found')
+  const messages = vm.runInNewContext('(' + match[1] + ')')
+  const collectKeys = (obj, prefix = '') => Object.keys(obj).sort().flatMap(key => {
+    const val = obj[key]
+    const next = prefix ? prefix + '.' + key : key
+    if (key === 'quotaErrors') return [next]
+    if (val && typeof val === 'object' && !Array.isArray(val)) return [next, ...collectKeys(val, next)]
+    return [next]
+  })
+  assert.deepEqual(collectKeys(messages.en), collectKeys(messages.vi))
+  assert.equal(messages.en.reserveCaveat.includes('\u2014') || messages.en.reserveCaveat.includes('\u2013'), false)
+  assert.equal(messages.vi.reserveCaveat.includes('\u2014') || messages.vi.reserveCaveat.includes('\u2013'), false)
 })

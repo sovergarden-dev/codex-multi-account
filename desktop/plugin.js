@@ -42,7 +42,7 @@ import {
 } from '@hermes/plugin-sdk'
 
 const PLUGIN_ID = 'codex-multi-account'
-const PROTOCOL = 8
+const PROTOCOL = 9
 const DESKTOP_VERSION = '1.4.1'
 const SETTINGS_PAGE_ID = 'accounts'
 const QUERY_ROOT = ['plugin', PLUGIN_ID, 'state']
@@ -57,6 +57,7 @@ const MESSAGES = {
     pageTitle: 'ChatGPT / Codex Credential Pool',
     pageSubtitle: 'Manage ChatGPT accounts, quota windows and fallback priority.',
     readyBadge: (ok, total) => `${ok}/${total} Ready`,
+    quotaReservedBadge: n => `${n} Reserved`,
     quotaZeroBadge: n => `${n} Quota 0%`,
     cooldownBadge: n => `${n} Cooldown`,
     parkedBadge: n => `${n} off`,
@@ -113,7 +114,7 @@ const MESSAGES = {
     history: 'Availability and priority history',
     historyEmpty: 'No changes recorded yet.',
     events: {
-      preferred: 'Next priority', ok: 'Available again', quota_exhausted: 'Quota exhausted',
+      preferred: 'Next priority', ok: 'Available again', quota_reserved: 'Reserve floor reached', quota_exhausted: 'Quota exhausted',
       arrow: 'Moved with arrows', move: 'Moved to slot', promote: 'Use Next', balance: 'Balanced by quota', backup: 'Next priority · backup',
       exhausted: 'Runtime cooldown', parked: 'Off', dead: 'Sign-in required',
       reset: 'Reset redeemed', auto_reset: 'Auto reset redeemed', reset_unknown: 'Reset awaiting confirmation'
@@ -144,6 +145,7 @@ const MESSAGES = {
     clearLimit: 'Clear restriction',
     resetSuggestion: slot => `Pool exhausted. A reset is available on #${slot}.`,
     standby: 'Standby',
+    quotaReserved: detail => (detail ? `Reserved (${detail})` : 'Reserved'),
     quotaZero: detail => (detail ? `Quota 0% (${detail})` : 'Quota 0%'),
     parkedSlot: n => 'slot #' + n,
     reauthRequired: 'Re-auth Required',
@@ -152,6 +154,7 @@ const MESSAGES = {
     primarySlotTip: 'Seeded from Settings → Providers → Accounts. Can be reordered, renamed, or switched off here.',
     poolSlot: 'Pool Slot',
     seatActiveTip: 'Selectable as an independent provider in Models, True-MoA, and Subagent Delegation.',
+    seatReservedTip: 'Virtual provider is paused while remaining quota is within your reserve floor.',
     seatPausedTip: 'Virtual provider is paused automatically while quota is at 0% so True-MoA and pickers avoid 429s.',
     turnsServed: n => `${n} turns served`,
     resetsBanked: n => `${n} reset${n === 1 ? '' : 's'} banked`,
@@ -259,6 +262,15 @@ const MESSAGES = {
     refreshIntervalTitle: 'Quota Cache Refresh Interval',
     refreshIntervalDesc: 'Check quota on session open, after a turn and in Desktop. A window reset triggers an earlier check.',
     intervalLabel: mins => (mins === 5 ? '5 minutes (Default)' : `${mins} minute${mins === 1 ? '' : 's'}`),
+    reserve5hTitle: 'Keep minimum 5h quota remaining',
+    reserve5hDesc: 'Automatically skip an account when remaining 5h quota reaches or drops below this percentage.',
+    reserve7dTitle: 'Keep minimum 7d quota remaining',
+    reserve7dDesc: 'Automatically skip an account when remaining 7d quota reaches or drops below this percentage.',
+    reserveInputLabel: title => `${title} (%)`,
+    reserveSaveBtn: 'Save %',
+    reserveFloorHint: pct => `Reserve floor <=${pct}%`,
+    reserveInvalidPct: 'Enter a whole number between 1 and 99.',
+    reserveCaveat: 'Checked on each refresh cycle (quota_refresh_minutes), open session, and turn, so usage can dip slightly past your target between checks. If every pooled account is off or reserved, Hermes can fall back to the single primary login.',
     languageTitle: 'Plugin Interface Language',
     languageDesc: 'Choose Vietnamese or English for this Codex Multi-Account management page and dialogs.',
     languageChoices: {
@@ -352,6 +364,7 @@ const MESSAGES = {
     pageTitle: 'Dàn Tài Khoản ChatGPT / Codex',
     pageSubtitle: 'Quản lý tài khoản ChatGPT, hạn mức và thứ tự ưu tiên.',
     readyBadge: (ok, total) => `${ok}/${total} khả dụng`,
+    quotaReservedBadge: n => `${n} giữ hạn mức`,
     quotaZeroBadge: n => `${n} hết hạn mức`,
     cooldownBadge: n => `${n} đang nghỉ`,
     parkedBadge: n => `${n} đã tắt`,
@@ -408,7 +421,7 @@ const MESSAGES = {
     history: 'Lịch sử hạn mức và ưu tiên',
     historyEmpty: 'Chưa có thay đổi.',
     events: {
-      preferred: 'Ưu tiên tiếp theo', ok: 'Có thể dùng lại', quota_exhausted: 'Hết hạn mức',
+      preferred: 'Ưu tiên tiếp theo', ok: 'Có thể dùng lại', quota_reserved: 'Chạm ngưỡng giữ lại', quota_exhausted: 'Hết hạn mức',
       arrow: 'Đổi vị trí bằng mũi tên', move: 'Đổi vị trí', promote: 'Đẩy lên #1', balance: 'Cân bằng theo hạn mức', backup: 'Ưu tiên tiếp theo · dự phòng',
       exhausted: 'Hermes tạm ngưng', parked: 'Đã tắt', dead: 'Cần đăng nhập lại',
       reset: 'Đã dùng vé Reset', auto_reset: 'Đã tự dùng vé Reset', reset_unknown: 'Đang xác minh vé Reset'
@@ -439,6 +452,7 @@ const MESSAGES = {
     clearLimit: 'Gỡ giới hạn',
     resetSuggestion: slot => `Cả Pool đã hết hạn mức. Tài khoản #${slot} có vé Reset.`,
     standby: 'Dự phòng',
+    quotaReserved: detail => (detail ? `Giữ hạn mức (${detail})` : 'Đang giữ hạn mức'),
     quotaZero: detail => (detail ? `Hết hạn mức (${detail})` : 'Hết hạn mức'),
     parkedSlot: n => 'giữ vị trí #' + n,
     reauthRequired: 'Cần đăng nhập lại',
@@ -447,6 +461,7 @@ const MESSAGES = {
     primarySlotTip: 'Đồng bộ từ Cài đặt → Nhà cung cấp → Tài khoản. Có thể đổi tên, đổi thứ tự hoặc tắt ngay tại đây.',
     poolSlot: 'Khe Pool',
     seatActiveTip: 'Có thể chọn làm nhà cung cấp độc lập trong Models, True-MoA và Subagent.',
+    seatReservedTip: 'Ghế riêng tự động tạm ẩn khi tài khoản chạm ngưỡng giữ hạn mức.',
     seatPausedTip: 'Ghế riêng tự động tạm ẩn khi tài khoản cạn 0% để True-MoA và bảng chọn Model không đâm vào lỗi 429.',
     turnsServed: n => `${n} lượt đã chạy`,
     resetsBanked: n => `Có ${n} vé Reset`,
@@ -563,6 +578,15 @@ const MESSAGES = {
     refreshIntervalTitle: 'Chu kỳ tự cập nhật hạn mức',
     refreshIntervalDesc: 'Kiểm tra khi mở phiên, sau mỗi lượt chat và trên Desktop. Kiểm tra sớm hơn khi đến giờ hồi.',
     intervalLabel: mins => (mins === 5 ? '5 phút (Mặc định)' : `${mins} phút`),
+    reserve5hTitle: 'Giữ lại tối thiểu hạn mức 5 giờ',
+    reserve5hDesc: 'Tự động bỏ qua tài khoản khi phần hạn mức 5 giờ còn lại chạm hoặc xuống dưới mức này.',
+    reserve7dTitle: 'Giữ lại tối thiểu hạn mức tuần 7 ngày',
+    reserve7dDesc: 'Tự động bỏ qua tài khoản khi phần hạn mức tuần 7 ngày còn lại chạm hoặc xuống dưới mức này.',
+    reserveInputLabel: title => `${title} (%)`,
+    reserveSaveBtn: 'Lưu %',
+    reserveFloorHint: pct => `Ngưỡng giữ lại <=${pct}%`,
+    reserveInvalidPct: 'Hãy nhập số nguyên từ 1 đến 99.',
+    reserveCaveat: 'Hạn mức được kiểm tra theo chu kỳ làm mới (quota_refresh_minutes), khi mở phiên và sau mỗi lượt chat, nên có thể lố nhẹ giữa các lần kiểm tra. Nếu mọi tài khoản trong Pool đều tắt hoặc chạm ngưỡng giữ lại, Hermes có thể quay về tài khoản đăng nhập gốc.',
     languageTitle: 'Ngôn ngữ trang quản lý Plugin',
     languageDesc: 'Chọn Tiếng Việt hoặc Tiếng Anh cho toàn bộ nút bấm, giải thích và hộp thoại trong trang Codex Multi-Account.',
     languageChoices: {
@@ -781,6 +805,16 @@ function statusMeta(account, nextSlot, copy, lang) {
     }
     return { tone: 'muted', badge: 'muted', text: copy.standby }
   }
+  if (account.status === 'quota_reserved') {
+    const win = { '5h': copy.sessionShort, '7d': copy.weeklyShort }[account.status_detail] || ''
+    const floor = typeof account.quota?.reserved_floor_pct === 'number' ? `<=${account.quota.reserved_floor_pct}%` : ''
+    const detail = [win, floor, wait].filter(Boolean).join(' · ')
+    return {
+      tone: 'warn',
+      badge: 'warn',
+      text: copy.quotaReserved(detail)
+    }
+  }
   if (account.status === 'quota_exhausted') {
     const win = { '5h': copy.sessionShort, '7d': copy.weeklyShort }[account.status_detail] || ''
     const detail = [win, wait].filter(Boolean).join(' · ')
@@ -803,13 +837,14 @@ function statusMeta(account, nextSlot, copy, lang) {
   }
 }
 
-function QuotaBar({ label, shortLabel, applicable, usedPct, resetIso, fetchedAt, blockedByWeekly, copy, lang }) {
+function QuotaBar({ label, shortLabel, applicable, usedPct, resetIso, fetchedAt, blockedByWeekly, reserveFloorPct, copy, lang }) {
   const used = clampPct(usedPct)
   const remaining = used === null ? null : 100 - used
   const exact = formatExactResetWallClock(resetIso, lang)
   const reset = relativeQuotaTime(resetIso, lang)
+  const warnPct = Math.max(LOW_QUOTA_WARN_PCT, Number(reserveFloorPct) || 0)
   const title = [
-    label, used !== null && copy.usedLabel(displayPercent(used)), exact && copy.exactResetTip(exact)
+    label, used !== null && copy.usedLabel(displayPercent(used)), reserveFloorPct && copy.reserveFloorHint(reserveFloorPct), exact && copy.exactResetTip(exact)
   ].filter(Boolean).join(' · ')
   let summary = fetchedAt ? copy.notReported : copy.notFetchedYet
   if (remaining !== null) summary = copy.quotaLeft(displayPercent(remaining))
@@ -820,7 +855,7 @@ function QuotaBar({ label, shortLabel, applicable, usedPct, resetIso, fetchedAt,
     h('div', { className: 'flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs' },
       h('span', { className: 'inline-flex items-center gap-1.5 whitespace-nowrap' },
         h('span', { className: 'font-medium' }, shortLabel),
-        h('strong', { className: cn('tabular-nums', remaining !== null && remaining <= LOW_QUOTA_WARN_PCT && 'text-destructive') }, summary)
+        h('strong', { className: cn('tabular-nums', remaining !== null && remaining <= warnPct && 'text-destructive') }, summary)
       ),
       reset && h(Tip, { label: title }, h('span', { className: 'text-muted-foreground tabular-nums' }, copy.resetIn(reset)))
     ),
@@ -828,7 +863,7 @@ function QuotaBar({ label, shortLabel, applicable, usedPct, resetIso, fetchedAt,
       role: 'meter', 'aria-label': label, 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': remaining,
       'aria-valuetext': summary, title, className: 'h-1.5 w-full overflow-hidden rounded-full bg-muted'
     }, h('div', {
-      className: cn('h-full rounded-full transition-all duration-300', remaining <= LOW_QUOTA_WARN_PCT ? 'bg-destructive' : 'bg-(--ui-success)'),
+      className: cn('h-full rounded-full transition-all duration-300', remaining <= warnPct ? 'bg-destructive' : 'bg-(--ui-success)'),
       style: { width: remaining + '%' }
     }))
   )
@@ -2045,6 +2080,8 @@ function AccountCard({
   nextSlot,
   resetPending,
   busy,
+  reserve5hPct = null,
+  reserve7dPct = null,
   copy,
   lang,
   onMovePriority,
@@ -2069,7 +2106,7 @@ function AccountCard({
   const details = Array.isArray(q.details) ? q.details : []
   const weeklyExhausted = typeof q.weekly_used_pct === 'number' && q.weekly_used_pct >= 100
   const exactExhaustedWall =
-    account.status === 'quota_exhausted'
+    account.status === 'quota_exhausted' || account.status === 'quota_reserved'
       ? formatExactResetWallClock(
           account.status_detail === '5h' ? q.session_reset_at : q.weekly_reset_at || q.session_reset_at,
           lang
@@ -2119,10 +2156,10 @@ function AccountCard({
                   h(Badge, { variant: 'outline', className: 'font-mono' }, account.virtual_provider_id)
                 )
               : account.assigned_seat_id &&
-                account.status === 'quota_exhausted' &&
+                (account.status === 'quota_exhausted' || account.status === 'quota_reserved') &&
                 h(
                   Tip,
-                  { label: copy.seatPausedTip },
+                  { label: account.status === 'quota_reserved' ? copy.seatReservedTip : copy.seatPausedTip },
                   h(Badge, { variant: 'muted', className: 'font-mono line-through opacity-70' }, account.assigned_seat_id)
                 )
           ),
@@ -2249,6 +2286,7 @@ function AccountCard({
         resetIso: q.session_reset_at,
         fetchedAt: q.fetched_at,
         blockedByWeekly: weeklyExhausted,
+        reserveFloorPct: reserve5hPct,
         copy,
         lang
       }),
@@ -2260,6 +2298,7 @@ function AccountCard({
         resetIso: q.weekly_reset_at,
         fetchedAt: q.fetched_at,
         blockedByWeekly: false,
+        reserveFloorPct: reserve7dPct,
         copy,
         lang
       })
@@ -2481,6 +2520,101 @@ function parkReasons(account, data) {
   return reasons
 }
 
+function ReserveSettingRow({ title, description, hint, enabled, pct, disabled, copy, onChange }) {
+  const effectivePct = Number.isInteger(pct) ? pct : 10
+  const [draft, setDraft] = useState(String(effectivePct))
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    setDraft(String(effectivePct))
+    setError('')
+  }, [effectivePct])
+
+  const parseDraft = value => {
+    const trimmed = String(value || '').trim()
+    if (!/^[0-9]+$/.test(trimmed)) return null
+    const n = Number(trimmed)
+    return n >= 1 && n <= 99 ? n : null
+  }
+
+  const commitPct = () => {
+    if (disabled) return
+    const parsed = parseDraft(draft)
+    if (parsed === null) {
+      setError(copy.reserveInvalidPct)
+      return
+    }
+    setError('')
+    onChange({ pct: parsed })
+  }
+
+  const toggle = () => {
+    if (disabled) return
+    if (!enabled && draft.trim() !== String(effectivePct)) {
+      const parsed = parseDraft(draft)
+      if (parsed === null) {
+        setError(copy.reserveInvalidPct)
+        return
+      }
+      setError('')
+      onChange({ enabled: true, pct: parsed })
+      return
+    }
+    setError('')
+    onChange({ enabled: !enabled })
+  }
+
+  return h(ListRow, {
+    title,
+    description,
+    hint,
+    action: h('div', { className: 'grid justify-items-end gap-1' },
+      h('div', { className: 'flex items-center gap-2' },
+        h(Input, {
+          type: 'number',
+          min: 1,
+          max: 99,
+          step: 1,
+          inputMode: 'numeric',
+          className: 'h-8 w-20 text-right text-xs tabular-nums',
+          'aria-label': copy.reserveInputLabel(title),
+          value: draft,
+          disabled,
+          onChange: e => {
+            setDraft(e.target.value)
+            if (error) setError('')
+          },
+          onKeyDown: e => {
+            if (isSubmitEnter(e)) {
+              e.preventDefault()
+              commitPct()
+            }
+          }
+        }),
+        h('span', { className: 'text-xs text-muted-foreground' }, '%'),
+        h(Button, {
+          size: 'sm',
+          variant: 'secondary',
+          disabled: disabled || draft.trim() === String(effectivePct),
+          onClick: commitPct
+        }, copy.reserveSaveBtn),
+        h('button', {
+          type: 'button',
+          role: 'checkbox',
+          'aria-label': title,
+          'aria-checked': Boolean(enabled),
+          disabled,
+          title,
+          className: cn('inline-flex h-7 w-12 shrink-0 items-center rounded-full border p-1 transition-colors disabled:opacity-50',
+            enabled ? 'justify-end bg-(--ui-success)' : 'justify-start bg-muted'),
+          onClick: toggle
+        }, h('span', { className: cn('size-4 rounded-full shadow-sm', enabled ? 'bg-white' : 'bg-(--ui-text-secondary)') }))
+      ),
+      error && h('span', { role: 'alert', className: 'text-xs text-destructive' }, error)
+    )
+  })
+}
+
 function ProfileSettings({ ctx, activeProfile }) {
   const qc = useQueryClient()
   const i18nCtx = typeof useI18n === 'function' ? useI18n() : null
@@ -2502,6 +2636,10 @@ function ProfileSettings({ ctx, activeProfile }) {
     expose_account_providers: true,
     auto_promote_least_used: false,
     quota_refresh_minutes: 5,
+    reserve_5h_enabled: false,
+    reserve_5h_pct: 10,
+    reserve_7d_enabled: false,
+    reserve_7d_pct: 10,
     ui_language: 'auto'
   }
   const lang = resolveUiLang(settings.ui_language, appLocale)
@@ -2579,7 +2717,9 @@ function ProfileSettings({ ctx, activeProfile }) {
     )
   }
 
-  const summary = data.summary || { total: 0, healthy: 0, parked: 0, quota_exhausted: 0, exhausted: 0, dead: 0 }
+  const summary = data.summary || { total: 0, healthy: 0, parked: 0, quota_reserved: 0, quota_exhausted: 0, exhausted: 0, dead: 0 }
+  const reserve5hPct = settings.reserve_5h_enabled ? Number(settings.reserve_5h_pct) || null : null
+  const reserve7dPct = settings.reserve_7d_enabled ? Number(settings.reserve_7d_pct) || null : null
   const deadCount = summary.dead ?? accounts.filter(a => a.status === 'dead').length
   const strategy = data.strategy || 'fill_first'
   const anyBusy =
@@ -2631,6 +2771,7 @@ function ProfileSettings({ ctx, activeProfile }) {
             copy.readyBadge(summary.eligible ?? summary.healthy, summary.enabled ?? summary.total)
           ),
           deadCount > 0 && h(Badge, { variant: 'destructive' }, copy.reauthBadge(deadCount)),
+          (summary.quota_reserved || 0) > 0 && h(Badge, { variant: 'warn' }, copy.quotaReservedBadge(summary.quota_reserved)),
           (summary.quota_exhausted || 0) > 0 && h(Badge, { variant: 'warn' }, copy.quotaZeroBadge(summary.quota_exhausted)),
           summary.exhausted > 0 && h(Badge, { variant: 'warn' }, copy.cooldownBadge(summary.exhausted)),
           summary.parked > 0 && h(Badge, { variant: 'muted' }, copy.parkedBadge(summary.parked))
@@ -2732,6 +2873,8 @@ function ProfileSettings({ ctx, activeProfile }) {
               nextSlot: summary.next_slot,
               resetPending: data.reset_pending,
               busy: anyBusy,
+              reserve5hPct,
+              reserve7dPct,
               copy,
               lang,
               onMovePriority: (id, priority, origin = 'arrow') => {
@@ -2835,6 +2978,39 @@ function ProfileSettings({ ctx, activeProfile }) {
           )
         )
       }),
+      h(ReserveSettingRow, {
+        title: copy.reserve5hTitle,
+        description: copy.reserve5hDesc,
+        hint: 'plugins.entries.codex-multi-account.settings.reserve_5h_pct',
+        enabled: Boolean(settings.reserve_5h_enabled),
+        pct: settings.reserve_5h_pct,
+        disabled: anyBusy || data.diagnostics?.protocol !== PROTOCOL,
+        copy,
+        onChange: patch => runAction.mutate({
+          path: '/settings',
+          body: {
+            ...(patch.enabled !== undefined ? { reserve_5h_enabled: patch.enabled } : {}),
+            ...(patch.pct !== undefined ? { reserve_5h_pct: patch.pct } : {})
+          }
+        })
+      }),
+      h(ReserveSettingRow, {
+        title: copy.reserve7dTitle,
+        description: copy.reserve7dDesc,
+        hint: 'plugins.entries.codex-multi-account.settings.reserve_7d_pct',
+        enabled: Boolean(settings.reserve_7d_enabled),
+        pct: settings.reserve_7d_pct,
+        disabled: anyBusy || data.diagnostics?.protocol !== PROTOCOL,
+        copy,
+        onChange: patch => runAction.mutate({
+          path: '/settings',
+          body: {
+            ...(patch.enabled !== undefined ? { reserve_7d_enabled: patch.enabled } : {}),
+            ...(patch.pct !== undefined ? { reserve_7d_pct: patch.pct } : {})
+          }
+        })
+      }),
+      h('p', { className: 'py-2 text-xs leading-relaxed text-muted-foreground' }, copy.reserveCaveat),
       h(ListRow, {
         title: copy.languageTitle,
         description: copy.languageDesc,
@@ -2957,7 +3133,9 @@ function CodexPoolStatusbarChip({ ctx }) {
   const next = preferred ? ' · → #' + preferred.index : ''
   const leftText = percentages.length ? ' · ' + percentages.join('/') : ''
   const deadCount = data.summary.dead ?? accounts.filter(a => a.status === 'dead').length
-  const low = windows.some(({ left }) => left <= LOW_QUOTA_WARN_PCT)
+  const reserve5h = data.settings?.reserve_5h_enabled ? Number(data.settings.reserve_5h_pct) || 0 : 0
+  const reserve7d = data.settings?.reserve_7d_enabled ? Number(data.settings.reserve_7d_pct) || 0 : 0
+  const low = windows.some(({ label, left }) => left <= Math.max(LOW_QUOTA_WARN_PCT, label === 'sessionWindowLabel' ? reserve5h : reserve7d))
   const tone = healthy === 0 ? 'bad' : low || preferred?.quota?.uncertain || deadCount > 0 ? 'warn' : 'good'
   const primary = accounts[0]
   const chat = data.chat_model
@@ -2973,7 +3151,7 @@ function CodexPoolStatusbarChip({ ctx }) {
     pinned && copy.pinnedChat(pinned.index),
     chat?.seat_paused && copy.pinUnavailable,
     chat?.provider && !chat.using_codex_seat && !chat.using_codex_pool && copy.externalChat(chat.provider),
-    primary?.status === 'quota_exhausted' && primary.cooldown_remaining_seconds &&
+    (primary?.status === 'quota_exhausted' || primary?.status === 'quota_reserved') && primary.cooldown_remaining_seconds &&
       copy.resetTime(formatExactResetWallClock(Date.now() + primary.cooldown_remaining_seconds * 1000, lang)),
     preferred?.quota?.uncertain && copy.unknown
   ].filter(Boolean).join(' · ')
