@@ -43,13 +43,14 @@ import {
 
 const PLUGIN_ID = 'codex-multi-account'
 const PROTOCOL = 9
-const DESKTOP_VERSION = '1.6.1'
+const DESKTOP_VERSION = '1.6.2'
 const SETTINGS_PAGE_ID = 'accounts'
 const QUERY_ROOT = ['plugin', PLUGIN_ID, 'state']
 const REFRESH_INTERVAL_PRESETS = [1, 3, 5, 10, 15, 30, 60]
 const LOW_QUOTA_WARN_PCT = 10
 const PREFETCH_COOLDOWN_MS = 30_000
 const DIALOG_MAX_HEIGHT_CLASS = 'max-h-[90vh]'
+const useSafeI18n = typeof useI18n === 'function' ? useI18n : () => null
 const lastPrefetchByProfile = new Map()
 const pendingUpdates = new Map()
 
@@ -813,13 +814,26 @@ function formatExactResetWallClock(isoStr, lang) {
 const STOPPED_PING_REASONS = new Set(['paused', 'parked', 'reconnect', 'borrowed', 'endpoint'])
 const WAITING_PING_REASONS = new Set(['scheduled', 'baseline', 'interval', 'quota', 'weekly', 'active', 'cooldown', 'restricted', 'login', 'reset_pending', 'preparation_failed'])
 
+function normalizedAccountLabel(label) {
+  return String(label || '').normalize('NFC').trim().toLocaleLowerCase()
+}
+
 function duplicateLabelSet(accounts) {
   const counts = new Map()
   for (const acc of accounts) {
-    const norm = String(acc.label || '').normalize('NFC').trim().toLocaleLowerCase()
+    const norm = normalizedAccountLabel(acc.label)
     if (norm) counts.set(norm, (counts.get(norm) || 0) + 1)
   }
   return new Set([...counts.entries()].filter(([, n]) => n >= 2).map(([key]) => key))
+}
+
+function accountControlLabel(account, duplicateLabelsOrFlag) {
+  if (!account) return ''
+  const norm = normalizedAccountLabel(account.label)
+  const isDuplicate = typeof duplicateLabelsOrFlag === 'boolean'
+    ? duplicateLabelsOrFlag
+    : Boolean(norm && duplicateLabelsOrFlag?.has(norm))
+  return isDuplicate ? `${account.label} (#${account.index})` : account.label
 }
 
 function localizedQuotaErrorText(lastError, copy) {
@@ -827,13 +841,13 @@ function localizedQuotaErrorText(lastError, copy) {
   return Object.hasOwn(copy.quotaErrors, lastError) ? copy.quotaErrors[lastError] : lastError
 }
 
-function pingStateMeta(account, enabled, ping, copy) {
+function pingStateMeta(account, enabled, ping, copy, controlLabel = account.label) {
   const pingOn = Boolean(ping && ping.mode !== 'off')
   const reason = ping?.reason || ''
   const running = pingOn && enabled && account.status !== 'dead' && !STOPPED_PING_REASONS.has(reason)
   const state = !pingOn ? 'off' : !running ? 'stopped' : WAITING_PING_REASONS.has(reason) ? 'waiting' : 'active'
   const title = [
-    'Auto-ping · ' + account.label,
+    'Auto-ping · ' + controlLabel,
     copy.ping[ping?.mode || 'off'],
     reason && copy.ping[reason],
     ping?.model
@@ -848,14 +862,14 @@ function resolveQuotaTone(remaining, reserveFloorPct, uncertain) {
     return {
       tone: 'danger',
       fillColor: 'var(--ui-red, #cf2d56)',
-      textColor: 'color-mix(in srgb, var(--ui-red, #cf2d56) 90%, var(--ui-text-primary))'
+      textColor: 'color-mix(in srgb, var(--ui-red, #e4425e) 60%, var(--ui-text-primary))'
     }
   }
   if (hasReserve && remaining <= reserveFloorPct + LOW_QUOTA_WARN_PCT) {
     return {
       tone: 'warn',
-      fillColor: 'var(--ui-status-warning, #f59e0b)',
-      textColor: 'color-mix(in srgb, var(--ui-status-warning, #f59e0b) 80%, var(--ui-text-primary))'
+      fillColor: 'var(--ui-status-warning, #b45309)',
+      textColor: 'color-mix(in srgb, var(--ui-status-warning, #b45309) 55%, var(--ui-text-primary))'
     }
   }
   return { tone: 'ok', fillColor: 'var(--ui-green)', textColor: 'var(--ui-text-primary)' }
@@ -1030,11 +1044,8 @@ function ChatModelBanner({ chatModel, accounts, busy, copy, onActivate }) {
     {
       className: cn(
         'flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-(--ui-stroke-secondary) px-3 py-2 text-xs',
-        !isHealthyCodex && 'bg-(--ui-bg-secondary)'
-      ),
-      style: isHealthyCodex
-        ? { backgroundColor: 'color-mix(in srgb, var(--ui-bg-secondary) 40%, transparent)' }
-        : undefined
+        isHealthyCodex ? 'bg-(--ui-bg-tertiary)/40' : 'bg-(--ui-bg-secondary)'
+      )
     },
     h(
       'div',
@@ -1158,7 +1169,7 @@ function ManualCallback({ ctx, sessionId, copy, cancelling, onAccepted }) {
   )
 }
 
-function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy, browserReady }) {
+function AddAccountDialog({ ctx, open, onClose, targetAccount, targetLabel, onSuccess, copy, browserReady }) {
   const [draftLabel, setDraftLabel] = useState('')
   const [flow, setFlow] = useState('device_code')
   const [session, setSession] = useState(null)
@@ -1422,7 +1433,7 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy, 
       h(
         DialogHeader,
         null,
-        h(DialogTitle, null, isReauth ? copy.reauthModalTitle(targetAccount.label) : copy.addModalTitle),
+        h(DialogTitle, null, isReauth ? copy.reauthModalTitle(targetLabel || targetAccount.label) : copy.addModalTitle),
         h(DialogDescription, null, isReauth ? copy.reauthModalDesc : copy.addModalDesc)
       ),
       h(
@@ -1761,7 +1772,7 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy, 
   )
 }
 
-function RenameAccountDialog({ account, open, onClose, onRename, copy }) {
+function RenameAccountDialog({ account, accountLabel, open, onClose, onRename, copy }) {
   const [draft, setDraft] = useState('')
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState('')
@@ -1801,7 +1812,7 @@ function RenameAccountDialog({ account, open, onClose, onRename, copy }) {
       h(
         DialogHeader,
         null,
-        h(DialogTitle, null, copy.renameTitle),
+        h(DialogTitle, null, (accountLabel || account?.label) ? `${copy.renameTitle} · ${accountLabel || account.label}` : copy.renameTitle),
         h(DialogDescription, null, copy.renameDesc)
       ),
       h(
@@ -1830,7 +1841,7 @@ function RenameAccountDialog({ account, open, onClose, onRename, copy }) {
   )
 }
 
-function RedeemResetDialog({ account, open, onClose, onRedeem, copy }) {
+function RedeemResetDialog({ account, accountLabel, open, onClose, onRedeem, copy }) {
   const [forceRedeem, setForceRedeem] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [err, setErr] = useState('')
@@ -1869,7 +1880,7 @@ function RedeemResetDialog({ account, open, onClose, onRedeem, copy }) {
       h(
         DialogHeader,
         null,
-        h(DialogTitle, null, copy.redeemTitle(account?.label)),
+        h(DialogTitle, null, copy.redeemTitle(accountLabel || account?.label)),
         h(DialogDescription, null, copy.redeemDesc(banked))
       ),
       h(
@@ -1917,7 +1928,7 @@ function pingModel(config) {
   return config.auto_selected || !config.model ? 'auto' : config.model
 }
 
-function PingDialog({ account, initial, pool, ctx, copy, lang, onClose, onSaved, onReview }) {
+function PingDialog({ account, accountLabel, initial, pool, ctx, copy, lang, onClose, onSaved, onReview }) {
   const current = initial.auto_ping || { mode: 'off' }
   const revision = current.revision || ''
   const [conflict, setConflict] = useState(false)
@@ -2069,7 +2080,7 @@ function PingDialog({ account, initial, pool, ctx, copy, lang, onClose, onSaved,
   return h(Dialog, { open: true, onOpenChange: shown => !shown && !saving && onClose() },
     h(DialogContent, { className: cn(DIALOG_MAX_HEIGHT_CLASS, 'max-w-sm') },
       h(DialogHeader, null,
-        h(DialogTitle, { className: 'break-all' }, 'Auto-ping · ' + account.label),
+        h(DialogTitle, { className: 'break-all' }, 'Auto-ping · ' + (accountLabel || account.label)),
         h(DialogDescription, null, mode === 'schedule' ? copy.scheduleHelp : copy.pingHelp)
       ),
       h('div', { className: 'grid min-w-0 gap-3 text-sm' },
@@ -2219,9 +2230,11 @@ function AccountCard({
   const isDead = account.status === 'dead'
   const isNextPriority = account.status === 'ok' && !account.model_blocked && account.index === nextSlot
   const ping = account.auto_ping
-  const pingMeta = pingStateMeta(account, enabled, ping, copy)
-  const controlLabel = hasDuplicateLabel ? `${account.label} (#${account.index})` : account.label
+  const controlLabel = accountControlLabel(account, hasDuplicateLabel)
+  const pingMeta = pingStateMeta(account, enabled, ping, copy, controlLabel)
   const pingLabel = 'Auto-ping · ' + controlLabel
+  const detailsSummaryText = copy.moreActions + (account.model_cooldowns?.length ? ' · ' + copy.restricted + ' (' + account.model_cooldowns.length + ')' : '')
+  const checkQuotaText = checking ? copy.checkingBtn : copy.checkQuotaBtn
   const q = account.quota || {}
   const bankedResets = typeof q.banked_resets === 'number' ? q.banked_resets : 0
   const details = Array.isArray(q.details) ? q.details : []
@@ -2369,7 +2382,7 @@ function AccountCard({
             h('span', {
               'aria-hidden': true,
               className: 'size-1.5 rounded-full',
-              style: { backgroundColor: pingMeta.state === 'active' ? 'var(--ui-green)' : 'var(--ui-status-warning, #f59e0b)' }
+              style: { backgroundColor: pingMeta.state === 'active' ? 'var(--ui-green)' : 'var(--ui-status-warning, #b45309)' }
             }),
           h('span', null, pingMeta.word)
         ),
@@ -2465,7 +2478,7 @@ function AccountCard({
                   size: 'sm',
                   variant: 'ghost',
                   className: 'px-2',
-                  'aria-label': copy.moveUpTip(Math.max(1, account.index - 1)),
+                  'aria-label': `${copy.moveUpTip(Math.max(1, account.index - 1))} · ${controlLabel}`,
                   disabled: busy || !compatible || account.index <= 1,
                   onClick: () => onMovePriority(account.id, account.index - 2)
                 },
@@ -2481,7 +2494,7 @@ function AccountCard({
                   size: 'sm',
                   variant: 'ghost',
                   className: 'px-2',
-                  'aria-label': copy.moveDownTip(Math.min(totalAccounts, account.index + 1)),
+                  'aria-label': `${copy.moveDownTip(Math.min(totalAccounts, account.index + 1))} · ${controlLabel}`,
                   disabled: busy || !compatible || account.index >= totalAccounts,
                   onClick: () => onMovePriority(account.id, account.index)
                 },
@@ -2494,7 +2507,13 @@ function AccountCard({
           !isParked &&
           h(
             Button,
-            { size: 'sm', variant: 'secondary', disabled: busy, onClick: () => onMovePriority(account.id, 0, 'promote') },
+            {
+              size: 'sm',
+              variant: 'secondary',
+              disabled: busy,
+              'aria-label': `${copy.useNextBtn} · ${controlLabel}`,
+              onClick: () => onMovePriority(account.id, 0, 'promote')
+            },
             copy.useNextBtn
           ),
         bankedResets > 0 &&
@@ -2505,6 +2524,7 @@ function AccountCard({
               size: 'sm',
               variant: account.status === 'quota_exhausted' ? 'default' : 'outline',
               disabled: busy || resetPending || isParked,
+              'aria-label': `${copy.redeemBtn(bankedResets)} · ${controlLabel}`,
               onClick: () => onRedeemClick(account.id)
             },
             copy.redeemBtn(bankedResets)
@@ -2513,7 +2533,13 @@ function AccountCard({
           isDead &&
           h(
             Button,
-            { size: 'sm', variant: 'default', disabled: busy, onClick: () => onReauth(account) },
+            {
+              size: 'sm',
+              variant: 'default',
+              disabled: busy,
+              'aria-label': `${copy.reauthBtn} · ${controlLabel}`,
+              onClick: () => onReauth(account)
+            },
             copy.reauthBtn
           )
       ),
@@ -2523,9 +2549,10 @@ function AccountCard({
           size: 'sm',
           variant: 'ghost',
           disabled: busy || !enabled || (isDead && account.status_detail !== 'quota_401'),
+          'aria-label': `${checkQuotaText} · ${controlLabel}`,
           onClick: () => onRefreshOne(account.id)
         },
-        checking ? copy.checkingBtn : copy.checkQuotaBtn
+        checkQuotaText
       ),
       h(
         'details',
@@ -2536,9 +2563,11 @@ function AccountCard({
         },
         h(
           'summary',
-          { className: 'cursor-pointer whitespace-nowrap py-1 text-muted-foreground' },
-          copy.moreActions,
-          account.model_cooldowns?.length ? ' · ' + copy.restricted + ' (' + account.model_cooldowns.length + ')' : ''
+          {
+            className: 'cursor-pointer whitespace-nowrap py-1 text-muted-foreground',
+            'aria-label': `${detailsSummaryText} · ${controlLabel}`
+          },
+          detailsSummaryText
         ),
         h(
           'div',
@@ -2584,18 +2613,41 @@ function AccountCard({
                 h('span', null, limit.kind === 'entitlement' ? copy.entitlement : copy.resetTime(formatExactResetWallClock(limit.until * 1000, lang))),
                 !isParked &&
                   !isDead &&
-                  h(Button, { variant: 'ghost', size: 'sm', disabled: busy, title: copy.clearModel, onClick: () => onReset(account.id, limit.model) }, copy.clearLimit)
+                  h(
+                    Button,
+                    {
+                      variant: 'ghost',
+                      size: 'sm',
+                      disabled: busy,
+                      title: copy.clearModel,
+                      'aria-label': `${copy.clearLimit} · ${limit.model} · ${controlLabel}`,
+                      onClick: () => onReset(account.id, limit.model)
+                    },
+                    copy.clearLimit
+                  )
               )
             ),
             account.status === 'exhausted' &&
               h(
                 Button,
-                { size: 'sm', variant: 'outline', disabled: busy, onClick: () => onReset(account.id) },
+                {
+                  size: 'sm',
+                  variant: 'outline',
+                  disabled: busy,
+                  'aria-label': `${copy.resetCooldownBtn} · ${controlLabel}`,
+                  onClick: () => onReset(account.id)
+                },
                 copy.resetCooldownBtn
               ),
             h(
               Button,
-              { size: 'sm', variant: 'ghost', disabled: busy, onClick: () => onRenameClick(account) },
+              {
+                size: 'sm',
+                variant: 'ghost',
+                disabled: busy,
+                'aria-label': `${copy.renameBtn} · ${controlLabel}`,
+                onClick: () => onRenameClick(account)
+              },
               copy.renameBtn
             ),
             account.can_remove &&
@@ -2606,6 +2658,7 @@ function AccountCard({
                   variant: 'ghost',
                   className: 'text-destructive hover:text-destructive',
                   disabled: busy,
+                  'aria-label': `${copy.removeBtn} · ${controlLabel}`,
                   onClick: () => onRemoveClick(account)
                 },
                 copy.removeBtn
@@ -2743,7 +2796,7 @@ function PoolDetails({ data, lang, copy }) {
     incompatible && h('p', { className: 'text-destructive', role: 'alert' }, copy.restart),
     h('details', null,
       h('summary', { className: 'cursor-pointer text-sm text-foreground' }, copy.history),
-      h('div', { className: 'mt-2 grid gap-2 overflow-auto', style: { maxHeight: '15rem' } },
+      h('div', { className: 'mt-2 grid max-h-64 gap-2 overflow-auto' },
         history.length === 0 && copy.historyEmpty,
         ...history.map((event, index) =>
           h('div', { key: index, className: 'flex flex-wrap gap-3 tabular-nums' },
@@ -2879,7 +2932,7 @@ function ReserveSettingRow({ title, description, hint, enabled, pct, disabled, c
 
 function ProfileSettings({ ctx, activeProfile }) {
   const qc = useQueryClient()
-  const i18nCtx = typeof useI18n === 'function' ? useI18n() : null
+  const i18nCtx = useSafeI18n()
   const appLocale = i18nCtx?.locale || 'en'
   const queryKey = useMemo(() => [...QUERY_ROOT, activeProfile || 'default'], [activeProfile])
 
@@ -2954,7 +3007,7 @@ function ProfileSettings({ ctx, activeProfile }) {
   if (stateQuery.isLoading) {
     return h(
       'div',
-      { className: 'grid place-items-center py-12', style: { minHeight: '15rem' } },
+      { className: 'grid min-h-64 place-items-center py-12' },
       h(Loader, null)
     )
   }
@@ -3018,7 +3071,7 @@ function ProfileSettings({ ctx, activeProfile }) {
 
   return h(
     'div',
-    { className: 'mx-auto grid gap-3 pt-1', style: { maxWidth: '56rem', paddingBottom: '4rem' } },
+    { className: 'mx-auto grid max-w-3xl gap-3 pt-1 pb-20' },
     h(
       'div',
       { className: 'flex flex-wrap items-center justify-between gap-3' },
@@ -3124,7 +3177,7 @@ function ProfileSettings({ ctx, activeProfile }) {
             className: 'flex flex-wrap items-center gap-2 rounded-lg border border-(--ui-stroke-secondary) px-3 py-1.5 text-xs',
             style: { backgroundColor: 'var(--ui-bg-secondary)', color: 'var(--ui-text-primary)' }
           },
-          h('span', { 'aria-hidden': true, className: 'size-1.5 rounded-full', style: { backgroundColor: 'var(--ui-status-warning, #f59e0b)' } }),
+          h('span', { 'aria-hidden': true, className: 'size-1.5 rounded-full', style: { backgroundColor: 'var(--ui-status-warning, #b45309)' } }),
           h('span', { className: 'font-medium' }, copy.activeReserveLabel + ':'),
           h('span', { className: 'tabular-nums', style: { color: 'var(--ui-text-secondary)' } }, activeReserveParts.join(' · '))
         ),
@@ -3144,8 +3197,7 @@ function ProfileSettings({ ctx, activeProfile }) {
       ? h(
           'div',
           {
-            className: 'rounded-xl border border-(--ui-stroke-secondary) p-6',
-            style: { backgroundColor: 'color-mix(in srgb, var(--ui-bg-secondary) 40%, transparent)' }
+            className: 'rounded-xl border border-(--ui-stroke-secondary) bg-(--ui-bg-tertiary)/40 p-6'
           },
           h(EmptyState, {
             title: copy.emptyTitle,
@@ -3156,7 +3208,7 @@ function ProfileSettings({ ctx, activeProfile }) {
           'div',
           { className: 'grid gap-2.5' },
           ...accounts.map(acc => {
-            const normLabel = String(acc.label || '').normalize('NFC').trim().toLocaleLowerCase()
+            const normLabel = normalizedAccountLabel(acc.label)
             const enabled = acc.enabled ?? acc.status !== 'parked'
             const checking = refreshingTarget !== undefined && (refreshingTarget === acc.id || (refreshingTarget === null && enabled && acc.status !== 'dead'))
             return h(AccountCard, {
@@ -3331,6 +3383,7 @@ function ProfileSettings({ ctx, activeProfile }) {
       open: addModalOpen,
       browserReady: data.diagnostics?.protocol === PROTOCOL && !data.diagnostics?.restart_required,
       targetAccount: reauthTarget,
+      targetLabel: accountControlLabel(reauthTarget, duplicateLabels),
       copy,
       onClose: () => {
         setAddModalOpen(false)
@@ -3340,6 +3393,7 @@ function ProfileSettings({ ctx, activeProfile }) {
     }),
     h(RenameAccountDialog, {
       account: renameTarget,
+      accountLabel: accountControlLabel(renameTarget, duplicateLabels),
       open: Boolean(renameTarget),
       copy,
       onClose: () => setRenameTarget(null),
@@ -3349,6 +3403,7 @@ function ProfileSettings({ ctx, activeProfile }) {
     }),
     h(RedeemResetDialog, {
       account: redeemAccount,
+      accountLabel: accountControlLabel(redeemAccount, duplicateLabels),
       open: Boolean(redeemAccount),
       copy,
       onClose: () => setRedeemTarget(null),
@@ -3361,7 +3416,7 @@ function ProfileSettings({ ctx, activeProfile }) {
     }),
     pingAccount && data.diagnostics?.protocol === PROTOCOL && !data.diagnostics?.restart_required && h(PingDialog, {
       key: pingAccount.id,
-      initial: pingTarget, account: pingAccount, pool: data.ping_pool, ctx, copy, lang, onSaved: refreshPoolState, onClose: () => setPingTarget(null),
+      initial: pingTarget, account: pingAccount, accountLabel: accountControlLabel(pingAccount, duplicateLabels), pool: data.ping_pool, ctx, copy, lang, onSaved: refreshPoolState, onClose: () => setPingTarget(null),
       onReview: updated => {
         const latest = refreshPoolState(updated)
         const row = latest?.accounts?.find(a => a.id === pingAccount.id)
@@ -3373,7 +3428,7 @@ function ProfileSettings({ ctx, activeProfile }) {
       key: parkAccount?.id + ':' + parkWarning(parkAccount),
       open: Boolean(parkAccount && parkWarning(parkAccount)),
       onClose: () => setParkTarget(null),
-      title: copy.turnOffTitle(parkAccount?.label),
+      title: copy.turnOffTitle(accountControlLabel(parkAccount, duplicateLabels)),
       description: parkWarning(parkAccount),
       confirmLabel: copy.turnOff,
       onConfirm: async () => {
@@ -3388,7 +3443,7 @@ function ProfileSettings({ ctx, activeProfile }) {
     h(ConfirmDialog, {
       open: Boolean(removeTarget),
       onClose: () => setRemoveTarget(null),
-      title: copy.removeTitle(removeTarget?.label),
+      title: copy.removeTitle(accountControlLabel(removeTarget, duplicateLabels)),
       description: copy.removeDesc,
       confirmLabel: copy.removeConfirmBtn,
       destructive: true,
@@ -3403,7 +3458,7 @@ function ProfileSettings({ ctx, activeProfile }) {
 }
 
 function CodexPoolStatusbarChip({ ctx }) {
-  const i18nCtx = typeof useI18n === 'function' ? useI18n() : null
+  const i18nCtx = useSafeI18n()
   const appLocale = i18nCtx?.locale || 'en'
   const activeProfile = useValue(host.state.profile)
   const queryKey = useMemo(() => [...QUERY_ROOT, activeProfile || 'default'], [activeProfile])

@@ -76,8 +76,8 @@ async function mount(t, state = fixture(), respond = () => state, opts = {}) {
   }
   const box = ({ children }) => h('div', null, children)
   const sdk = {
-    Badge: ({ variant, children }) => h('span', { 'data-badge': variant || 'default' }, children), Button: ({ onClick, disabled, children }) => h('button', { onClick, disabled }, children),
-    ConfirmDialog: ({ open, onConfirm, confirmLabel, description }) => {
+    Badge: ({ variant, children }) => h('span', { 'data-badge': variant || 'default' }, children), Button: ({ variant: _variant, size: _size, loading: _loading, asChild: _asChild, children, ...props }) => h('button', props, children),
+    ConfirmDialog: ({ open, onClose, onConfirm, title, confirmLabel, description }) => {
       const [error, setError] = React.useState('')
       const confirm = async () => {
         try {
@@ -86,10 +86,10 @@ async function mount(t, state = fixture(), respond = () => state, opts = {}) {
           setError(err.message)
         }
       }
-      return open ? h('div', null, description, error, h('button', { onClick: confirm }, confirmLabel)) : null
+      return open ? h('div', null, title && h('h3', { 'data-dialog-title': true }, title), description, error, h('button', { onClick: onClose }, 'Cancel'), h('button', { onClick: confirm }, confirmLabel)) : null
     },
     CopyButton: ({ label, disabled }) => h('button', { type: 'button', disabled }, label), Dialog: ({ open, children }) => open ? h('div', null, children) : null,
-    DialogContent: ({ className, children }) => h('div', { 'data-dialog-content': true, className }, children), DialogDescription: box, DialogFooter: box, DialogHeader: box, DialogTitle: box,
+    DialogContent: ({ className, children }) => h('div', { 'data-dialog-content': true, className }, children), DialogDescription: box, DialogFooter: box, DialogHeader: box, DialogTitle: ({ children }) => h('h3', { 'data-dialog-title': true }, children),
     EmptyState: box, ErrorState: ({ title, description, children }) => h('div', { 'data-error-state': true }, title, description, children), Input: props => h('input', props),
     ListRow: ({ title, description, hint, action, children }) => h('div', null, title, description, hint, action, children), Loader: () => h('div', { 'data-loader': true }),
     MODEL_MENU_ROW_AREA: 'model-menu', PALETTE_AREA: 'palette', STATUSBAR_AREAS: { right: 'right' },
@@ -104,7 +104,7 @@ async function mount(t, state = fixture(), respond = () => state, opts = {}) {
     icons: {},
     isSubmitEnter: e => e.key === 'Enter' && !Boolean(e.nativeEvent?.isComposing || e.isComposing) && e.nativeEvent?.keyCode !== 229 && e.keyCode !== 229,
     pluginSettingsHref: s => s, relativeTime: () => 'now',
-    queryClient: client, useI18n: () => ({ locale: opts.appLocale ?? state?.settings?.ui_language ?? 'en' }), useQuery, useQueryClient,
+    queryClient: client, useI18n: opts.omitI18n ? undefined : () => ({ locale: opts.appLocale ?? state?.settings?.ui_language ?? 'en' }), useQuery, useQueryClient,
     useMutation, useValue: source => source.get()
   }
   const entry = fs.readFileSync(path.join(__dirname, '..', 'desktop', 'plugin.js'), 'utf8')
@@ -1300,4 +1300,98 @@ test('cold-start mount transitions cleanly from loading to accounts to error sta
   await waitForUi(() => Boolean(document.querySelector('[data-error-state]')))
   assert.match(text(), /Could not load Codex Multi-Account pool/)
   assert.match(text(), /backend offline/)
+})
+
+test('duplicate labels disambiguate per-account action aria-labels and dialog titles while keeping button text short', async t => {
+  const data = fixture()
+  data.accounts = [
+    {
+      ...data.accounts[0], id: 'dup-1', index: 1, label: 'Work', can_remove: true,
+      assigned_seat_id: 'codex-work-1', virtual_provider_id: 'codex-work-1',
+      quota: { session_used_pct: 20, weekly_used_pct: 20, banked_resets: 1 }
+    },
+    {
+      ...data.accounts[1], id: 'dup-2', index: 2, label: 'Work', can_remove: true,
+      model_cooldowns: [{ model: 'model-a', kind: 'window', until: Date.now() / 1000 + 3600 }],
+      quota: { session_used_pct: 30, weekly_used_pct: 30 }
+    },
+    {
+      ...data.accounts[1], id: 'dup-3', index: 3, label: 'Work', can_remove: true,
+      quota: { session_used_pct: 40, weekly_used_pct: 40 }
+    }
+  ]
+  data.chat_model.provider = 'codex-work-1'
+  data.summary = { ...data.summary, total: 3, enabled: 3, eligible: 3, next_slot: 1 }
+  await mount(t, data, url => url.endsWith('/ping-models') ? { models: ['small'], suggested_model: 'small' } : data)
+
+  const ariaLabels = [...document.querySelectorAll('button[aria-label], summary[aria-label]')].map(el => el.getAttribute('aria-label'))
+  assert.equal(new Set(ariaLabels).size, ariaLabels.length)
+  assert.equal(document.querySelector('button[aria-label="Move up to #1 · Work (#1)"]')?.disabled, true)
+  assert.equal(document.querySelector('button[aria-label="Move up to #1 · Work (#2)"]')?.disabled, false)
+  assert.equal(document.querySelector('button[aria-label="Move up to #2 · Work (#3)"]')?.disabled, false)
+  assert.equal(document.querySelector('button[aria-label="Move down to #2 · Work (#1)"]')?.disabled, false)
+  assert.equal(document.querySelector('button[aria-label="Move down to #3 · Work (#2)"]')?.disabled, false)
+  assert.equal(document.querySelector('button[aria-label="Move down to #3 · Work (#3)"]')?.disabled, true)
+  assert.equal(document.querySelectorAll('[data-tip="Move down to #2"]').length, 1)
+
+  const useNext = document.querySelector('button[aria-label="Use Next (#1) · Work (#2)"]')
+  assert.equal(useNext?.textContent, 'Use Next (#1)')
+  assert.equal(document.querySelector('button[aria-label="Use Next (#1) · Work (#3)"]')?.textContent, 'Use Next (#1)')
+  assert.equal(document.querySelector('button[aria-label="Redeem Reset (1) · Work (#1)"]')?.textContent, 'Redeem Reset (1)')
+  assert.equal(document.querySelector('button[aria-label="Check Quota · Work (#1)"]')?.textContent, 'Check Quota')
+  assert.equal(document.querySelector('button[aria-label="Check Quota · Work (#2)"]')?.textContent, 'Check Quota')
+  assert.equal(document.querySelector('button[aria-label="Check Quota · Work (#3)"]')?.textContent, 'Check Quota')
+  assert.equal(document.querySelector('summary[aria-label="Details · Work (#1)"]')?.textContent, 'Details')
+  assert.equal(document.querySelector('summary[aria-label="Details · Model restricted (1) · Work (#2)"]')?.textContent, 'Details · Model restricted (1)')
+  assert.equal(document.querySelector('button[aria-label="Clear restriction · model-a · Work (#2)"]')?.textContent, 'Clear restriction')
+  assert.equal(document.querySelector('button[aria-label="Rename · Work (#1)"]')?.textContent, 'Rename')
+  assert.equal(document.querySelector('button[aria-label="Rename · Work (#2)"]')?.textContent, 'Rename')
+  assert.equal(document.querySelector('button[aria-label="Remove · Work (#1)"]')?.textContent, 'Remove')
+  assert.equal(document.querySelector('button[aria-label="Remove · Work (#2)"]')?.textContent, 'Remove')
+
+  await act(async () => document.querySelector('button[aria-label="Auto-ping · Work (#1)"]').click())
+  assert.equal(document.querySelector('[data-dialog-title]')?.textContent, 'Auto-ping · Work (#1)')
+  await act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === 'Cancel').click())
+
+  await act(async () => document.querySelector('button[aria-label="Redeem Reset (1) · Work (#1)"]').click())
+  assert.equal(document.querySelector('[data-dialog-title]')?.textContent, 'Redeem Banked Reset for "Work (#1)"?')
+  await act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === 'Cancel').click())
+
+  await act(async () => document.querySelector('button[role="switch"][aria-label="Enable account Work (#1)"]').click())
+  assert.equal(document.querySelector('[data-dialog-title]')?.textContent, 'Turn off Work (#1)?')
+  await act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === 'Cancel').click())
+
+  await act(async () => document.querySelector('button[aria-label="Remove · Work (#2)"]').click())
+  assert.equal(document.querySelector('[data-dialog-title]')?.textContent, 'Remove "Work (#2)" from Codex Pool?')
+  await act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === 'Cancel').click())
+
+  await act(async () => document.querySelector('button[aria-label="Rename · Work (#2)"]').click())
+  assert.equal(document.querySelector('[data-dialog-title]')?.textContent, 'Rename Account · Work (#2)')
+  assert.equal(document.querySelector('input[placeholder="Account label"]')?.value, 'Work')
+})
+
+test('duplicate labels disambiguate Re-auth and Reset Cooldown controls and Re-auth dialog title', async t => {
+  const data = fixture()
+  data.accounts = [
+    { ...data.accounts[0], id: 'dup-dead', index: 1, label: 'Work', status: 'dead', status_detail: 'quota_401' },
+    { ...data.accounts[1], id: 'dup-exh', index: 2, label: 'Work', status: 'exhausted', cooldown_remaining_seconds: 300 }
+  ]
+  data.summary = { ...data.summary, total: 2, enabled: 2, eligible: 0, dead: 1, exhausted: 1, next_slot: null }
+  await mount(t, data)
+  assert.equal(document.querySelector('button[aria-label="Reset Cooldown · Work (#2)"]')?.textContent, 'Reset Cooldown')
+  const reauthBtn = document.querySelector('button[aria-label="Re-auth · Work (#1)"]')
+  assert.equal(reauthBtn?.textContent, 'Re-auth')
+  await act(async () => reauthBtn.click())
+  assert.equal(document.querySelector('[data-dialog-title]')?.textContent, 'Re-authenticate "Work (#1)"')
+})
+
+test('ProfileSettings and statusbar chip render safely when SDK omits useI18n', async t => {
+  const data = fixture()
+  const initialFetch = Promise.withResolvers()
+  const { text } = await mount(t, data, () => initialFetch.promise, { preseed: false, omitI18n: true })
+  assert.equal(Boolean(document.querySelector('[data-loader]')), true)
+  await act(async () => initialFetch.resolve(data))
+  await waitForUi(() => document.querySelectorAll('[role=meter]').length === 4)
+  assert.match(text(), /ChatGPT \/ Codex Credential Pool/)
+  assert.match(text(), /GPT 2\/2 · → #1/)
 })
