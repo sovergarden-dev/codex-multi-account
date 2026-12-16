@@ -43,7 +43,7 @@ import {
 
 const PLUGIN_ID = 'codex-multi-account'
 const PROTOCOL = 9
-const DESKTOP_VERSION = '1.5.1'
+const DESKTOP_VERSION = '1.6.0'
 const SETTINGS_PAGE_ID = 'accounts'
 const QUERY_ROOT = ['plugin', PLUGIN_ID, 'state']
 const REFRESH_INTERVAL_PRESETS = [1, 3, 5, 10, 15, 30, 60]
@@ -105,7 +105,8 @@ const MESSAGES = {
     paletteBalance: 'Prioritize the least-used account',
     paletteRefresh: 'Refresh all quotas',
     next: 'Next priority',
-    fallback: slot => `Next priority #${slot} · backup`,
+    fallback: slot => `Next #${slot}`,
+    quotaWindowShort: { '5h': '5h', '7d': '7d' },
     unknown: 'Quota unknown',
     uncertain: 'Quota pending verification',
     restricted: 'Model restricted',
@@ -148,11 +149,17 @@ const MESSAGES = {
     quotaReserved: detail => (detail ? `Reserved (${detail})` : 'Reserved'),
     quotaZero: detail => (detail ? `Quota 0% (${detail})` : 'Quota 0%'),
     parkedSlot: n => 'slot #' + n,
-    reauthRequired: 'Re-auth Required',
+    reauthRequired: 'Re-auth required',
     cooldown: wait => (wait ? `Cooldown (${wait})` : 'Cooldown'),
-    primarySlot: 'Primary Slot',
+    primarySlot: 'Primary',
     primarySlotTip: 'Seeded from Settings → Providers → Accounts. Can be reordered, renamed, or switched off here.',
-    poolSlot: 'Pool Slot',
+    pendingTag: 'Pending',
+    activeReserveLabel: 'Reserve',
+    reserveHeadroomAbove: n => `${n}% above floor`,
+    reserveHeadroomAt: 'At reserve floor',
+    reserveHeadroomBelow: n => `${n}% below floor`,
+    staleQuotaLabel: 'Cached quota (unverified)',
+    pingState: { active: 'Active', waiting: 'Wait', stopped: 'Paused', off: 'Off' },
     seatActiveTip: 'Selectable as an independent provider in Models, True-MoA, and Subagent Delegation.',
     seatReservedTip: 'Virtual provider is paused while remaining quota is within your reserve floor.',
     seatPausedTip: 'Virtual provider is paused automatically while quota is at 0% so True-MoA and pickers avoid 429s.',
@@ -191,7 +198,7 @@ const MESSAGES = {
     scheduleHelp: 'Slots are 5 hours apart. The Gateway skips active windows. Schedule each account in one app to avoid duplicate pings from 9Router.',
     resumePings: 'Resume auto-ping',
     pausePings: 'Pause all auto-pings',
-    moreActions: 'More actions',
+    moreActions: 'Details',
     reconnectPrimary: 'Reconnect in Settings → Providers → Accounts.',
     quota401Hint: 'Paused after HTTP 401. Automatic quota checks back off for 30 minutes; sign in again or use Check Quota to recheck early.',
     pingModel: 'Model for this account',
@@ -206,7 +213,7 @@ const MESSAGES = {
     pingToday: n => `Attempts today · ${n}`,
     ping: {
       off: 'Off', reset: 'After reset', schedule: 'Scheduled', scheduled: 'Waiting for slot', paused: 'Paused for all accounts', baseline: 'Waiting for a second reading', checking: 'Checking the new window',
-      interval: 'Waiting for the next window', quota: 'Missing fresh 5-hour or weekly quota', weekly: 'Weekly quota exhausted',
+      interval: 'Waiting for the next window', quota: 'Missing fresh 5-hour or weekly quota', weekly: 'Waiting for weekly quota',
       active: 'Window already active', parked: 'Account off', cooldown: 'Cooling down', restricted: 'Model restricted',
       login: 'Sign-in in progress', borrowed: 'Open the profile that owns this pool', reconnect: 'Reconnect this account',
       preparation_failed: 'Account check failed. Will retry automatically.',
@@ -260,7 +267,7 @@ const MESSAGES = {
     autoPromoteTitle: 'Auto-Promote Least-Used Account on New Session',
     autoPromoteDesc: 'Before a new chat session sends its first message, promotes the healthy account with the most remaining 7d/5h quota to #1 without switching mid-conversation.',
     refreshIntervalTitle: 'Quota Cache Refresh Interval',
-    refreshIntervalDesc: 'Check quota on session open, during Codex runs, after turns and in Desktop. Tightens to 1 minute near an enabled reserve floor or window reset.',
+    refreshIntervalDesc: 'Check quota on session open, during Codex runs, after turns and in Desktop. Polls every 1 minute during active Codex traffic when a reserve floor is enabled (30 seconds near the floor), and 1 minute near an enabled floor or window reset.',
     intervalLabel: mins => (mins === 5 ? '5 minutes (Default)' : `${mins} minute${mins === 1 ? '' : 's'}`),
     reserve5hTitle: 'Keep minimum 5h quota remaining',
     reserve5hDesc: 'Automatically skip an account when remaining 5h quota reaches or drops below this percentage.',
@@ -411,8 +418,9 @@ const MESSAGES = {
     paletteSwitch: 'Dùng Codex Pool cho chat mặc định',
     paletteBalance: 'Ưu tiên tài khoản ít sử dụng nhất',
     paletteRefresh: 'Làm mới tất cả hạn mức',
-    next: 'Ưu tiên tiếp theo',
-    fallback: slot => `Ưu tiên tiếp theo #${slot} · dự phòng`,
+    next: 'Kế tiếp',
+    fallback: slot => `Kế tiếp #${slot}`,
+    quotaWindowShort: { '5h': '5 giờ', '7d': 'Tuần' },
     unknown: 'Chưa rõ hạn mức',
     uncertain: 'Hạn mức chờ xác minh',
     restricted: 'Model bị giới hạn',
@@ -459,7 +467,13 @@ const MESSAGES = {
     cooldown: wait => (wait ? `Tạm nghỉ (${wait})` : 'Tạm nghỉ'),
     primarySlot: 'Khe gốc',
     primarySlotTip: 'Đồng bộ từ Cài đặt → Nhà cung cấp → Tài khoản. Có thể đổi tên, đổi thứ tự hoặc tắt ngay tại đây.',
-    poolSlot: 'Khe Pool',
+    pendingTag: 'Chờ xác minh',
+    activeReserveLabel: 'Giữ lại',
+    reserveHeadroomAbove: n => `Cách ngưỡng ${n}%`,
+    reserveHeadroomAt: 'Đúng ngưỡng giữ lại',
+    reserveHeadroomBelow: n => `Dưới ngưỡng ${n}%`,
+    staleQuotaLabel: 'Hạn mức cũ (chưa xác minh)',
+    pingState: { active: 'Bật', waiting: 'Chờ', stopped: 'Dừng', off: 'Tắt' },
     seatActiveTip: 'Có thể chọn làm nhà cung cấp độc lập trong Models, True-MoA và Subagent.',
     seatReservedTip: 'Ghế riêng tự động tạm ẩn khi tài khoản chạm ngưỡng giữ hạn mức.',
     seatPausedTip: 'Ghế riêng tự động tạm ẩn khi tài khoản cạn 0% để True-MoA và bảng chọn Model không đâm vào lỗi 429.',
@@ -498,7 +512,7 @@ const MESSAGES = {
     scheduleHelp: 'Các mốc cách nhau 5 giờ. Gateway bỏ qua cửa sổ đang hoạt động. Chỉ đặt lịch ở một ứng dụng để tránh ping trùng với 9Router.',
     resumePings: 'Tiếp tục Auto-ping',
     pausePings: 'Dừng toàn bộ Auto-ping',
-    moreActions: 'Thêm thao tác',
+    moreActions: 'Chi tiết',
     reconnectPrimary: 'Kết nối lại trong Cài đặt → Nhà cung cấp → Tài khoản.',
     quota401Hint: 'Tài khoản tạm dừng sau lỗi HTTP 401. Tự động kiểm tra hạn mức giãn cách 30 phút; hãy đăng nhập lại hoặc bấm Kiểm tra hạn mức để kiểm tra sớm.',
     pingModel: 'Model cho tài khoản này',
@@ -513,7 +527,7 @@ const MESSAGES = {
     pingToday: n => `Hôm nay · ${n} lượt`,
     ping: {
       off: 'Tắt', reset: 'Sau khi hồi', schedule: 'Theo lịch', scheduled: 'Chờ đến giờ', paused: 'Đã dừng toàn pool', baseline: 'Chờ mẫu thứ hai', checking: 'Đang kiểm tra cửa sổ mới',
-      interval: 'Chờ cửa sổ tiếp theo', quota: 'Thiếu số liệu mới của 5 giờ hoặc tuần', weekly: 'Hết hạn mức tuần',
+      interval: 'Chờ cửa sổ tiếp theo', quota: 'Thiếu số liệu mới của 5 giờ hoặc tuần', weekly: 'Chờ hạn mức tuần',
       active: 'Cửa sổ đang hoạt động', parked: 'Tài khoản đang tắt', cooldown: 'Đang chờ hồi', restricted: 'Model bị giới hạn',
       login: 'Đang đăng nhập', borrowed: 'Mở hồ sơ sở hữu pool', reconnect: 'Đăng nhập lại tài khoản',
       preparation_failed: 'Kiểm tra tài khoản thất bại. Gateway sẽ tự thử lại.',
@@ -561,7 +575,7 @@ const MESSAGES = {
     switchingBtn: 'Đang chuyển...',
     switchedChatToast: (prov, model) => `Đã chuyển khung Chat chính sang ${prov} / ${model}.`,
     strategyTitle: 'Chế độ xoay vòng tài khoản',
-    strategyDesc: 'Fill First bỏ qua tài khoản chưa khả dụng và dùng khe ưu tiên đầu tiên cho phiên mới cùng lượt kế tiếp trên Messaging Gateway; tab Desktop/TUI đang mở có thể giữ tài khoản hiện tại đến khi tạo lại hoặc Hermes xoay vòng. Bấm Cân bằng để đổi thứ tự.',
+    strategyDesc: 'Fill First bỏ qua tài khoản chưa khả dụng và dùng khe ưu tiên đầu tiên cho phiên mới và từ lượt chat kế tiếp trên Messaging Gateway; tab Desktop/TUI đang mở có thể giữ tài khoản hiện tại đến khi tạo lại hoặc Hermes xoay vòng. Bấm Cân bằng để đổi thứ tự.',
     strategyLabels: {
       fill_first: 'Fill First (Ưu tiên #1, tối ưu bộ nhớ đệm)',
       least_used: 'Least Used (Chọn tài khoản ít lượt gọi nhất)',
@@ -576,7 +590,7 @@ const MESSAGES = {
     autoPromoteTitle: 'Tự đẩy tài khoản còn nhiều hạn mức nhất lên #1 khi mở cuộc trò chuyện mới',
     autoPromoteDesc: 'Trước tin nhắn đầu tiên của phiên chat mới, tự đưa tài khoản còn dư nhiều hạn mức 7d/5h nhất lên #1 mà không ngắt quãng giữa cuộc trò chuyện đang chạy.',
     refreshIntervalTitle: 'Chu kỳ tự cập nhật hạn mức',
-    refreshIntervalDesc: 'Kiểm tra khi mở phiên, trong lúc chạy Codex, sau mỗi lượt chat và trên Desktop. Tự rút về 1 phút khi gần ngưỡng giữ lại hoặc gần giờ hồi.',
+    refreshIntervalDesc: 'Kiểm tra khi mở phiên, trong lúc chạy Codex, sau mỗi lượt chat và trên Desktop. Tự rút về 1 phút trong lúc chạy Codex khi bật ngưỡng giữ lại (30 giây khi gần ngưỡng), và 1 phút khi gần ngưỡng giữ lại hoặc gần giờ hồi.',
     intervalLabel: mins => (mins === 5 ? '5 phút (Mặc định)' : `${mins} phút`),
     reserve5hTitle: 'Giữ lại tối thiểu hạn mức 5 giờ',
     reserve5hDesc: 'Tự động bỏ qua tài khoản khi phần hạn mức 5 giờ còn lại chạm hoặc xuống dưới mức này.',
@@ -795,6 +809,57 @@ function formatExactResetWallClock(isoStr, lang) {
   }
 }
 
+const STOPPED_PING_REASONS = new Set(['paused', 'parked', 'reconnect', 'borrowed', 'endpoint'])
+const WAITING_PING_REASONS = new Set(['scheduled', 'baseline', 'interval', 'quota', 'weekly', 'active', 'cooldown', 'restricted', 'login', 'reset_pending', 'preparation_failed'])
+
+function duplicateLabelSet(accounts) {
+  const counts = new Map()
+  for (const acc of accounts) {
+    const norm = String(acc.label || '').normalize('NFC').trim().toLocaleLowerCase()
+    if (norm) counts.set(norm, (counts.get(norm) || 0) + 1)
+  }
+  return new Set([...counts.entries()].filter(([, n]) => n >= 2).map(([key]) => key))
+}
+
+function localizedQuotaErrorText(lastError, copy) {
+  if (!lastError) return ''
+  return Object.hasOwn(copy.quotaErrors, lastError) ? copy.quotaErrors[lastError] : lastError
+}
+
+function pingStateMeta(account, enabled, ping, copy) {
+  const pingOn = Boolean(ping && ping.mode !== 'off')
+  const reason = ping?.reason || ''
+  const running = pingOn && enabled && account.status !== 'dead' && !STOPPED_PING_REASONS.has(reason)
+  const state = !pingOn ? 'off' : !running ? 'stopped' : WAITING_PING_REASONS.has(reason) ? 'waiting' : 'active'
+  const title = [
+    'Auto-ping · ' + account.label,
+    copy.ping[ping?.mode || 'off'],
+    reason && copy.ping[reason],
+    ping?.model
+  ].filter(Boolean).join(' · ')
+  return { pingOn, running, state, word: copy.pingState[state], title }
+}
+
+function resolveQuotaTone(remaining, reserveFloorPct, uncertain) {
+  const hasReserve = typeof reserveFloorPct === 'number' && reserveFloorPct >= 1 && reserveFloorPct <= 99
+  if (uncertain) return { tone: 'uncertain', fillColor: 'var(--ui-text-tertiary)', textColor: 'var(--ui-text-secondary)' }
+  if (remaining <= 0 || (!hasReserve && remaining <= LOW_QUOTA_WARN_PCT)) {
+    return { tone: 'danger', fillColor: 'var(--dt-destructive)', textColor: 'var(--dt-destructive)' }
+  }
+  if (hasReserve && remaining <= reserveFloorPct + LOW_QUOTA_WARN_PCT) {
+    return { tone: 'warn', fillColor: 'var(--ui-status-warning)', textColor: 'var(--ui-status-warning)' }
+  }
+  return { tone: 'ok', fillColor: 'var(--ui-green)', textColor: 'var(--ui-text-primary)' }
+}
+
+function reserveHeadroomText(remaining, reserveFloorPct, copy) {
+  if (typeof reserveFloorPct !== 'number' || reserveFloorPct < 1 || reserveFloorPct > 99 || remaining === null) return ''
+  const diff = remaining - reserveFloorPct
+  if (diff > 0) return copy.reserveHeadroomAbove(displayPercent(diff))
+  if (diff === 0) return copy.reserveHeadroomAt
+  return copy.reserveHeadroomBelow(displayPercent(Math.abs(diff)))
+}
+
 function statusMeta(account, nextSlot, copy, lang) {
   const seconds = account.cooldown_remaining_seconds
   const wait = seconds > 0 ? relativeQuotaTime(Date.now() + seconds * 1000, lang) : ''
@@ -808,7 +873,7 @@ function statusMeta(account, nextSlot, copy, lang) {
   if (account.status === 'quota_reserved') {
     const win = { '5h': copy.sessionShort, '7d': copy.weeklyShort }[account.status_detail] || ''
     const floor = typeof account.quota?.reserved_floor_pct === 'number' ? `<=${account.quota.reserved_floor_pct}%` : ''
-    const detail = [win, floor, wait].filter(Boolean).join(' · ')
+    const detail = [win, floor].filter(Boolean).join(' · ')
     return {
       tone: 'warn',
       badge: 'warn',
@@ -816,12 +881,11 @@ function statusMeta(account, nextSlot, copy, lang) {
     }
   }
   if (account.status === 'quota_exhausted') {
-    const win = { '5h': copy.sessionShort, '7d': copy.weeklyShort }[account.status_detail] || ''
-    const detail = [win, wait].filter(Boolean).join(' · ')
+    const win = copy.quotaWindowShort?.[account.status_detail] || ''
     return {
       tone: 'warn',
       badge: 'warn',
-      text: copy.quotaZero(detail)
+      text: copy.quotaZero(win)
     }
   }
   if (account.status === 'parked') {
@@ -837,35 +901,62 @@ function statusMeta(account, nextSlot, copy, lang) {
   }
 }
 
-function QuotaBar({ label, shortLabel, applicable, usedPct, resetIso, fetchedAt, blockedByWeekly, reserveFloorPct, copy, lang }) {
+function QuotaBar({ label, shortLabel, applicable, usedPct, resetIso, fetchedAt, blockedByWeekly, reserveFloorPct, uncertain = false, copy, lang }) {
   const used = clampPct(usedPct)
   const remaining = used === null ? null : 100 - used
   const exact = formatExactResetWallClock(resetIso, lang)
   const reset = relativeQuotaTime(resetIso, lang)
-  const warnPct = Math.max(LOW_QUOTA_WARN_PCT, Number(reserveFloorPct) || 0)
+  const hasReserveFloor = typeof reserveFloorPct === 'number' && reserveFloorPct >= 1 && reserveFloorPct <= 99
+  const headroom = reserveHeadroomText(remaining, reserveFloorPct, copy)
   const title = [
-    label, used !== null && copy.usedLabel(displayPercent(used)), reserveFloorPct && copy.reserveFloorHint(reserveFloorPct), exact && copy.exactResetTip(exact)
+    label,
+    used !== null && copy.usedLabel(displayPercent(used)),
+    hasReserveFloor && copy.reserveFloorHint(reserveFloorPct),
+    headroom,
+    exact && copy.exactResetTip(exact)
   ].filter(Boolean).join(' · ')
   let summary = fetchedAt ? copy.notReported : copy.notFetchedYet
   if (remaining !== null) summary = copy.quotaLeft(displayPercent(remaining))
   else if (applicable === false) summary = copy.notApplicable
   else if (blockedByWeekly) summary = copy.pausedUntilWeekly
 
+  const toneInfo = remaining !== null ? resolveQuotaTone(remaining, reserveFloorPct, uncertain) : null
+
   return h('div', { className: 'grid min-w-0 gap-1' },
     h('div', { className: 'flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs' },
       h('span', { className: 'inline-flex items-center gap-1.5 whitespace-nowrap' },
-        h('span', { className: 'font-medium' }, shortLabel),
-        h('strong', { className: cn('tabular-nums', remaining !== null && remaining <= warnPct && 'text-destructive') }, summary)
+        h('span', { className: 'font-medium', style: { color: 'var(--ui-text-secondary)' } }, shortLabel),
+        h('strong', {
+          className: 'tabular-nums',
+          style: { color: toneInfo ? toneInfo.textColor : 'var(--ui-text-secondary)' }
+        }, summary),
+        uncertain && remaining !== null && h(Badge, { variant: 'muted', size: 'xs' }, copy.pendingTag)
       ),
-      reset && h(Tip, { label: title }, h('span', { className: 'text-muted-foreground tabular-nums' }, copy.resetIn(reset)))
+      reset && h(Tip, { label: title }, h('span', { className: 'tabular-nums', style: { color: 'var(--ui-text-secondary)' } }, copy.resetIn(reset)))
     ),
     remaining !== null && h('div', {
       role: 'meter', 'aria-label': label, 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': remaining,
-      'aria-valuetext': summary, title, className: 'h-1.5 w-full overflow-hidden rounded-full bg-muted'
-    }, h('div', {
-      className: cn('h-full rounded-full transition-all duration-300', remaining <= warnPct ? 'bg-destructive' : 'bg-(--ui-success)'),
-      style: { width: remaining + '%' }
-    }))
+      'aria-valuetext': summary, 'data-quota-tone': toneInfo.tone, title,
+      className: 'relative w-full overflow-hidden rounded-full',
+      style: { height: '7px', backgroundColor: 'var(--ui-stroke-secondary)' }
+    },
+      h('div', {
+        className: 'h-full rounded-full transition-all duration-300',
+        style: { width: remaining + '%', backgroundColor: toneInfo.fillColor }
+      }),
+      hasReserveFloor && h('span', {
+        'data-reserve-marker': reserveFloorPct,
+        'aria-hidden': true,
+        className: 'pointer-events-none absolute top-0 bottom-0',
+        style: {
+          left: Math.max(1, Math.min(99, reserveFloorPct)) + '%',
+          width: '2px',
+          transform: 'translateX(-50%)',
+          backgroundColor: 'var(--ui-text-primary)',
+          boxShadow: '0 0 0 1px var(--ui-bg-secondary)'
+        }
+      })
+    )
   )
 }
 
@@ -929,7 +1020,7 @@ function ChatModelBanner({ chatModel, accounts, busy, copy, onActivate }) {
     'div',
     {
       className: cn(
-        'flex flex-wrap items-center justify-between gap-3 rounded-xl border border-(--ui-stroke-secondary) px-4 py-3 text-xs',
+        'flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-(--ui-stroke-secondary) px-3 py-2 text-xs',
         isHealthyCodex ? 'bg-(--ui-bg-secondary)/40' : 'bg-(--ui-bg-secondary)'
       )
     },
@@ -2074,12 +2165,26 @@ function PingDetails({ ping, copy, lang }) {
   )
 }
 
+function AccountStaleQuota({ quota, copy }) {
+  const s = clampPct(quota?.session_used_pct)
+  const w = clampPct(quota?.weekly_used_pct)
+  if (s === null && w === null) return null
+  const parts = [
+    s !== null && `${copy.sessionShort} ${copy.quotaLeft(displayPercent(100 - s))}`,
+    w !== null && `${copy.weeklyShort} ${copy.quotaLeft(displayPercent(100 - w))}`
+  ].filter(Boolean)
+  return h('span', { className: 'tabular-nums' }, `${copy.staleQuotaLabel}: ${parts.join(' · ')}`)
+}
+
 function AccountCard({
   account,
   totalAccounts,
   nextSlot,
   resetPending,
   busy,
+  checking = false,
+  exposeProviders = true,
+  hasDuplicateLabel = false,
   reserve5hPct = null,
   reserve7dPct = null,
   copy,
@@ -2095,12 +2200,15 @@ function AccountCard({
   onRemoveClick,
   onRefreshOne
 }) {
+  const [detailsOpen, setDetailsOpen] = useState(false)
   const meta = statusMeta(account, nextSlot, copy, lang)
   const enabled = account.enabled ?? account.status !== 'parked'
+  const isParked = account.status === 'parked'
+  const isDead = account.status === 'dead'
+  const isNextPriority = account.status === 'ok' && !account.model_blocked && account.index === nextSlot
   const ping = account.auto_ping
-  const pingOn = Boolean(ping && ping.mode !== 'off')
+  const pingMeta = pingStateMeta(account, enabled, ping, copy)
   const pingLabel = 'Auto-ping · ' + account.label
-  const pingActive = pingOn && enabled && ping.reason !== 'paused'
   const q = account.quota || {}
   const bankedResets = typeof q.banked_resets === 'number' ? q.banked_resets : 0
   const details = Array.isArray(q.details) ? q.details : []
@@ -2112,95 +2220,226 @@ function AccountCard({
           lang
         )
       : ''
+  const localizedQError = localizedQuotaErrorText(q.last_error, copy)
+  const deadCalloutText = isDead
+    ? (account.is_primary_singleton
+        ? [copy.reconnectPrimary, account.status_detail === 'quota_401' ? copy.quota401Hint : localizedQError].filter(Boolean).join(' ')
+        : account.status_detail === 'quota_401'
+          ? copy.quota401Hint
+          : localizedQError || account.last_error_message || copy.reauthRequired)
+    : ''
+  const showQuotaErrorNote = Boolean(localizedQError && !(isDead && (account.status_detail === 'quota_401' || deadCalloutText.includes(localizedQError))))
+  const showPoolErrorNote = Boolean(account.last_error_message && !(isDead && deadCalloutText === account.last_error_message))
   const UpIcon = icons.ArrowUp || icons.ChevronUp
   const DownIcon = icons.ArrowDown || icons.ChevronDown
+  const switchGreen = enabled && !isDead
 
   const statusBadgeNode = h(Badge, { variant: meta.badge }, meta.text)
+  const pingButtonStyle = pingMeta.state === 'active'
+    ? {
+        backgroundColor: 'color-mix(in srgb, var(--ui-green) 12%, var(--ui-bg-elevated))',
+        borderColor: 'color-mix(in srgb, var(--ui-green) 45%, var(--ui-stroke-primary))',
+        color: 'var(--ui-text-primary)'
+      }
+    : pingMeta.state === 'waiting'
+      ? {
+          backgroundColor: 'var(--ui-bg-elevated)',
+          borderColor: 'var(--ui-stroke-primary)',
+          color: 'var(--ui-text-secondary)'
+        }
+      : {
+          backgroundColor: 'transparent',
+          borderColor: 'var(--ui-stroke-secondary)',
+          color: pingMeta.state === 'stopped' ? 'var(--ui-text-secondary)' : 'var(--ui-text-tertiary)'
+        }
 
   return h(
     'div',
     {
-      className: cn(
-        'grid min-w-0 gap-2 rounded-xl border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary)/60 p-3 transition-colors',
-        account.status === 'parked' && 'opacity-70'
-      )
+      className: 'grid min-w-0 gap-2 rounded-xl border border-(--ui-stroke-secondary) px-3 py-2.5 transition-colors',
+      style: isNextPriority
+        ? {
+            borderLeft: '3px solid var(--ui-green)',
+            backgroundColor: 'color-mix(in srgb, var(--ui-green) 6%, var(--ui-bg-secondary))'
+          }
+        : {
+            backgroundColor: isParked
+              ? 'color-mix(in srgb, var(--ui-bg-secondary) 45%, transparent)'
+              : 'color-mix(in srgb, var(--ui-bg-secondary) 70%, transparent)'
+          }
     },
     h(
       'div',
-      { className: 'grid min-w-0 gap-1.5' },
+      { className: 'flex min-w-0 items-center justify-between gap-2' },
       h(
         'div',
-        { className: 'min-w-0 grid max-w-full gap-1 break-all' },
+        { className: 'min-w-0 flex flex-1 flex-wrap items-center gap-2' },
         h(
-          'div',
-          { className: 'flex min-w-0 items-start justify-between gap-2' },
-          h(
-            'div',
-            { className: 'min-w-0 flex flex-wrap items-center gap-2' },
-            h(StatusDot, { tone: meta.tone }),
-            h('span', { className: 'text-xs font-mono text-muted-foreground tabular-nums' }, `#${account.index}`),
-            h('span', { title: account.label, className: 'min-w-0 max-w-full truncate text-sm font-semibold text-foreground' }, account.label),
-            exactExhaustedWall ? h(Tip, { label: copy.exactResetTip(exactExhaustedWall) }, statusBadgeNode) : statusBadgeNode,
-            account.plan && h(Badge, { variant: 'default' }, account.plan),
-            account.is_primary_singleton
-              ? h(
-                  Tip,
-                  { label: copy.primarySlotTip },
-                  h(Badge, { variant: 'outline' }, copy.primarySlot)
-                )
-              : h(Badge, { variant: 'muted' }, copy.poolSlot),
-            account.virtual_provider_id
-              ? h(
-                  Tip,
-                  { label: copy.seatActiveTip },
-                  h(Badge, { variant: 'outline', className: 'font-mono' }, account.virtual_provider_id)
-                )
-              : account.assigned_seat_id &&
-                (account.status === 'quota_exhausted' || account.status === 'quota_reserved') &&
-                h(
-                  Tip,
-                  { label: account.status === 'quota_reserved' ? copy.seatReservedTip : copy.seatPausedTip },
-                  h(Badge, { variant: 'muted', className: 'font-mono line-through opacity-70' }, account.assigned_seat_id)
-                )
-          ),
-          h(
-            'div',
-            { className: 'flex shrink-0 items-center gap-2' },
-            h('button', {
-              type: 'button', disabled: busy || !compatible || (!pingOn && (!enabled || account.status === 'dead')),
-              className: cn('inline-flex size-8 shrink-0 items-center justify-center rounded-md border transition-colors disabled:opacity-50',
-                pingActive ? 'bg-amber-400 text-black' : 'border-(--ui-stroke-secondary) text-(--ui-text-secondary)'),
-              'aria-label': pingLabel, 'aria-pressed': pingActive, title: pingLabel + ' · ' + copy.ping[ping?.mode || 'off'],
-              onClick: onPing
-            }, icons.Zap ? h(icons.Zap, { className: 'size-4' }) : '⚡'),
-            h('button', {
-              type: 'button', role: 'switch', 'aria-label': copy.enableAccount(account.label), 'aria-checked': enabled,
-              disabled: busy || !compatible || account.status === 'dead', title: copy.enableAccount(account.label),
-              className: cn('inline-flex h-7 w-12 shrink-0 items-center rounded-full border p-1 transition-colors disabled:opacity-50',
-                enabled ? 'justify-end bg-(--ui-success)' : 'justify-start bg-muted'),
-              onClick: () => onToggle(account)
-            }, h('span', { className: cn('size-4 rounded-full shadow-sm', enabled ? 'bg-white' : 'bg-(--ui-text-secondary)') }))
-          )
+          'span',
+          {
+            'data-account-rank': account.index,
+            className: 'inline-flex shrink-0 items-center justify-center rounded-md font-mono font-bold tabular-nums',
+            style: {
+              minWidth: '2.35rem',
+              height: '1.75rem',
+              paddingInline: '0.45rem',
+              fontSize: '0.9375rem',
+              lineHeight: 1,
+              fontWeight: 700,
+              color: 'var(--ui-text-primary)',
+              backgroundColor: isNextPriority
+                ? 'color-mix(in srgb, var(--ui-green) 18%, var(--ui-bg-elevated))'
+                : 'var(--ui-bg-elevated)',
+              border: isNextPriority ? '1px solid var(--ui-green)' : '1px solid var(--ui-stroke-primary)'
+            }
+          },
+          `#${account.index}`
         ),
         h(
-          'div',
-          { className: 'flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground' },
-          account.email && h('span', null, account.email),
-          h('span', { className: 'font-mono text-xs' }, `id:${account.id}`),
-          h('span', { className: 'tabular-nums' }, copy.turnsServed(account.request_count || 0)),
-          exactExhaustedWall && h('span', null, copy.resetTime(exactExhaustedWall)),
-          q.uncertain && account.status !== 'parked' && h(Badge, { variant: 'warn' }, q.fetched_at ? copy.uncertain : copy.unknown),
-          bankedResets > 0 &&
-            h('span', { className: 'font-medium text-foreground/85 tabular-nums' }, copy.resetsBanked(bankedResets)),
-          q.fetched_at &&
-            h('span', null, copy.quotaChecked(relativeQuotaTime(q.fetched_at * 1000, lang)))
-        )
+          'span',
+          {
+            title: account.label,
+            className: 'min-w-0 max-w-full truncate text-sm font-semibold',
+            style: { color: isParked ? 'var(--ui-text-secondary)' : 'var(--ui-text-primary)' }
+          },
+          account.label
+        ),
+        account.plan &&
+          h('span', { className: 'shrink-0 text-xs font-medium', style: { color: 'var(--ui-text-secondary)' } }, account.plan),
+        hasDuplicateLabel &&
+          account.email &&
+          h(
+            'span',
+            { title: account.email, className: 'min-w-0 max-w-full truncate text-xs', style: { color: 'var(--ui-text-secondary)' } },
+            account.email
+          ),
+        exactExhaustedWall ? h(Tip, { label: copy.exactResetTip(exactExhaustedWall) }, statusBadgeNode) : statusBadgeNode,
+        account.is_primary_singleton &&
+          h(
+            Tip,
+            { label: copy.primarySlotTip },
+            h(Badge, { variant: 'outline' }, copy.primarySlot)
+          ),
+        exposeProviders &&
+          (account.virtual_provider_id
+            ? h(
+                Tip,
+                { label: copy.seatActiveTip },
+                h(Badge, { variant: 'outline', className: 'font-mono' }, account.virtual_provider_id)
+              )
+            : account.assigned_seat_id &&
+              (account.status === 'quota_exhausted' || account.status === 'quota_reserved') &&
+              h(
+                Tip,
+                { label: account.status === 'quota_reserved' ? copy.seatReservedTip : copy.seatPausedTip },
+                h(Badge, { variant: 'muted', className: 'font-mono line-through opacity-70' }, account.assigned_seat_id)
+              ))
       ),
       h(
         'div',
-        { className: 'min-w-0 flex max-w-full flex-wrap items-center gap-2' },
+        { className: 'flex shrink-0 items-center gap-2' },
+        h(
+          'button',
+          {
+            type: 'button',
+            disabled: busy || !compatible || (!pingMeta.pingOn && (!enabled || isDead)),
+            className: 'inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition-colors disabled:opacity-50',
+            style: pingButtonStyle,
+            'aria-label': pingLabel,
+            'aria-haspopup': 'dialog',
+            'data-ping-state': pingMeta.state,
+            title: pingMeta.title,
+            onClick: onPing
+          },
+          icons.Zap ? h(icons.Zap, { className: 'size-3.5' }) : '⚡',
+          pingMeta.running &&
+            h('span', {
+              'aria-hidden': true,
+              className: 'size-1.5 rounded-full',
+              style: { backgroundColor: pingMeta.state === 'active' ? 'var(--ui-green)' : 'var(--ui-status-warning)' }
+            }),
+          h('span', null, pingMeta.word)
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            role: 'switch',
+            'aria-label': copy.enableAccount(account.label),
+            'aria-checked': enabled,
+            disabled: busy || !compatible || isDead,
+            title: copy.enableAccount(account.label),
+            className: cn(
+              'inline-flex h-7 w-12 shrink-0 items-center rounded-full border p-1 transition-colors disabled:opacity-50',
+              enabled ? 'justify-end' : 'justify-start'
+            ),
+            style: {
+              backgroundColor: switchGreen ? 'var(--ui-green)' : 'var(--ui-bg-elevated)',
+              borderColor: switchGreen ? 'var(--ui-green)' : 'var(--ui-stroke-primary)'
+            },
+            onClick: () => onToggle(account)
+          },
+          h('span', {
+            className: 'size-4 rounded-full',
+            style: { backgroundColor: switchGreen ? 'var(--ui-bg-chrome)' : 'var(--ui-text-secondary)' }
+          })
+        )
+      )
+    ),
+    isDead
+      ? h(
+          'div',
+          {
+            role: 'status',
+            className: 'flex items-start gap-2 rounded-lg border px-3 py-2 text-xs leading-relaxed',
+            style: {
+              borderColor: 'color-mix(in srgb, var(--dt-destructive) 35%, transparent)',
+              backgroundColor: 'color-mix(in srgb, var(--dt-destructive) 10%, transparent)',
+              color: 'var(--ui-text-primary)'
+            }
+          },
+          icons.AlertCircle && h(icons.AlertCircle, { className: 'mt-0.5 size-3.5 shrink-0', style: { color: 'var(--dt-destructive)' } }),
+          h('span', null, deadCalloutText)
+        )
+      : !isParked &&
+        h(
+          'div',
+          { className: 'grid min-w-0 gap-3 sm:grid-cols-2' },
+          h(QuotaBar, {
+            label: copy.sessionWindowLabel,
+            shortLabel: copy.sessionShort,
+            applicable: q.session_applicable,
+            usedPct: q.session_used_pct,
+            resetIso: q.session_reset_at,
+            fetchedAt: q.fetched_at,
+            blockedByWeekly: weeklyExhausted,
+            reserveFloorPct: reserve5hPct,
+            uncertain: Boolean(q.uncertain),
+            copy,
+            lang
+          }),
+          h(QuotaBar, {
+            label: copy.weeklyWindowLabel,
+            shortLabel: copy.weeklyShort,
+            applicable: q.weekly_applicable,
+            usedPct: q.weekly_used_pct,
+            resetIso: q.weekly_reset_at,
+            fetchedAt: q.fetched_at,
+            blockedByWeekly: false,
+            reserveFloorPct: reserve7dPct,
+            uncertain: Boolean(q.uncertain),
+            copy,
+            lang
+          })
+        ),
+    h(
+      'div',
+      { className: 'flex flex-wrap items-center justify-between gap-2 pt-0.5' },
+      h(
+        'div',
+        { className: 'flex min-w-0 flex-1 flex-wrap items-center gap-1.5' },
         totalAccounts >= 2 &&
-          account.status !== 'dead' &&
+          !isDead &&
           h(
             Fragment,
             null,
@@ -2238,124 +2477,130 @@ function AccountCard({
             )
           ),
         account.index > 1 &&
-          account.status !== 'dead' &&
-          account.status !== 'parked' &&
+          !isDead &&
+          !isParked &&
           h(
             Button,
             { size: 'sm', variant: 'secondary', disabled: busy, onClick: () => onMovePriority(account.id, 0, 'promote') },
             copy.useNextBtn
           ),
         bankedResets > 0 &&
-          account.status !== 'dead' &&
+          !isDead &&
           h(
             Button,
             {
               size: 'sm',
               variant: account.status === 'quota_exhausted' ? 'default' : 'outline',
-              disabled: busy || resetPending || account.status === 'parked',
+              disabled: busy || resetPending || isParked,
               onClick: () => onRedeemClick(account.id)
             },
             copy.redeemBtn(bankedResets)
           ),
         !account.is_primary_singleton &&
-          account.status === 'dead' &&
+          isDead &&
           h(
             Button,
             { size: 'sm', variant: 'default', disabled: busy, onClick: () => onReauth(account) },
             copy.reauthBtn
-          ),
-        h(
-          Button,
-          { size: 'sm', variant: 'ghost', disabled: busy || !enabled || (account.status === 'dead' && account.status_detail !== 'quota_401'), onClick: () => onRefreshOne(account.id) },
-          copy.checkQuotaBtn
-        ),
-        account.is_primary_singleton && account.status === 'dead' &&
-          h('span', { className: 'text-xs' }, copy.reconnectPrimary)
-      ),
-      account.status === 'dead' && account.status_detail === 'quota_401' &&
-        h('div', { role: 'status', className: 'text-xs text-destructive' }, copy.quota401Hint)
-    ),
-    h(
-      'div',
-      { className: 'grid min-w-0 gap-3 sm:grid-cols-2' },
-      h(QuotaBar, {
-        label: copy.sessionWindowLabel,
-        shortLabel: copy.sessionShort,
-        applicable: q.session_applicable,
-        usedPct: q.session_used_pct,
-        resetIso: q.session_reset_at,
-        fetchedAt: q.fetched_at,
-        blockedByWeekly: weeklyExhausted,
-        reserveFloorPct: reserve5hPct,
-        copy,
-        lang
-      }),
-      h(QuotaBar, {
-        label: copy.weeklyWindowLabel,
-        shortLabel: copy.weeklyShort,
-        applicable: q.weekly_applicable,
-        usedPct: q.weekly_used_pct,
-        resetIso: q.weekly_reset_at,
-        fetchedAt: q.fetched_at,
-        blockedByWeekly: false,
-        reserveFloorPct: reserve7dPct,
-        copy,
-        lang
-      })
-    ),
-    h(PingDetails, { ping, copy, lang }),
-    h('details', { 'data-account-actions': true, className: 'min-w-0 text-xs' },
-      h('summary', { className: 'cursor-pointer py-1 text-muted-foreground' },
-        copy.moreActions, account.model_cooldowns?.length ? ' · ' + copy.restricted + ' (' + account.model_cooldowns.length + ')' : ''
-      ),
-      h('div', { className: 'flex flex-wrap items-center gap-2 pt-1' },
-        ...(account.model_cooldowns || []).map(limit =>
-          h('div', { key: limit.model, className: 'flex flex-wrap items-center gap-2 text-xs' },
-            h(Badge, { variant: 'warn' }, limit.model),
-            h('span', null, limit.kind === 'entitlement' ? copy.entitlement : copy.resetTime(formatExactResetWallClock(limit.until * 1000, lang))),
-            account.status !== 'parked' && account.status !== 'dead' &&
-              h(Button, { variant: 'ghost', size: 'sm', disabled: busy, title: copy.clearModel, onClick: () => onReset(account.id, limit.model) }, copy.clearLimit)
           )
-        ),
-        account.status === 'exhausted' &&
-          h(
-            Button,
-            { size: 'sm', variant: 'outline', disabled: busy, onClick: () => onReset(account.id) },
-            copy.resetCooldownBtn
-          ),
-        h(
-          Button,
-          { size: 'sm', variant: 'ghost', disabled: busy, onClick: () => onRenameClick(account) },
-          copy.renameBtn
-        ),
-        account.can_remove &&
-          h(
-            Button,
-            {
-              size: 'sm',
-              variant: 'ghost',
-              className: 'text-destructive hover:text-destructive',
-              disabled: busy,
-              onClick: () => onRemoveClick(account)
-            },
-            copy.removeBtn
-          )
-      )
-    ),
-    (details.length > 0 || account.last_error_message || q.last_error) &&
+      ),
       h(
-        'div',
-        { className: 'flex flex-wrap items-center gap-x-4 gap-y-1 pt-0.5 text-xs text-muted-foreground' },
-        ...details.map((line, idx) => h('span', { key: `d-${idx}` }, line)),
-        account.last_error_message &&
+        Button,
+        {
+          size: 'sm',
+          variant: 'ghost',
+          disabled: busy || !enabled || (isDead && account.status_detail !== 'quota_401'),
+          onClick: () => onRefreshOne(account.id)
+        },
+        checking ? copy.checkingBtn : copy.checkQuotaBtn
+      ),
+      h(
+        'details',
+        {
+          'data-account-actions': true,
+          className: cn('min-w-0 text-xs', detailsOpen && 'w-full'),
+          onToggle: e => setDetailsOpen(e.currentTarget.open)
+        },
+        h(
+          'summary',
+          { className: 'cursor-pointer whitespace-nowrap py-1 text-muted-foreground' },
+          copy.moreActions,
+          account.model_cooldowns?.length ? ' · ' + copy.restricted + ' (' + account.model_cooldowns.length + ')' : ''
+        ),
+        h(
+          'div',
+          {
+            className: 'mt-2 grid gap-2 rounded-lg border border-(--ui-stroke-secondary) px-3 py-2 text-xs',
+            style: { backgroundColor: 'var(--ui-bg-primary)' }
+          },
           h(
-            'span',
-            { className: 'inline-flex items-center gap-1.5 text-foreground/85' },
-            h(StatusDot, { tone: 'warn' }),
-            copy.lastPoolNote(account.last_error_message)
+            'div',
+            { className: 'flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground' },
+            account.email && h('span', null, account.email),
+            h('span', { className: 'font-mono text-xs' }, `id:${account.id}`),
+            h('span', { className: 'tabular-nums' }, copy.turnsServed(account.request_count || 0)),
+            q.fetched_at && h('span', null, copy.quotaChecked(relativeQuotaTime(q.fetched_at * 1000, lang))),
+            exactExhaustedWall && h('span', null, copy.resetTime(exactExhaustedWall)),
+            bankedResets > 0 && h('span', { className: 'font-medium text-foreground/85 tabular-nums' }, copy.resetsBanked(bankedResets)),
+            (isDead || isParked) && h(AccountStaleQuota, { quota: q, copy })
           ),
-        q.last_error && h('span', { className: account.status === 'dead' ? 'text-destructive' : 'text-muted-foreground/80' }, copy.quotaNote(Object.hasOwn(copy.quotaErrors, q.last_error) ? copy.quotaErrors[q.last_error] : q.last_error))
+          h(PingDetails, { ping, copy, lang }),
+          (details.length > 0 || showPoolErrorNote || showQuotaErrorNote) &&
+            h(
+              'div',
+              { className: 'flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground' },
+              ...details.map((line, idx) => h('span', { key: `d-${idx}` }, line)),
+              showPoolErrorNote &&
+                h(
+                  'span',
+                  { className: 'inline-flex items-center gap-1.5 text-foreground/85' },
+                  h(StatusDot, { tone: 'warn' }),
+                  copy.lastPoolNote(account.last_error_message)
+                ),
+              showQuotaErrorNote &&
+                h('span', { style: { color: isDead ? 'var(--dt-destructive)' : 'var(--ui-text-secondary)' } }, copy.quotaNote(localizedQError))
+            ),
+          h(
+            'div',
+            { className: 'flex flex-wrap items-center gap-2 pt-0.5' },
+            ...(account.model_cooldowns || []).map(limit =>
+              h(
+                'div',
+                { key: limit.model, className: 'flex flex-wrap items-center gap-2 text-xs' },
+                h(Badge, { variant: 'warn' }, limit.model),
+                h('span', null, limit.kind === 'entitlement' ? copy.entitlement : copy.resetTime(formatExactResetWallClock(limit.until * 1000, lang))),
+                !isParked &&
+                  !isDead &&
+                  h(Button, { variant: 'ghost', size: 'sm', disabled: busy, title: copy.clearModel, onClick: () => onReset(account.id, limit.model) }, copy.clearLimit)
+              )
+            ),
+            account.status === 'exhausted' &&
+              h(
+                Button,
+                { size: 'sm', variant: 'outline', disabled: busy, onClick: () => onReset(account.id) },
+                copy.resetCooldownBtn
+              ),
+            h(
+              Button,
+              { size: 'sm', variant: 'ghost', disabled: busy, onClick: () => onRenameClick(account) },
+              copy.renameBtn
+            ),
+            account.can_remove &&
+              h(
+                Button,
+                {
+                  size: 'sm',
+                  variant: 'ghost',
+                  className: 'text-destructive hover:text-destructive',
+                  disabled: busy,
+                  onClick: () => onRemoveClick(account)
+                },
+                copy.removeBtn
+              )
+          )
+        )
       )
+    )
   )
 }
 
@@ -2606,9 +2851,13 @@ function ReserveSettingRow({ title, description, hint, enabled, pct, disabled, c
           disabled,
           title,
           className: cn('inline-flex h-7 w-12 shrink-0 items-center rounded-full border p-1 transition-colors disabled:opacity-50',
-            enabled ? 'justify-end bg-(--ui-success)' : 'justify-start bg-muted'),
+            enabled ? 'justify-end' : 'justify-start'),
+          style: {
+            backgroundColor: enabled ? 'var(--ui-green)' : 'var(--ui-bg-elevated)',
+            borderColor: enabled ? 'var(--ui-green)' : 'var(--ui-stroke-primary)'
+          },
           onClick: toggle
-        }, h('span', { className: cn('size-4 rounded-full shadow-sm', enabled ? 'bg-white' : 'bg-(--ui-text-secondary)') }))
+        }, h('span', { className: 'size-4 rounded-full', style: { backgroundColor: enabled ? 'var(--ui-bg-chrome)' : 'var(--ui-text-secondary)' } }))
       ),
       error && h('span', { role: 'alert', className: 'text-xs text-destructive' }, error)
     )
@@ -2742,10 +2991,21 @@ function ProfileSettings({ ctx, activeProfile }) {
     ? REFRESH_INTERVAL_PRESETS
     : [...REFRESH_INTERVAL_PRESETS, currentRefreshMin].sort((a, b) => a - b)
   const nextToggleLang = lang === 'vi' ? 'en' : 'vi'
+  const duplicateLabels = useMemo(() => duplicateLabelSet(accounts), [accounts])
+  const activeReserveParts = [
+    reserve5hPct && `${copy.sessionShort} ${reserve5hPct}%`,
+    reserve7dPct && `${copy.weeklyShort} ${reserve7dPct}%`
+  ].filter(Boolean)
+  const refreshingTarget = poolAction.isPending && poolAction.variables?.path === '/refresh-quota'
+    ? poolAction.variables?.body?.entry_id ?? null
+    : undefined
+  const poolOrderSummary = strategy === 'fill_first'
+    ? ['Pool', summary.model, 'Fill First' + (summary.next_slot ? ' -> #' + summary.next_slot : '')].filter(Boolean).join(' · ')
+    : [summary.model && copy.selection(summary.model), copy.strategyLabels[strategy]].filter(Boolean).join(' · ')
 
   return h(
     'div',
-    { className: 'mx-auto grid max-w-4xl gap-5 pb-16 pt-2' },
+    { className: 'mx-auto grid max-w-4xl gap-3 pb-16 pt-1' },
     h(
       'div',
       { className: 'flex flex-wrap items-center justify-between gap-3' },
@@ -2842,10 +3102,24 @@ function ProfileSettings({ ctx, activeProfile }) {
       copy,
       onActivate: (provider, model) => poolAction.mutate({ path: '/activate-model', body: { provider, model } })
     }),
-    accounts.length > 0 && h('div', { className: 'grid gap-1 text-xs text-muted-foreground' },
-      summary.model && h('span', null, copy.selection(summary.model)),
+    accounts.length > 0 && h('div', { className: 'grid gap-1.5 text-xs text-muted-foreground' },
+      activeReserveParts.length > 0 &&
+        h(
+          'div',
+          {
+            'data-active-reserve': true,
+            className: 'flex flex-wrap items-center gap-2 rounded-lg border border-(--ui-stroke-secondary) px-3 py-1.5 text-xs',
+            style: { backgroundColor: 'var(--ui-bg-secondary)', color: 'var(--ui-text-primary)' }
+          },
+          h('span', { 'aria-hidden': true, className: 'size-1.5 rounded-full', style: { backgroundColor: 'var(--ui-status-warning)' } }),
+          h('span', { className: 'font-medium' }, copy.activeReserveLabel + ':'),
+          h('span', { className: 'tabular-nums', style: { color: 'var(--ui-text-secondary)' } }, activeReserveParts.join(' · '))
+        ),
+      poolOrderSummary &&
+        (strategy === 'fill_first' && accounts.length > 1
+          ? h(Tip, { label: copy.reviewOrder }, h('span', { style: { color: 'var(--ui-text-secondary)' } }, poolOrderSummary))
+          : h('span', null, poolOrderSummary)),
       summary.unknown > 0 && h('span', { role: 'status' }, copy.unverified(summary.unknown)),
-      strategy === 'fill_first' && accounts.length > 1 && h('span', null, copy.reviewOrder),
       data.reset_pending && h('span', { role: 'status' },
         resetOwner
           ? [copy.resetOwner(resetOwner.index), ({ parked: copy.resetParked, dead: copy.resetReconnect })[resetOwner.status] || copy.resetRefresh].join(' ')
@@ -2864,15 +3138,21 @@ function ProfileSettings({ ctx, activeProfile }) {
         )
       : h(
           'div',
-          { className: 'grid gap-3' },
-          ...accounts.map(acc =>
-            h(AccountCard, {
+          { className: 'grid gap-2.5' },
+          ...accounts.map(acc => {
+            const normLabel = String(acc.label || '').normalize('NFC').trim().toLocaleLowerCase()
+            const enabled = acc.enabled ?? acc.status !== 'parked'
+            const checking = refreshingTarget !== undefined && (refreshingTarget === acc.id || (refreshingTarget === null && enabled && acc.status !== 'dead'))
+            return h(AccountCard, {
               key: acc.id,
               account: acc,
               totalAccounts: accounts.length,
               nextSlot: summary.next_slot,
               resetPending: data.reset_pending,
               busy: anyBusy,
+              checking,
+              exposeProviders: Boolean(settings.expose_account_providers),
+              hasDuplicateLabel: Boolean(normLabel && duplicateLabels.has(normLabel)),
               reserve5hPct,
               reserve7dPct,
               copy,
@@ -2895,7 +3175,7 @@ function ProfileSettings({ ctx, activeProfile }) {
               onRemoveClick: target => setRemoveTarget(target),
               onRefreshOne: id => poolAction.mutate({ path: '/refresh-quota', body: { entry_id: id, force: true } })
             })
-          )
+          })
         ),
     h(Separator, null),
     h(
@@ -2904,7 +3184,6 @@ function ProfileSettings({ ctx, activeProfile }) {
       h(ListRow, {
         title: copy.strategyTitle,
         description: copy.strategyDesc,
-        hint: 'credential_pool_strategies.openai-codex',
         action: h(
           Select,
           {
@@ -2957,7 +3236,6 @@ function ProfileSettings({ ctx, activeProfile }) {
       h(ListRow, {
         title: copy.refreshIntervalTitle,
         description: copy.refreshIntervalDesc,
-        hint: 'plugins.entries.codex-multi-account.settings.quota_refresh_minutes',
         action: h(
           Select,
           {
@@ -2981,7 +3259,6 @@ function ProfileSettings({ ctx, activeProfile }) {
       h(ReserveSettingRow, {
         title: copy.reserve5hTitle,
         description: copy.reserve5hDesc,
-        hint: 'plugins.entries.codex-multi-account.settings.reserve_5h_pct',
         enabled: Boolean(settings.reserve_5h_enabled),
         pct: settings.reserve_5h_pct,
         disabled: anyBusy || data.diagnostics?.protocol !== PROTOCOL,
@@ -2997,7 +3274,6 @@ function ProfileSettings({ ctx, activeProfile }) {
       h(ReserveSettingRow, {
         title: copy.reserve7dTitle,
         description: copy.reserve7dDesc,
-        hint: 'plugins.entries.codex-multi-account.settings.reserve_7d_pct',
         enabled: Boolean(settings.reserve_7d_enabled),
         pct: settings.reserve_7d_pct,
         disabled: anyBusy || data.diagnostics?.protocol !== PROTOCOL,
@@ -3014,7 +3290,6 @@ function ProfileSettings({ ctx, activeProfile }) {
       h(ListRow, {
         title: copy.languageTitle,
         description: copy.languageDesc,
-        hint: 'plugins.entries.codex-multi-account.settings.ui_language',
         action: h(
           Select,
           {

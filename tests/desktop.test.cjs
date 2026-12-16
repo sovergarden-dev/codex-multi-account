@@ -846,7 +846,8 @@ test('a saved manual model stays selected and can be changed explicitly', async 
   data.accounts[0].auto_ping = { mode: 'reset', model: 'chosen', today: 0, revision: 'manual' }
   const { calls, click } = await mount(t, data, url => url.endsWith('/ping-models') ? { models: ['small', 'chosen'], suggested_model: 'small' } : data)
   const ping = document.querySelector('button[aria-label="Auto-ping · alice"]')
-  assert.equal(ping.getAttribute('aria-pressed'), 'true')
+  assert.equal(ping.getAttribute('aria-haspopup'), 'dialog')
+  assert.equal(ping.getAttribute('data-ping-state'), 'active')
   await act(async () => ping.click())
   assert.equal(document.querySelector('select[name=ping-model]').value, 'chosen')
   await selectPing('ping-model', 'small')
@@ -1182,4 +1183,90 @@ test('Desktop EN and VI message dictionaries keep full key parity including nest
   assert.deepEqual(collectKeys(messages.en), collectKeys(messages.vi))
   assert.equal(messages.en.reserveCaveat.includes('\u2014') || messages.en.reserveCaveat.includes('\u2013'), false)
   assert.equal(messages.vi.reserveCaveat.includes('\u2014') || messages.vi.reserveCaveat.includes('\u2013'), false)
+  assert.equal(messages.en.ping.weekly, 'Waiting for weekly quota')
+  assert.equal(messages.vi.ping.weekly, 'Chờ hạn mức tuần')
+  for (const lang of ['en', 'vi']) {
+    const raw = JSON.stringify(messages[lang])
+    assert.equal(raw.includes('\u2014') || raw.includes('\u2013'), false, lang + ' messages must omit em/en dashes')
+  }
+})
+
+test('rank badges highlight only eligible next_slot and hide Pool Slot or disabled virtual providers', async t => {
+  const data = fixture()
+  data.settings.expose_account_providers = false
+  data.accounts = [
+    { ...data.accounts[0], id: 'a1', index: 1, label: 'Alpha', status: 'quota_exhausted', status_detail: '5h', quota: { session_used_pct: 100, weekly_used_pct: 47 }, virtual_provider_id: 'codex-alpha' },
+    { ...data.accounts[1], id: 'a2', index: 2, label: 'Beta', plan: 'Team', status: 'ok', model_blocked: false, quota: { session_used_pct: 52, weekly_used_pct: 34 }, virtual_provider_id: 'codex-beta' },
+    { id: 'a3', index: 3, label: 'Gamma', status: 'ok', model_blocked: true, quota: { session_used_pct: 10, weekly_used_pct: 10 }, assigned_seat_id: 'codex-gamma', virtual_provider_id: null, model_cooldowns: [] },
+    { id: 'a4', index: 4, label: 'Delta', status: 'ok', model_blocked: false, quota: { session_used_pct: 20, weekly_used_pct: 18 }, assigned_seat_id: 'codex-delta', virtual_provider_id: null, model_cooldowns: [] }
+  ]
+  data.summary = { ...data.summary, total: 4, enabled: 4, eligible: 2, next_slot: 2 }
+  const { text } = await mount(t, data)
+  const ranks = [...document.querySelectorAll('[data-account-rank]')]
+  assert.deepEqual(ranks.map(el => [el.getAttribute('data-account-rank'), el.textContent]), [['1', '#1'], ['2', '#2'], ['3', '#3'], ['4', '#4']])
+  assert.equal(ranks[1].style.border.includes('--ui-green'), true)
+  assert.equal(ranks[0].style.border.includes('--ui-green'), false)
+  assert.equal(ranks[1].closest('.rounded-xl').style.borderLeft.includes('--ui-green'), true)
+  assert.equal(ranks[3].closest('.rounded-xl').style.borderLeft, '')
+  assert.doesNotMatch(text(), /Pool Slot|Khe Pool|codex-alpha|codex-beta|codex-gamma|backup|dự phòng/)
+  assert.match(text(), /Next #2/)
+})
+
+test('dead HTTP 401 and parked cards omit quota meters, keep single 401 callout, and stop auto-ping indicator', async t => {
+  const data = fixture()
+  data.accounts = [
+    {
+      ...data.accounts[0], id: 'dead-401', index: 1, label: 'Expired', status: 'dead', status_detail: 'quota_401',
+      auto_ping: { mode: 'reset', model: 'small', reason: 'reconnect', today: 0, revision: 'r1' },
+      quota: { session_used_pct: 0, weekly_used_pct: 15, last_error: 'Quota check returned HTTP 401. Sign in again.' }
+    },
+    {
+      ...data.accounts[1], id: 'parked-2', index: 2, label: 'OffSlot', status: 'parked', enabled: false,
+      auto_ping: { mode: 'schedule', model: 'small', reason: 'parked', today: 0, revision: 'r2' },
+      quota: { session_used_pct: 30, weekly_used_pct: 20 }
+    }
+  ]
+  data.summary = { ...data.summary, total: 2, enabled: 1, eligible: 0, dead: 1, parked: 1, next_slot: null }
+  const { text } = await mount(t, data)
+  assert.equal(document.querySelectorAll('[role=meter]').length, 0)
+  const deadCard = document.querySelector('[data-account-rank="1"]').closest('.rounded-xl')
+  assert.equal(deadCard.querySelectorAll('[role=status]').length, 1)
+  assert.equal((deadCard.textContent.match(/HTTP 401/g) || []).length, 1)
+  assert.equal(deadCard.querySelector('button[aria-label="Auto-ping · Expired"]').getAttribute('data-ping-state'), 'stopped')
+  assert.equal(deadCard.querySelector('[role=switch]').style.backgroundColor.includes('--ui-green'), false)
+  assert.match(deadCard.querySelector('details[data-account-actions]').textContent, /Cached quota \(unverified\): 5 hours 100% left/)
+  const parkedCard = document.querySelector('[data-account-rank="2"]').closest('.rounded-xl')
+  assert.equal(parkedCard.querySelector('button[aria-label="Auto-ping · OffSlot"]').getAttribute('data-ping-state'), 'stopped')
+  assert.match(parkedCard.querySelector('details[data-account-actions]').textContent, /Cached quota \(unverified\): 5 hours 70% left/)
+  assert.match(text(), /Off · slot #2/)
+})
+
+test('reserve markers, amber vs red vs uncertain quota tones, and duplicate label emails render accurately', async t => {
+  const data = fixture()
+  data.settings.reserve_5h_enabled = true
+  data.settings.reserve_5h_pct = 10
+  data.settings.reserve_7d_enabled = true
+  data.settings.reserve_7d_pct = 6
+  data.accounts = [
+    { ...data.accounts[0], id: 'dup-1', index: 1, label: 'Work', email: 'one@example.com', status: 'quota_reserved', status_detail: '5h', quota: { session_used_pct: 90, weekly_used_pct: 94, reserved_floor_pct: 10 } },
+    { ...data.accounts[1], id: 'dup-2', index: 2, label: 'work ', email: 'two@example.com', status: 'ok', quota: { session_used_pct: 82, weekly_used_pct: 100 } },
+    { id: 'uniq-3', index: 3, label: 'Solo', email: 'solo@example.com', status: 'ok', quota: { session_used_pct: 50, weekly_used_pct: 30, uncertain: true }, model_cooldowns: [] }
+  ]
+  data.summary = { ...data.summary, total: 3, enabled: 3, eligible: 2, quota_reserved: 1, next_slot: 2 }
+  await mount(t, data)
+  const reserveStrip = document.querySelector('[data-active-reserve]')
+  assert.ok(reserveStrip)
+  assert.match(reserveStrip.textContent, /5 hours 10% · Week 6%/)
+  const meters = [...document.querySelectorAll('[role=meter]')]
+  assert.equal(meters.length, 6)
+  assert.deepEqual(meters.map(el => el.getAttribute('data-quota-tone')), ['warn', 'warn', 'warn', 'danger', 'uncertain', 'uncertain'])
+  assert.equal(meters[0].querySelector('[data-reserve-marker="10"]').style.left, '10%')
+  assert.equal(meters[1].querySelector('[data-reserve-marker="6"]').style.left, '6%')
+  assert.match(meters[0].getAttribute('title'), /At reserve floor/)
+  assert.match(meters[2].getAttribute('title'), /8% above floor/)
+  const card1Header = document.querySelector('[data-account-rank="1"]').parentElement.textContent
+  const card3Header = document.querySelector('[data-account-rank="3"]').parentElement.textContent
+  assert.match(card1Header, /one@example\.com/)
+  assert.doesNotMatch(card3Header, /solo@example\.com/)
+  assert.match(document.querySelector('[data-account-rank="3"]').closest('.rounded-xl').querySelector('details[data-account-actions]').textContent, /solo@example\.com/)
 })
