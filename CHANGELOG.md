@@ -4,6 +4,13 @@ All notable changes to the **Codex Multi-Account** plugin are documented in this
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-16
+
+### Fixed
+- Pull a waiting Auto-ping check forward when a fresh quota reading shows the weekly or five-hour window recovered early, so an account no longer stays idle until a stale weekly deadline. The five-hour gap after an attempt, pending verification, Reset receipts, pauses and schedules stay in force.
+- Log the stage, HTTP status, stream event type, error code and elapsed time when an Auto-ping request is limited, fails or cannot be confirmed. The log never includes credentials, request contents or raw error text. Confirmation and retry rules are unchanged.
+- Cover each Auto-ping quota block in its own test case so every case reaches the quota check and verifies the resulting wait.
+
 ## [1.4.0] - 2026-12-16
 
 ### Added
