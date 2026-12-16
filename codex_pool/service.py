@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 from pathlib import Path
@@ -33,10 +34,11 @@ from utils import atomic_json_write
 from . import CODEX_DEFAULT_BASE_URL, CODEX_PROVIDER_ID, PLUGIN_ID, PLUGIN_VERSION, SHARED_RUNTIME
 from . import auto_ping
 from .availability import (
-    PARKED_REASON, QUOTA_AUTH_ERROR, PoolConflict, PoolSaveError, _hold_runtime, account_status, borrowed_pool_root,  # noqa: F401
-    clear_held_quota_runtime, has_auth_episode, inspect_quota, is_empty_refresh_bench, is_quota_pause, locked_pool,
-    matches_own_refresh_bench, model_limits, normalize_quota_cache, reconcile_pauses, reserve_policy, runtime_deadline,
-    save_pool_changes, secret_fingerprint, timestamp, try_profile_lock, valid_percent,
+    PARKED_REASON, QUOTA_AUTH_ERROR, PoolConflict, PoolSaveError, _drop_runtime, _hold_runtime, account_status,  # noqa: F401
+    borrowed_pool_root, clear_held_quota_runtime, has_auth_episode, inspect_quota, is_empty_refresh_bench,
+    is_quota_pause, is_reserve_pause, locked_pool, matches_own_refresh_bench, model_limits, normalize_quota_cache,
+    reconcile_pauses, reserve_policy, runtime_deadline, save_pool_changes, secret_fingerprint, timestamp,
+    try_profile_lock, valid_percent,
 )
 from .jwt_meta import (
     build_seat_provider_id,
@@ -248,11 +250,12 @@ def _clean_runtime_meta(raw: Any, runtime_until: dict[str, float]) -> dict[str, 
                 raise StateUnavailable()
         normalized = dict(meta)
         normalized["until"] = until
-        if "transient_at" in meta and meta["transient_at"] is not None:
-            ts = timestamp(meta["transient_at"])
-            if ts is None:
-                raise StateUnavailable()
-            normalized["transient_at"] = ts
+        for ts_key in ("transient_at", "cleared_at"):
+            if ts_key in meta and meta[ts_key] is not None:
+                ts = timestamp(meta[ts_key])
+                if ts is None:
+                    raise StateUnavailable()
+                normalized[ts_key] = ts
         held_until = runtime_until.get(entry_id)
         if held_until is None or abs(until - held_until) > 1e-6:
             # Drop orphan or mismatched provenance so legacy numeric runtime_until falls back conservatively.
@@ -316,6 +319,25 @@ def _config_for_display():
         return {}
 
 
+def _read_config_strict() -> tuple[dict[str, Any], bool]:
+    try:
+        cfg = load_config()
+    except Exception as exc:
+        logger.warning("Could not load Hermes config for reserve policy (%s); preserving active reserve pauses", type(exc).__name__)
+        return {}, True
+    if cfg is not None and (not isinstance(cfg, dict) or getattr(cfg, "read_error", None) is not None):
+        logger.warning("Unexpected or unreadable Hermes config (%s); preserving active reserve pauses", type(cfg).__name__)
+        return {}, True
+    return (cfg or {}), False
+
+
+def _read_reserve_policy_strict() -> tuple[dict[str, int | None], bool]:
+    cfg, config_error = _read_config_strict()
+    if config_error:
+        return {"session": None, "weekly": None}, True
+    return reserve_policy(_plugin_settings(cfg)), False
+
+
 def read_plugin_settings() -> dict[str, Any]:
     return _plugin_settings(_config_for_display())
 
@@ -366,8 +388,12 @@ def _validate_reserve_updates(updates: dict[str, Any]) -> str | None:
 def update_plugin_settings(updates: dict[str, Any]) -> dict[str, Any]:
     if reserve_error := _validate_reserve_updates(updates):
         return {"ok": False, "error": reserve_error}
+    has_reserve_update = any(key in updates for key in _RESERVE_KEYS)
     with locked_pool():
         cfg = load_config()
+        state = load_plugin_state() if has_reserve_update else None
+        # Convert to a plain dict so rolling back an EmptyConfigRead is never blocked by _refuse_empty_read_overwrite.
+        previous_cfg = {k: copy.deepcopy(v) for k, v in cfg.items()} if isinstance(cfg, dict) else {}
         plugins_block = cfg.setdefault("plugins", {})
         if not isinstance(plugins_block, dict):
             plugins_block = {}
@@ -408,11 +434,20 @@ def update_plugin_settings(updates: dict[str, Any]) -> dict[str, Any]:
                 settings_block[key] = updates[key]
 
         save_config(cfg)
-        if any(key in updates for key in _RESERVE_KEYS):
-            state = load_plugin_state()
+        if has_reserve_update and state is not None:
             reserve = reserve_policy(_plugin_settings(cfg))
-            if reconcile_pauses(state, reserve=reserve, persist_state=save_plugin_state):
-                save_plugin_state(state)
+            try:
+                entries = load_pool(CODEX_PROVIDER_ID).entries()
+                paused_changed = reconcile_pauses(state, entries, reserve=reserve, persist_state=save_plugin_state)
+                ping_changed = auto_ping.on_settings_change(state, entries, reserve)
+                if paused_changed or ping_changed:
+                    save_plugin_state(state)
+            except Exception:
+                try:
+                    save_config(previous_cfg)
+                except Exception:
+                    logger.warning("Could not roll back config.yaml after reserve reconciliation error", exc_info=True)
+                raise
     from .virtual_providers import sync_virtual_providers
 
     sync_virtual_providers()
@@ -508,6 +543,17 @@ def _clean_usage_details(details: Any) -> list[str]:
     return out
 
 
+def _reconcile_after_token_refresh() -> None:
+    try:
+        with locked_pool():
+            state = load_plugin_state()
+            reserve, reserve_unknown = _read_reserve_policy_strict()
+            if reconcile_pauses(state, persist_state=save_plugin_state, reserve=reserve, preserve_existing_reserve=reserve_unknown):
+                save_plugin_state(state)
+    except (StateUnavailable, PoolConflict, PoolSaveError, OSError) as exc:
+        logger.warning("Could not reconcile pool pauses after token refresh (%s)", type(exc).__name__)
+
+
 def _prepare_entry_token(pool: Any, entry: PooledCredential) -> tuple[PooledCredential, str]:
     token = (entry.runtime_api_key or entry.access_token or "").strip()
     if not token:
@@ -518,6 +564,7 @@ def _prepare_entry_token(pool: Any, entry: PooledCredential) -> tuple[PooledCred
             if refreshed is not None:
                 next_tok = (refreshed.runtime_api_key or refreshed.access_token or "").strip()
                 if next_tok:
+                    _reconcile_after_token_refresh()
                     return refreshed, next_tok
         except Exception:
             logger.debug("Pre-usage token refresh failed for %s", entry.id, exc_info=True)
@@ -733,6 +780,7 @@ def _commit_refresh_result(
         if current != previous and current.get("started_at", 0) >= started:
             return "skipped", None
         effective_current, _, _ = normalize_quota_cache(live, current)
+        reserve, reserve_unknown = _read_reserve_policy_strict()
         error = result.get("error")
         if result["ok"]:
             data = result["data"]
@@ -740,8 +788,20 @@ def _commit_refresh_result(
                 return "skipped", None
             for name in ("weekly", "session"):
                 field = f"{name}_used_pct"
-                if field not in data and effective_current.get(field) == 100:
-                    info = inspect_quota(effective_current, time.time(), entry=live)
+                if field in data or data.get(f"{name}_applicable") is False:
+                    continue
+                prev_used = effective_current.get(field)
+                if not valid_percent(prev_used):
+                    continue
+                floor = reserve.get(name)
+                prev_reserved = (
+                    type(floor) is int
+                    and 1 <= floor <= 99
+                    and effective_current.get(f"{name}_applicable") is not False
+                    and float(prev_used) >= (100 - floor)
+                )
+                if prev_used >= 100 or prev_reserved or (reserve_unknown and is_reserve_pause(live)):
+                    info = inspect_quota(effective_current, time.time(), entry=live, reserve=reserve)
                     if not info[f"{name}_reset_passed"]:
                         error = "Waiting for a complete quota update"
             if _pre_reset_observation(effective_current, data):
@@ -877,10 +937,12 @@ def _refresh_accounts(targets: set[str] | None, *, force: bool, reason: str) -> 
             in_progress += 1
         else:
             skipped += 1
-    reserve = reserve_policy(read_plugin_settings())
     with locked_pool():
         state = load_plugin_state()
-        benches_changed = reconcile_pauses(state, persist_state=save_plugin_state, reserve=reserve)
+        reserve, reserve_unknown = _read_reserve_policy_strict()
+        benches_changed = reconcile_pauses(
+            state, persist_state=save_plugin_state, reserve=reserve, preserve_existing_reserve=reserve_unknown,
+        )
         if benches_changed:
             save_plugin_state(state)
     if updated or errors or benches_changed or force:
@@ -943,14 +1005,17 @@ class PoolSnapshot:
 def _pool_snapshot(*, read_only=False, config=None) -> PoolSnapshot:
     from .virtual_providers import model_catalog
 
+    reserve_unknown = False
     if config is None:
-        config = _config_for_display()
+        config, reserve_unknown = _read_config_strict()
     catalog = model_catalog()
     entries = load_pool(CODEX_PROVIDER_ID).entries()
     state = load_plugin_state()
     settings = _plugin_settings(config)
     reserve = reserve_policy(settings)
-    changed = not read_only and reconcile_pauses(state, entries, persist_state=save_plugin_state, reserve=reserve)
+    changed = not read_only and reconcile_pauses(
+        state, entries, persist_state=save_plugin_state, reserve=reserve, preserve_existing_reserve=reserve_unknown,
+    )
     if changed:
         entries = load_pool(CODEX_PROVIDER_ID).entries()
     strategy = get_pool_strategy(CODEX_PROVIDER_ID) or STRATEGY_FILL_FIRST
@@ -981,6 +1046,7 @@ def _pool_snapshot(*, read_only=False, config=None) -> PoolSnapshot:
             cached_q=cached_q,
             sole_credential=sole_cred,
             reserve=reserve,
+            preserve_existing_reserve=reserve_unknown,
         )
         if eff_status == "ok":
             healthy_count += 1
@@ -1040,6 +1106,7 @@ def _pool_snapshot(*, read_only=False, config=None) -> PoolSnapshot:
                 "extra_windows": cached_q.get("extra_windows") or [],
                 "last_error": cached_q.get("last_error"),
                 "reserved_floor_pct": q_info["reserved_floor_pct"],
+                "quota_exhausted": bool(q_info["quota_exhausted"]),
             },
         })
 
@@ -1229,10 +1296,14 @@ def _set_parked(target: PoolTarget, parked: bool, confirmations: set[str] | None
         state = load_plugin_state()
         parked_ids = set(state["parked_ids"])
         in_store = entry.last_error_reason == PARKED_REASON
-        settings_snapshot = read_plugin_settings()
-        reserve = reserve_policy(settings_snapshot)
+        raw_cfg, reserve_unknown = _read_config_strict()
+        settings_snapshot = _plugin_settings(raw_cfg)
+        reserve = {"session": None, "weekly": None} if reserve_unknown else reserve_policy(settings_snapshot)
         if (entry.id in parked_ids) == in_store == parked:
-            status, _, _ = account_status(entry, parked_ids, time.time(), cached_q=state["quota_cache"].get(entry.id), reserve=reserve)
+            status, _, _ = account_status(
+                entry, parked_ids, time.time(), cached_q=state["quota_cache"].get(entry.id),
+                reserve=reserve, preserve_existing_reserve=reserve_unknown,
+            )
             return {"ok": True, "data": {"id": entry.id, "status": status}}
         if parked:
             deadline = runtime_deadline(entry, sum(e.last_status != STATUS_DEAD for e in pool.entries()) <= 1)
@@ -1254,7 +1325,10 @@ def _set_parked(target: PoolTarget, parked: bool, confirmations: set[str] | None
             {k: dict(v) for k, v in state["quota_cache"].items()},
         )
         try:
-            reconcile_pauses(state, pool.entries(), unpark_id=None if parked else entry.id, persist_state=save_plugin_state, reserve=reserve)
+            reconcile_pauses(
+                state, pool.entries(), unpark_id=None if parked else entry.id,
+                persist_state=save_plugin_state, reserve=reserve, preserve_existing_reserve=reserve_unknown,
+            )
         except (OSError, PoolConflict):
             if not parked:
                 _restore_park_marker(entry.id)
@@ -1319,6 +1393,7 @@ def reset_account_cooldown(target: PoolTarget | None = None, *, model: str | Non
         else:
             pool = load_pool(CODEX_PROVIDER_ID)
             targets = [e for e in pool.entries() if e.last_status != STATUS_DEAD and not is_entry_parked(e, parked)]
+        dropped = False
         if model:
             if not target or model not in (entry.model_cooldowns or {}):
                 return {"ok": False, "error": "The model restriction is no longer present."}
@@ -1331,8 +1406,16 @@ def reset_account_cooldown(target: PoolTarget | None = None, *, model: str | Non
                 return {"ok": False, "error": "The account was removed during reset."}
             cleared = 1
         else:
-            cleared = sum(pool.reset_status(e.id) is not None for e in targets if e.last_status == STATUS_EXHAUSTED or e.model_cooldowns)
-        if reconcile_pauses(state, persist_state=save_plugin_state, reserve=reserve_policy(read_plugin_settings())):
+            cleared = 0
+            for e in targets:
+                if e.last_status == STATUS_EXHAUSTED or e.model_cooldowns:
+                    if pool.reset_status(e.id) is not None:
+                        cleared += 1
+                        dropped |= _drop_runtime(state, e.id)
+        reserve, reserve_unknown = _read_reserve_policy_strict()
+        if reconcile_pauses(
+            state, persist_state=save_plugin_state, reserve=reserve, preserve_existing_reserve=reserve_unknown,
+        ) or dropped:
             save_plugin_state(state)
     from .virtual_providers import sync_virtual_providers
 
@@ -1516,7 +1599,10 @@ def _redeem_reserved(target, force, automatic_model):
             if success:
                 clear_held_quota_runtime(state, entry.id)
             save_plugin_state(state)
-            if success and reconcile_pauses(state, persist_state=save_plugin_state, reserve=reserve_policy(read_plugin_settings())):
+            reserve, reserve_unknown = _read_reserve_policy_strict()
+            if success and reconcile_pauses(
+                state, persist_state=save_plugin_state, reserve=reserve, preserve_existing_reserve=reserve_unknown,
+            ):
                 save_plugin_state(state)
     if not success:
         notify_state_updated("reset_check")

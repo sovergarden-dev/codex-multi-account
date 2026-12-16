@@ -227,9 +227,10 @@ def _blocked(entry, state, now, model=None):
         return "reset_pending"
     if model and model_cooldown_until(entry, model):
         return "restricted"
+    reserve, reserve_unknown = service._read_reserve_policy_strict()
     status, _, _ = account_status(
         entry, set(), now, cached_q=state["quota_cache"].get(entry.id),
-        reserve=reserve_policy(service.read_plugin_settings()),
+        reserve=reserve, preserve_existing_reserve=reserve_unknown,
     )
     if status == "dead":
         return "reconnect"
@@ -411,6 +412,30 @@ def _wait(cfg, reason, until):
     cfg.update(reason=reason, next=until)
 
 
+def _hits_weekly_reserve(weekly_used, reserve):
+    if weekly_used is None:
+        return False
+    weekly_floor = (reserve or {}).get("weekly")
+    return weekly_used >= 100 or (
+        type(weekly_floor) is int and 1 <= weekly_floor <= 99 and float(weekly_used) >= (100 - weekly_floor)
+    )
+
+
+def _weekly_window_unblocked(cfg, quota, now, reserve):
+    fetched = quota.get("fetched_at", 0)
+    weekly = timestamp(quota.get("weekly_reset_at"))
+    return bool(
+        not quota.get("last_error")
+        and quota.get("session_applicable") is True
+        and quota.get("weekly_applicable") is True
+        and fetched >= cfg["armed"]
+        and fetched > quota.get("invalidated_at", 0)
+        and weekly
+        and weekly > now
+        and not _hits_weekly_reserve(quota.get("weekly_used_pct"), reserve)
+    )
+
+
 def _classify_quota(cfg, quota, now, reserve=None):
     fetched = quota.get("fetched_at", 0)
     deadline = timestamp(quota.get("session_reset_at"))
@@ -422,10 +447,7 @@ def _classify_quota(cfg, quota, now, reserve=None):
         or inspect_quota(quota, now, SAMPLE)["uncertain"] or fetched <= quota.get("invalidated_at", 0)
     ):
         return "quota", None
-    weekly_floor = (reserve or {}).get("weekly")
-    if quota["weekly_used_pct"] >= 100 or (
-        type(weekly_floor) is int and 1 <= weekly_floor <= 99 and float(quota["weekly_used_pct"]) >= (100 - weekly_floor)
-    ):
+    if _hits_weekly_reserve(quota["weekly_used_pct"], reserve):
         return "weekly", weekly
     if quota["session_used_pct"] or abs(deadline - fetched - WINDOW) > 30:
         return "active", deadline
@@ -499,7 +521,7 @@ def confirm_from_usage(state, entry, previous, quota):
     _record(state, entry.id, "confirmed")
 
 
-def _reconcile_wait(state, entry, quota, now):
+def _reconcile_wait(state, entry, quota, now, *, reserve=None):
     """Pull a forecast wait (weekly or active) forward when fresh quota shows the window recovered sooner."""
     cfg = state["auto_ping"].get(entry.id)
     if (
@@ -507,24 +529,40 @@ def _reconcile_wait(state, entry, quota, now):
         or cfg.get("reason") not in ("weekly", "active") or cfg["owner"] != _owner(entry)
         or entry.id in state["parked_ids"] or cfg.get("next", 0) <= now
     ):
-        return
-    kind, deadline = _classify_quota(cfg, quota, now, reserve=reserve_policy(service.read_plugin_settings()))
-    if kind == "quota":
-        return
+        return False
+    active_reserve = reserve_policy(service.read_plugin_settings()) if reserve is None else reserve
+    kind, deadline = _classify_quota(cfg, quota, now, reserve=active_reserve)
+    stale_weekly_relieved = (
+        kind == "quota"
+        and reserve is not None
+        and cfg.get("reason") == "weekly"
+        and _weekly_window_unblocked(cfg, quota, now, active_reserve)
+    )
+    if kind == "quota" and not stale_weekly_relieved:
+        return False
     interval = cfg.get("last", 0) + WINDOW
     receipt = state.get("redemption") or {}
     pending = receipt["at"] + 120 if receipt and service._redemption_pending(state, now, ping_entry_id=entry.id) else 0
-    candidate = now if kind == "idle" else deadline
+    candidate = now if kind in ("idle", "quota") else deadline
     due = max(interval, pending, min(cfg["next"], candidate))
     if due >= cfg["next"]:
-        return
+        return False
     cfg["next"] = due
-    if due > now and due in (interval, pending) and (kind == "idle" or due > deadline):
+    if due > now and due in (interval, pending) and (kind == "idle" or stale_weekly_relieved or due > deadline):
         cfg["reason"] = "interval" if due == interval else "reset_pending"
     elif kind == "idle":
-        cfg.pop("reason")
+        cfg.pop("reason", None)
     else:
         cfg["reason"] = kind
+    return True
+
+
+def on_settings_change(state, entries, reserve):
+    now = time.time()
+    changed = False
+    for entry in entries:
+        changed |= _reconcile_wait(state, entry, state["quota_cache"].get(entry.id, {}), now, reserve=reserve)
+    return changed
 
 
 def on_usage(state, entry, previous, quota):
@@ -646,6 +684,21 @@ def _dispatch(key, revision, token, model, requests, quota, running):
             return
         if entry.request_count != requests or quota != state["quota_cache"].get(key) or inspect_quota(quota, now, SAMPLE)["uncertain"]:
             _wait(cfg, "quota", now)
+            service.save_plugin_state(state)
+            return
+        reserve, reserve_unknown = service._read_reserve_policy_strict()
+        if reserve_unknown:
+            _wait(cfg, "quota", now + RETRY)
+            service.save_plugin_state(state)
+            return
+        kind, deadline = _classify_quota(cfg, quota, now, reserve=reserve)
+        if kind != "idle":
+            if kind == "quota":
+                _wait(cfg, "quota", now)
+            else:
+                _wait(cfg, kind, deadline)
+                if cfg["mode"] == "schedule":
+                    _queue_slot(cfg, now, skip=True)
             service.save_plugin_state(state)
             return
 

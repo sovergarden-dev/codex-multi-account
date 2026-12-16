@@ -29,6 +29,8 @@ PARK_DURATION_SECONDS = 365 * 86400
 PROACTIVE_QUOTA_REASON = "proactive_window_pause"
 PROACTIVE_QUOTA_MSG_PREFIX = "Paused until OpenAI window reset ("
 PROACTIVE_RESERVE_MESSAGE = "Reserve floor reached"
+RESERVE_APPROACH_BUFFER_PCT = 15
+RESERVE_APPROACH_TTL_SECONDS = 60
 UNBOUNDED_EXHAUSTION_MAX_AGE_S = 3600
 FAILED_FETCH_RETRY_COOLDOWN_S = 60
 QUOTA_AUTH_ERROR = "Quota check returned HTTP 401. Sign in again."
@@ -221,6 +223,7 @@ def inspect_quota(
     reserved = []
     result = {}
     known = False
+    approaching_reserve = False
     active_reserve = reserve if isinstance(reserve, dict) else {}
     for name, label in (("session", "5h"), ("weekly", "7d")):
         used = data.get(f"{name}_used_pct")
@@ -249,8 +252,17 @@ def inspect_quota(
             exhausted.append((deadline, label, reset))
         elif hit_reserve:
             reserved.append((deadline, label, reset, floor))
+        elif (
+            type(floor) is int
+            and 1 <= floor <= 99
+            and data.get(f"{name}_applicable") is not False
+            and float(used) >= (100 - floor - RESERVE_APPROACH_BUFFER_PCT)
+        ):
+            approaching_reserve = True
     until, window, reset = max(exhausted, default=(None, None, None))
     res_until, res_window, res_reset, res_floor = max(reserved, default=(None, None, None, None))
+    if approaching_reserve and not exhausted and not reserved and fetched <= now:
+        due = min(due, fetched + min(ttl_seconds, RESERVE_APPROACH_TTL_SECONDS))
     if data.get("last_error") or data.get("recheck_required") or not known:
         due = 0
     auth_failed = has_auth_episode(data)
@@ -322,6 +334,26 @@ def runtime_deadline(entry: PooledCredential, sole: bool) -> float | None:
     return started + ttl
 
 
+def _select_pause_target(
+    quota: dict[str, Any],
+    now: float,
+    runtime_until: float | None,
+    *,
+    runtime_probe_clearable: bool,
+) -> tuple[str, float | None, bool]:
+    exhausted_until = quota["exhausted_until"] or 0
+    reserved_until = quota["reserved_until"] or 0
+    use_reserve = bool(reserved_until and reserved_until > exhausted_until)
+    pause_until = reserved_until if use_reserve else exhausted_until
+    if runtime_until and runtime_until > now and runtime_until >= pause_until and not (use_reserve and runtime_probe_clearable):
+        return "runtime", runtime_until, False
+    if use_reserve:
+        return "quota_reserved", reserved_until, True
+    if quota["quota_exhausted"]:
+        return "quota_exhausted", exhausted_until, False
+    return "none", None, False
+
+
 def account_status(
     entry: PooledCredential,
     parked_ids: set[str],
@@ -330,6 +362,7 @@ def account_status(
     cached_q=None,
     sole_credential=False,
     reserve: dict[str, int | None] | None = None,
+    preserve_existing_reserve: bool = False,
 ):
     if entry.last_error_reason == PARKED_REASON or entry.id in parked_ids:
         return "parked", None, None
@@ -339,26 +372,28 @@ def account_status(
     quota = inspect_quota(cached, now, entry=entry, reserve=reserve)
     if quota["auth_failed"]:
         return "dead", None, "quota_401"
-    exhausted_until = quota["exhausted_until"] or 0
-    reserved_until = quota["reserved_until"] or 0
-    use_reserve = bool(reserved_until and reserved_until > exhausted_until)
-    pause_until = reserved_until if use_reserve else exhausted_until
     until = None if matches_own_refresh_bench(entry, cached) else runtime_deadline(entry, sole_credential)
-    runtime_rate_limit = _is_rate_limit_shaped(
+    runtime_probe_clearable = _is_hermes_probe_clearable(
         entry.last_error_code, entry.last_error_reason, entry.last_error_message, entry.extra.get("failure_reason"),
     )
-    if until and until > max(now, pause_until) and not (use_reserve and runtime_rate_limit):
+    target, _target_until, _ = _select_pause_target(
+        quota, now, until, runtime_probe_clearable=runtime_probe_clearable,
+    )
+    if target == "runtime":
         return "exhausted", math.ceil(until - now), "runtime_cooldown"
-    if use_reserve:
+    if target == "quota_reserved":
         return "quota_reserved", quota["reserved_remaining"], quota["reserved_window"]
-    if quota["quota_exhausted"]:
+    if target == "quota_exhausted":
         return "quota_exhausted", quota["exhausted_remaining"], quota["exhausted_window"]
-    if is_quota_pause(entry) and (timestamp(entry.last_error_reset_at) or 0) > now and not cache_changed and not cached.get("fetched_at"):
+    entry_reset = timestamp(entry.last_error_reset_at) or 0
+    if is_quota_pause(entry) and entry_reset > now and not cache_changed and (
+        not cached.get("fetched_at") or (preserve_existing_reserve and is_reserve_pause(entry))
+    ):
         if is_auth_pause(entry):
             return "dead", None, "quota_401"
         if is_reserve_pause(entry):
-            return "quota_reserved", math.ceil(timestamp(entry.last_error_reset_at) - now), None
-        return "quota_exhausted", math.ceil(timestamp(entry.last_error_reset_at) - now), None
+            return "quota_reserved", math.ceil(entry_reset - now), None
+        return "quota_exhausted", math.ceil(entry_reset - now), None
     return "ok", None, None
 
 
@@ -366,8 +401,9 @@ def _entry_principal(entry: PooledCredential) -> str:
     return extract_account_identity(entry.access_token).principal_key
 
 
-def _is_rate_limit_shaped(code: Any, reason: Any, message: Any, failure_reason: Any) -> bool:
-    if failure_reason in ("auth", "auth_permanent", FAILURE_REASON_BILLING, FAILURE_REASON_BILLING_UNVERIFIED):
+def _is_hermes_probe_clearable(code: Any, reason: Any, message: Any, failure_reason: Any) -> bool:
+    """Mirror Hermes `auth_codex._is_codex_rate_limit_shaped` so reserve masks any probe-clearable marker."""
+    if failure_reason in ("auth", "auth_permanent"):
         return False
     if code == 429:
         return True
@@ -376,6 +412,12 @@ def _is_rate_limit_shaped(code: Any, reason: Any, message: Any, failure_reason: 
         return True
     normalized_message = str(message or "").lower()
     return any(token in normalized_message for token in ("rate limit", "usage limit", "quota"))
+
+
+def _is_rate_limit_shaped(code: Any, reason: Any, message: Any, failure_reason: Any) -> bool:
+    if failure_reason in (FAILURE_REASON_BILLING, FAILURE_REASON_BILLING_UNVERIFIED):
+        return False
+    return _is_hermes_probe_clearable(code, reason, message, failure_reason)
 
 
 def _capture_runtime_meta(entry: PooledCredential, until: float) -> dict[str, Any]:
@@ -388,6 +430,8 @@ def _capture_runtime_meta(entry: PooledCredential, until: float) -> dict[str, An
     }
     if principal := _entry_principal(entry):
         meta["principal"] = principal
+    if cleared_at := timestamp(entry.status_cleared_at):
+        meta["cleared_at"] = cleared_at
     for key in _POOL_STATUS_EXTRA_FIELDS:
         value = entry.extra.get(key)
         if value is None:
@@ -482,7 +526,16 @@ def _paused(entry: PooledCredential, reason: str, message: str, until: float, no
     )
 
 
-def _reconcile(entry, state, now, sole, unpark_id, *, reserve: dict[str, int | None] | None = None) -> tuple[PooledCredential, bool, str | None, bool]:
+def _reconcile(
+    entry,
+    state,
+    now,
+    sole,
+    unpark_id,
+    *,
+    reserve: dict[str, int | None] | None = None,
+    preserve_existing_reserve: bool = False,
+) -> tuple[PooledCredential, bool, str | None, bool]:
     parked = entry.last_error_reason == PARKED_REASON
     held = state.setdefault("runtime_until", {})
     meta_map = state.setdefault("runtime_meta", {})
@@ -520,7 +573,16 @@ def _reconcile(entry, state, now, sole, unpark_id, *, reserve: dict[str, int | N
     own_refresh_bench = matches_own_refresh_bench(entry, cached)
     native = None if own_refresh_bench else runtime_deadline(entry, sole)
     if not parked and not is_quota_pause(entry) and not own_refresh_bench:
-        _drop_runtime(state, entry.id)
+        current_meta = meta_map.get(entry.id)
+        prev_cleared_at = (timestamp(current_meta.get("cleared_at")) or 0.0) if isinstance(current_meta, dict) else 0.0
+        entry_cleared_at = timestamp(entry.status_cleared_at) or 0.0
+        externally_cleared = (
+            native is None
+            and entry.last_status is None
+            and entry_cleared_at > prev_cleared_at
+        )
+        if native is not None or externally_cleared:
+            _drop_runtime(state, entry.id)
 
     def _runtime_changed() -> bool:
         return state_changed or held.get(entry.id) != before_held or meta_map.get(entry.id) != before_meta
@@ -535,30 +597,31 @@ def _reconcile(entry, state, now, sole, unpark_id, *, reserve: dict[str, int | N
     quota = inspect_quota(cached, now, entry=entry, reserve=reserve)
     active_reserve = bool(reserve and any(type(v) is int and 1 <= v <= 99 for v in reserve.values()))
     if is_quota_pause(entry) and (timestamp(entry.last_error_reset_at) or 0) > now and not cache_changed:
+        if preserve_existing_reserve and is_reserve_pause(entry) and not quota["auth_failed"] and not quota["quota_exhausted"]:
+            return entry, _runtime_changed(), None, False
         if (not is_reserve_pause(entry) or active_reserve) and (
             not cached or not (cached.get("fetched_at") or cached.get("invalidated_at") or quota["auth_failed"])
         ):
             return entry, _runtime_changed(), None, False
     auth_pause = quota["auth_failed"] and borrowed_pool_root(CODEX_PROVIDER_ID) is None
-    exhausted_until = quota["exhausted_until"] or 0
-    reserved_until = quota["reserved_until"] or 0
-    use_reserve = bool(reserved_until and reserved_until > exhausted_until)
-    pause_until = reserved_until if use_reserve else exhausted_until
     runtime = max(native or 0, held.get(entry.id, 0))
     if runtime > now and runtime == native:
-        runtime_rate_limit = _is_rate_limit_shaped(
+        runtime_probe_clearable = _is_hermes_probe_clearable(
             entry.last_error_code, entry.last_error_reason, entry.last_error_message, entry.extra.get("failure_reason"),
         )
     elif runtime > now:
         held_meta = _valid_meta_for(entry, state, runtime)
-        runtime_rate_limit = bool(
-            held_meta and _is_rate_limit_shaped(
+        runtime_probe_clearable = bool(
+            held_meta and _is_hermes_probe_clearable(
                 held_meta.get("code"), held_meta.get("reason"), held_meta.get("message"), held_meta.get("failure_reason"),
             )
         )
     else:
-        runtime_rate_limit = False
-    if not auth_pause and runtime > now and runtime >= pause_until and not (use_reserve and runtime_rate_limit):
+        runtime_probe_clearable = False
+    target, pause_until, use_reserve = _select_pause_target(
+        quota, now, runtime, runtime_probe_clearable=runtime_probe_clearable,
+    )
+    if not auth_pause and target == "runtime":
         if runtime == native:
             _drop_runtime(state, entry.id)
             return entry, _runtime_changed(), None, False
@@ -586,16 +649,18 @@ def _reconcile(entry, state, now, sole, unpark_id, *, reserve: dict[str, int | N
     if pause_until:
         captured = bool(native and native > now and _hold_runtime(state, entry, native))
         changed = _runtime_changed()
+        # Keep the disk marker alive through any masked native cooldown so Hermes never expires and picks early.
+        marker_until = max(pause_until, runtime) if runtime > now else pause_until
         message = PROACTIVE_RESERVE_MESSAGE if use_reserve else f"{PROACTIVE_QUOTA_MSG_PREFIX}{quota['exhausted_window']})"
         if (
             is_quota_pause(entry)
             and entry.last_error_reason == PROACTIVE_QUOTA_REASON
             and entry.last_error_message == message
             and entry.failure_reason is None
-            and entry.last_error_reset_at == pause_until
+            and entry.last_error_reset_at == marker_until
         ):
             return entry, changed, None, captured
-        return _paused(entry, PROACTIVE_QUOTA_REASON, message, pause_until, now), changed, None, captured
+        return _paused(entry, PROACTIVE_QUOTA_REASON, message, marker_until, now), changed, None, captured
     _drop_runtime(state, entry.id)
     changed = _runtime_changed()
     if is_quota_pause(entry):
@@ -657,6 +722,7 @@ def reconcile_pauses(
     unpark_id: str | None = None,
     persist_state: Any = None,
     reserve: dict[str, int | None] | None = None,
+    preserve_existing_reserve: bool = False,
 ) -> bool:
     """Apply only plugin-owned pauses under locked_pool(), preserving every model restriction."""
     if entries is None:
@@ -668,7 +734,9 @@ def reconcile_pauses(
     pre_write_captured = False
     deferred_drops: list[str] = []
     for entry in entries:
-        next_entry, mutated, drop_id, captured = _reconcile(entry, state, now, sole, unpark_id, reserve=reserve)
+        next_entry, mutated, drop_id, captured = _reconcile(
+            entry, state, now, sole, unpark_id, reserve=reserve, preserve_existing_reserve=preserve_existing_reserve,
+        )
         updated.append(next_entry)
         state_changed |= mutated
         if drop_id:

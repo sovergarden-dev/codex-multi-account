@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 _unloaded = threading.Event()
 
 
-def _schedule_refresh(*, opening=False, limited_model=None):
+def _schedule_refresh(*, opening=False, limited_model=None, from_api_call=False):
     home = get_hermes_home()
     with SHARED_RUNTIME.state_lock:
         if _unloaded.is_set():
@@ -39,7 +39,7 @@ def _schedule_refresh(*, opening=False, limited_model=None):
             if get_hermes_home() != home or _unloaded.is_set():
                 return
             settings = read_plugin_settings()
-            refresh_quotas()
+            refreshed = (refresh_quotas() or {}).get("data") or {}
             if _unloaded.is_set():
                 return
             strategy = get_pool_strategy(CODEX_PROVIDER_ID) or STRATEGY_FILL_FIRST
@@ -49,6 +49,15 @@ def _schedule_refresh(*, opening=False, limited_model=None):
                 demand = SHARED_RUNTIME.pending_limits.pop(home, limited_model)
             if demand and settings["auto_redeem_reset"]:
                 maybe_redeem_reset(demand)
+            if (
+                from_api_call
+                and not opening
+                and not demand
+                and not refreshed.get("updated")
+                and not refreshed.get("benches_changed")
+                and not refreshed.get("errors")
+            ):
+                return
             get_pool_overview()
         except Exception:
             logger.warning("Codex background quota check failed", exc_info=True)
@@ -77,6 +86,11 @@ def _after_turn(**_kwargs: Any) -> None:
     _schedule_refresh()
 
 
+def _after_api_request(*, provider=None, **_kwargs: Any) -> None:
+    if provider == CODEX_PROVIDER_ID or (isinstance(provider, str) and provider.startswith("codex-")):
+        _schedule_refresh(from_api_call=True)
+
+
 def _on_request_error(*, provider=None, model=None, status_code=None, session_id=None, api_request_id=None, **_kwargs):
     if provider == CODEX_PROVIDER_ID and status_code == 429 and model and session_id and api_request_id:
         _schedule_refresh(limited_model=model)
@@ -92,6 +106,7 @@ def register(ctx: Any) -> None:
     _unloaded.clear()
     ctx.register_hook("on_session_open", _on_session_open)
     ctx.register_hook("post_llm_call", _after_turn)
+    ctx.register_hook("post_api_request", _after_api_request)
     ctx.register_hook("api_request_error", _on_request_error)
     ctx.register_command(
         "codex-pool",
