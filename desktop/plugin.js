@@ -43,12 +43,13 @@ import {
 
 const PLUGIN_ID = 'codex-multi-account'
 const PROTOCOL = 9
-const DESKTOP_VERSION = '1.6.0'
+const DESKTOP_VERSION = '1.6.1'
 const SETTINGS_PAGE_ID = 'accounts'
 const QUERY_ROOT = ['plugin', PLUGIN_ID, 'state']
 const REFRESH_INTERVAL_PRESETS = [1, 3, 5, 10, 15, 30, 60]
 const LOW_QUOTA_WARN_PCT = 10
 const PREFETCH_COOLDOWN_MS = 30_000
+const DIALOG_MAX_HEIGHT_CLASS = 'max-h-[90vh]'
 const lastPrefetchByProfile = new Map()
 const pendingUpdates = new Map()
 
@@ -277,7 +278,7 @@ const MESSAGES = {
     reserveSaveBtn: 'Save %',
     reserveFloorHint: pct => `Reserve floor <=${pct}%`,
     reserveInvalidPct: 'Enter a whole number between 1 and 99.',
-    reserveCaveat: 'Usage is checked on each refresh cycle (quota_refresh_minutes), during Codex runs, on session open and after turns, tightening to 1 minute as remaining quota nears your target. An already-running single turn with multiple tool calls keeps its current account until the turn ends or hits HTTP 429, while new turns, chats and subagents skip reserved accounts. If every pooled account is off or reserved, Hermes can fall back to the single primary login.',
+    reserveCaveat: 'Usage is checked on each refresh cycle (quota_refresh_minutes), during Codex runs, on session open and after turns, tightening to 1 minute during active Codex traffic when a reserve floor is enabled (30 seconds near the floor). An already-running single turn with multiple tool calls keeps its current account until the turn ends or hits HTTP 429, while new turns, chats and subagents skip reserved accounts. If every pooled account is off or reserved, Hermes can fall back to the single primary login.',
     languageTitle: 'Plugin Interface Language',
     languageDesc: 'Choose Vietnamese or English for this Codex Multi-Account management page and dialogs.',
     languageChoices: {
@@ -600,7 +601,7 @@ const MESSAGES = {
     reserveSaveBtn: 'Lưu %',
     reserveFloorHint: pct => `Ngưỡng giữ lại <=${pct}%`,
     reserveInvalidPct: 'Hãy nhập số nguyên từ 1 đến 99.',
-    reserveCaveat: 'Hạn mức được kiểm tra theo chu kỳ làm mới (quota_refresh_minutes), trong lúc chạy Codex, khi mở phiên và sau mỗi lượt chat, tự rút về 1 phút khi gần chạm ngưỡng giữ lại. Một lượt chat đang chạy dở nhiều bước gọi công cụ vẫn giữ tài khoản hiện tại đến khi kết thúc lượt hoặc gặp HTTP 429, còn lượt mới, phiên mới và subagent sẽ tự bỏ qua tài khoản chạm ngưỡng. Nếu mọi tài khoản trong Pool đều tắt hoặc chạm ngưỡng giữ lại, Hermes có thể quay về tài khoản đăng nhập gốc.',
+    reserveCaveat: 'Hạn mức được kiểm tra theo chu kỳ làm mới (quota_refresh_minutes), trong lúc chạy Codex, khi mở phiên và sau mỗi lượt chat, tự rút về 1 phút trong lúc chạy Codex khi bật ngưỡng giữ lại (30 giây khi gần ngưỡng). Một lượt chat đang chạy dở nhiều bước gọi công cụ vẫn giữ tài khoản hiện tại đến khi kết thúc lượt hoặc gặp HTTP 429, còn lượt mới, phiên mới và subagent sẽ tự bỏ qua tài khoản chạm ngưỡng. Nếu mọi tài khoản trong Pool đều tắt hoặc chạm ngưỡng giữ lại, Hermes có thể quay về tài khoản đăng nhập gốc.',
     languageTitle: 'Ngôn ngữ trang quản lý Plugin',
     languageDesc: 'Chọn Tiếng Việt hoặc Tiếng Anh cho toàn bộ nút bấm, giải thích và hộp thoại trong trang Codex Multi-Account.',
     languageChoices: {
@@ -844,10 +845,18 @@ function resolveQuotaTone(remaining, reserveFloorPct, uncertain) {
   const hasReserve = typeof reserveFloorPct === 'number' && reserveFloorPct >= 1 && reserveFloorPct <= 99
   if (uncertain) return { tone: 'uncertain', fillColor: 'var(--ui-text-tertiary)', textColor: 'var(--ui-text-secondary)' }
   if (remaining <= 0 || (!hasReserve && remaining <= LOW_QUOTA_WARN_PCT)) {
-    return { tone: 'danger', fillColor: 'var(--dt-destructive)', textColor: 'var(--dt-destructive)' }
+    return {
+      tone: 'danger',
+      fillColor: 'var(--ui-red, #cf2d56)',
+      textColor: 'color-mix(in srgb, var(--ui-red, #cf2d56) 90%, var(--ui-text-primary))'
+    }
   }
   if (hasReserve && remaining <= reserveFloorPct + LOW_QUOTA_WARN_PCT) {
-    return { tone: 'warn', fillColor: 'var(--ui-status-warning)', textColor: 'var(--ui-status-warning)' }
+    return {
+      tone: 'warn',
+      fillColor: 'var(--ui-status-warning, #f59e0b)',
+      textColor: 'color-mix(in srgb, var(--ui-status-warning, #f59e0b) 80%, var(--ui-text-primary))'
+    }
   }
   return { tone: 'ok', fillColor: 'var(--ui-green)', textColor: 'var(--ui-text-primary)' }
 }
@@ -936,7 +945,7 @@ function QuotaBar({ label, shortLabel, applicable, usedPct, resetIso, fetchedAt,
     ),
     remaining !== null && h('div', {
       role: 'meter', 'aria-label': label, 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': remaining,
-      'aria-valuetext': summary, 'data-quota-tone': toneInfo.tone, title,
+      'aria-valuetext': uncertain ? `${summary} · ${copy.pendingTag}` : summary, 'data-quota-tone': toneInfo.tone, title,
       className: 'relative w-full overflow-hidden rounded-full',
       style: { height: '7px', backgroundColor: 'var(--ui-stroke-secondary)' }
     },
@@ -1021,8 +1030,11 @@ function ChatModelBanner({ chatModel, accounts, busy, copy, onActivate }) {
     {
       className: cn(
         'flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-(--ui-stroke-secondary) px-3 py-2 text-xs',
-        isHealthyCodex ? 'bg-(--ui-bg-secondary)/40' : 'bg-(--ui-bg-secondary)'
-      )
+        !isHealthyCodex && 'bg-(--ui-bg-secondary)'
+      ),
+      style: isHealthyCodex
+        ? { backgroundColor: 'color-mix(in srgb, var(--ui-bg-secondary) 40%, transparent)' }
+        : undefined
     },
     h(
       'div',
@@ -1406,7 +1418,7 @@ function AddAccountDialog({ ctx, open, onClose, targetAccount, onSuccess, copy, 
     { open, onOpenChange: next => !next && void handleCancel() },
     h(
       DialogContent,
-      { className: 'max-h-[90vh] max-w-lg' },
+      { className: cn(DIALOG_MAX_HEIGHT_CLASS, 'max-w-lg') },
       h(
         DialogHeader,
         null,
@@ -2055,7 +2067,7 @@ function PingDialog({ account, initial, pool, ctx, copy, lang, onClose, onSaved,
   })
   const fieldClass = 'w-full min-w-0 rounded-md border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary) px-2 py-2 text-sm'
   return h(Dialog, { open: true, onOpenChange: shown => !shown && !saving && onClose() },
-    h(DialogContent, { className: 'max-h-[90vh] max-w-sm' },
+    h(DialogContent, { className: cn(DIALOG_MAX_HEIGHT_CLASS, 'max-w-sm') },
       h(DialogHeader, null,
         h(DialogTitle, { className: 'break-all' }, 'Auto-ping · ' + account.label),
         h(DialogDescription, null, mode === 'schedule' ? copy.scheduleHelp : copy.pingHelp)
@@ -2208,7 +2220,8 @@ function AccountCard({
   const isNextPriority = account.status === 'ok' && !account.model_blocked && account.index === nextSlot
   const ping = account.auto_ping
   const pingMeta = pingStateMeta(account, enabled, ping, copy)
-  const pingLabel = 'Auto-ping · ' + account.label
+  const controlLabel = hasDuplicateLabel ? `${account.label} (#${account.index})` : account.label
+  const pingLabel = 'Auto-ping · ' + controlLabel
   const q = account.quota || {}
   const bankedResets = typeof q.banked_resets === 'number' ? q.banked_resets : 0
   const details = Array.isArray(q.details) ? q.details : []
@@ -2250,7 +2263,7 @@ function AccountCard({
       : {
           backgroundColor: 'transparent',
           borderColor: 'var(--ui-stroke-secondary)',
-          color: pingMeta.state === 'stopped' ? 'var(--ui-text-secondary)' : 'var(--ui-text-tertiary)'
+          color: 'var(--ui-text-secondary)'
         }
 
   return h(
@@ -2356,7 +2369,7 @@ function AccountCard({
             h('span', {
               'aria-hidden': true,
               className: 'size-1.5 rounded-full',
-              style: { backgroundColor: pingMeta.state === 'active' ? 'var(--ui-green)' : 'var(--ui-status-warning)' }
+              style: { backgroundColor: pingMeta.state === 'active' ? 'var(--ui-green)' : 'var(--ui-status-warning, #f59e0b)' }
             }),
           h('span', null, pingMeta.word)
         ),
@@ -2365,10 +2378,10 @@ function AccountCard({
           {
             type: 'button',
             role: 'switch',
-            'aria-label': copy.enableAccount(account.label),
+            'aria-label': copy.enableAccount(controlLabel),
             'aria-checked': enabled,
             disabled: busy || !compatible || isDead,
-            title: copy.enableAccount(account.label),
+            title: copy.enableAccount(controlLabel),
             className: cn(
               'inline-flex h-7 w-12 shrink-0 items-center rounded-full border p-1 transition-colors disabled:opacity-50',
               enabled ? 'justify-end' : 'justify-start'
@@ -2730,7 +2743,7 @@ function PoolDetails({ data, lang, copy }) {
     incompatible && h('p', { className: 'text-destructive', role: 'alert' }, copy.restart),
     h('details', null,
       h('summary', { className: 'cursor-pointer text-sm text-foreground' }, copy.history),
-      h('div', { className: 'mt-2 grid max-h-60 gap-2 overflow-auto' },
+      h('div', { className: 'mt-2 grid gap-2 overflow-auto', style: { maxHeight: '15rem' } },
         history.length === 0 && copy.historyEmpty,
         ...history.map((event, index) =>
           h('div', { key: index, className: 'flex flex-wrap gap-3 tabular-nums' },
@@ -2936,11 +2949,12 @@ function ProfileSettings({ ctx, activeProfile }) {
   })
 
   const accounts = Array.isArray(data.accounts) ? data.accounts : []
+  const duplicateLabels = useMemo(() => duplicateLabelSet(accounts), [accounts])
 
   if (stateQuery.isLoading) {
     return h(
       'div',
-      { className: 'grid min-h-60 place-items-center py-12' },
+      { className: 'grid place-items-center py-12', style: { minHeight: '15rem' } },
       h(Loader, null)
     )
   }
@@ -2991,7 +3005,6 @@ function ProfileSettings({ ctx, activeProfile }) {
     ? REFRESH_INTERVAL_PRESETS
     : [...REFRESH_INTERVAL_PRESETS, currentRefreshMin].sort((a, b) => a - b)
   const nextToggleLang = lang === 'vi' ? 'en' : 'vi'
-  const duplicateLabels = useMemo(() => duplicateLabelSet(accounts), [accounts])
   const activeReserveParts = [
     reserve5hPct && `${copy.sessionShort} ${reserve5hPct}%`,
     reserve7dPct && `${copy.weeklyShort} ${reserve7dPct}%`
@@ -3005,7 +3018,7 @@ function ProfileSettings({ ctx, activeProfile }) {
 
   return h(
     'div',
-    { className: 'mx-auto grid max-w-4xl gap-3 pb-16 pt-1' },
+    { className: 'mx-auto grid gap-3 pt-1', style: { maxWidth: '56rem', paddingBottom: '4rem' } },
     h(
       'div',
       { className: 'flex flex-wrap items-center justify-between gap-3' },
@@ -3111,7 +3124,7 @@ function ProfileSettings({ ctx, activeProfile }) {
             className: 'flex flex-wrap items-center gap-2 rounded-lg border border-(--ui-stroke-secondary) px-3 py-1.5 text-xs',
             style: { backgroundColor: 'var(--ui-bg-secondary)', color: 'var(--ui-text-primary)' }
           },
-          h('span', { 'aria-hidden': true, className: 'size-1.5 rounded-full', style: { backgroundColor: 'var(--ui-status-warning)' } }),
+          h('span', { 'aria-hidden': true, className: 'size-1.5 rounded-full', style: { backgroundColor: 'var(--ui-status-warning, #f59e0b)' } }),
           h('span', { className: 'font-medium' }, copy.activeReserveLabel + ':'),
           h('span', { className: 'tabular-nums', style: { color: 'var(--ui-text-secondary)' } }, activeReserveParts.join(' · '))
         ),
@@ -3130,7 +3143,10 @@ function ProfileSettings({ ctx, activeProfile }) {
     accounts.length === 0
       ? h(
           'div',
-          { className: 'rounded-xl border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary)/40 p-6' },
+          {
+            className: 'rounded-xl border border-(--ui-stroke-secondary) p-6',
+            style: { backgroundColor: 'color-mix(in srgb, var(--ui-bg-secondary) 40%, transparent)' }
+          },
           h(EmptyState, {
             title: copy.emptyTitle,
             description: copy.emptyDesc
@@ -3180,7 +3196,7 @@ function ProfileSettings({ ctx, activeProfile }) {
     h(Separator, null),
     h(
       'div',
-      { className: 'grid divide-y divide-(--ui-stroke-secondary)' },
+      { className: 'grid divide-y divide-border/50' },
       h(ListRow, {
         title: copy.strategyTitle,
         description: copy.strategyDesc,

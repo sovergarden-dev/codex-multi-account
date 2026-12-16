@@ -45,7 +45,9 @@ function fixture() {
 
 async function mount(t, state = fixture(), respond = () => state, opts = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity }, mutations: { gcTime: Infinity } } })
-  client.setQueryData(['plugin', 'codex-multi-account', 'state', 'default'], state)
+  if (opts.preseed !== false) {
+    client.setQueryData(['plugin', 'codex-multi-account', 'state', 'default'], state)
+  }
   const calls = []
   const notices = []
   const opened = []
@@ -88,8 +90,8 @@ async function mount(t, state = fixture(), respond = () => state, opts = {}) {
     },
     CopyButton: ({ label, disabled }) => h('button', { type: 'button', disabled }, label), Dialog: ({ open, children }) => open ? h('div', null, children) : null,
     DialogContent: ({ className, children }) => h('div', { 'data-dialog-content': true, className }, children), DialogDescription: box, DialogFooter: box, DialogHeader: box, DialogTitle: box,
-    EmptyState: box, ErrorState: ({ title }) => h('div', null, title), Input: props => h('input', props),
-    ListRow: ({ title, description, hint, action, children }) => h('div', null, title, description, hint, action, children), Loader: box,
+    EmptyState: box, ErrorState: ({ title, description, children }) => h('div', { 'data-error-state': true }, title, description, children), Input: props => h('input', props),
+    ListRow: ({ title, description, hint, action, children }) => h('div', null, title, description, hint, action, children), Loader: () => h('div', { 'data-loader': true }),
     MODEL_MENU_ROW_AREA: 'model-menu', PALETTE_AREA: 'palette', STATUSBAR_AREAS: { right: 'right' },
     Select: ({ value, onValueChange }) => {
       const choices = ['browser', 'device_code', 'json'].includes(value) ? ['browser', 'json', 'device_code']
@@ -102,7 +104,7 @@ async function mount(t, state = fixture(), respond = () => state, opts = {}) {
     icons: {},
     isSubmitEnter: e => e.key === 'Enter' && !Boolean(e.nativeEvent?.isComposing || e.isComposing) && e.nativeEvent?.keyCode !== 229 && e.keyCode !== 229,
     pluginSettingsHref: s => s, relativeTime: () => 'now',
-    queryClient: client, useI18n: () => ({ locale: opts.appLocale ?? state.settings.ui_language }), useQuery, useQueryClient,
+    queryClient: client, useI18n: () => ({ locale: opts.appLocale ?? state?.settings?.ui_language ?? 'en' }), useQuery, useQueryClient,
     useMutation, useValue: source => source.get()
   }
   const entry = fs.readFileSync(path.join(__dirname, '..', 'desktop', 'plugin.js'), 'utf8')
@@ -1168,7 +1170,7 @@ test('RedeemResetDialog allows unforced confirm when quota.quota_exhausted is tr
   await click('Cancel')
 })
 
-test('Desktop EN and VI message dictionaries keep full key parity including nested objects', () => {
+test('Desktop EN and VI message dictionaries keep full key parity excluding locale-specific quotaErrors entries', () => {
   const entry = fs.readFileSync(path.join(__dirname, '..', 'desktop', 'plugin.js'), 'utf8')
   const match = entry.match(/const MESSAGES = (\{[\s\S]*?\n\})\n/)
   assert.ok(match, 'MESSAGES definition found')
@@ -1241,7 +1243,7 @@ test('dead HTTP 401 and parked cards omit quota meters, keep single 401 callout,
   assert.match(text(), /Off · slot #2/)
 })
 
-test('reserve markers, amber vs red vs uncertain quota tones, and duplicate label emails render accurately', async t => {
+test('reserve markers, amber vs red vs uncertain quota tones, and duplicate label controls render accurately', async t => {
   const data = fixture()
   data.settings.reserve_5h_enabled = true
   data.settings.reserve_5h_pct = 10
@@ -1249,24 +1251,53 @@ test('reserve markers, amber vs red vs uncertain quota tones, and duplicate labe
   data.settings.reserve_7d_pct = 6
   data.accounts = [
     { ...data.accounts[0], id: 'dup-1', index: 1, label: 'Work', email: 'one@example.com', status: 'quota_reserved', status_detail: '5h', quota: { session_used_pct: 90, weekly_used_pct: 94, reserved_floor_pct: 10 } },
-    { ...data.accounts[1], id: 'dup-2', index: 2, label: 'work ', email: 'two@example.com', status: 'ok', quota: { session_used_pct: 82, weekly_used_pct: 100 } },
-    { id: 'uniq-3', index: 3, label: 'Solo', email: 'solo@example.com', status: 'ok', quota: { session_used_pct: 50, weekly_used_pct: 30, uncertain: true }, model_cooldowns: [] }
+    { ...data.accounts[1], id: 'dup-2', index: 2, label: 'work ', email: 'two@example.com', status: 'ok', quota: { session_used_pct: 82, weekly_used_pct: 50 } },
+    { id: 'uniq-3', index: 3, label: 'Solo', email: 'solo@example.com', status: 'ok', quota: { session_used_pct: 50, weekly_used_pct: 30, uncertain: true }, model_cooldowns: [] },
+    { id: 'exh-4', index: 4, label: 'Exhausted', email: 'exh@example.com', status: 'quota_exhausted', status_detail: '7d', quota: { session_used_pct: 40, weekly_used_pct: 100 }, model_cooldowns: [] }
   ]
-  data.summary = { ...data.summary, total: 3, enabled: 3, eligible: 2, quota_reserved: 1, next_slot: 2 }
+  data.summary = { ...data.summary, total: 4, enabled: 4, eligible: 2, quota_reserved: 1, quota_exhausted: 1, next_slot: 2 }
   await mount(t, data)
   const reserveStrip = document.querySelector('[data-active-reserve]')
   assert.ok(reserveStrip)
   assert.match(reserveStrip.textContent, /5 hours 10% · Week 6%/)
   const meters = [...document.querySelectorAll('[role=meter]')]
-  assert.equal(meters.length, 6)
-  assert.deepEqual(meters.map(el => el.getAttribute('data-quota-tone')), ['warn', 'warn', 'warn', 'danger', 'uncertain', 'uncertain'])
+  assert.equal(meters.length, 8)
+  assert.deepEqual(meters.map(el => el.getAttribute('data-quota-tone')), ['warn', 'warn', 'warn', 'ok', 'uncertain', 'uncertain', 'ok', 'danger'])
   assert.equal(meters[0].querySelector('[data-reserve-marker="10"]').style.left, '10%')
   assert.equal(meters[1].querySelector('[data-reserve-marker="6"]').style.left, '6%')
   assert.match(meters[0].getAttribute('title'), /At reserve floor/)
   assert.match(meters[2].getAttribute('title'), /8% above floor/)
+  assert.equal(meters[0].getAttribute('aria-valuetext'), '10% left')
+  assert.equal(meters[4].getAttribute('aria-valuetext'), '50% left · Pending')
+  assert.equal(meters[5].getAttribute('aria-valuetext'), '70% left · Pending')
   const card1Header = document.querySelector('[data-account-rank="1"]').parentElement.textContent
   const card3Header = document.querySelector('[data-account-rank="3"]').parentElement.textContent
   assert.match(card1Header, /one@example\.com/)
   assert.doesNotMatch(card3Header, /solo@example\.com/)
   assert.match(document.querySelector('[data-account-rank="3"]').closest('.rounded-xl').querySelector('details[data-account-actions]').textContent, /solo@example\.com/)
+  assert.ok(document.querySelector('button[aria-label="Auto-ping · Work (#1)"]'))
+  assert.ok(document.querySelector('button[aria-label="Auto-ping · work  (#2)"]'))
+  assert.ok(document.querySelector('button[role=switch][aria-label="Enable account Work (#1)"]'))
+  assert.ok(document.querySelector('button[role=switch][aria-label="Enable account work  (#2)"]'))
+  assert.ok(document.querySelector('button[aria-label="Auto-ping · Solo"]'))
+  assert.ok(document.querySelector('button[role=switch][aria-label="Enable account Solo"]'))
+})
+
+test('cold-start mount transitions cleanly from loading to accounts to error state without hook order errors', async t => {
+  const data = fixture()
+  const initialFetch = Promise.withResolvers()
+  let failNext = false
+  const { client, text } = await mount(t, undefined, () => {
+    if (failNext) return Promise.reject(new Error('backend offline'))
+    return initialFetch.promise
+  }, { preseed: false, appLocale: 'en' })
+  assert.ok(document.querySelector('[data-loader]'))
+  await act(async () => initialFetch.resolve(data))
+  await waitForUi(() => document.querySelectorAll('[role=meter]').length === 4)
+  assert.match(text(), /alice/)
+  failNext = true
+  await act(async () => client.invalidateQueries({ queryKey: ['plugin', 'codex-multi-account', 'state', 'default'] }))
+  await waitForUi(() => Boolean(document.querySelector('[data-error-state]')))
+  assert.match(text(), /Could not load Codex Multi-Account pool/)
+  assert.match(text(), /backend offline/)
 })
