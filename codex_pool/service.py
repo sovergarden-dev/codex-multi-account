@@ -706,7 +706,7 @@ def _commit_refresh_result(
             if principal:
                 data["principal"] = principal
             cache[entry.id] = {**data, "started_at": started}
-            auto_ping.confirm_from_usage(latest, live, effective_current, cache[entry.id])
+            auto_ping.on_usage(latest, live, effective_current, cache[entry.id])
         save_plugin_state(latest)
         return ("error" if error else "updated"), error
 

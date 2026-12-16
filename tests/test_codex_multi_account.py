@@ -2140,6 +2140,11 @@ class CodexMultiAccountSuite(unittest.TestCase):
         )
         return replace(usage, fetched_at=stamp, windows=windows, raw=raw)
 
+    def _sample_resetting_in(self, now, used, weekly, seconds):
+        sample = self._sample(now, used, weekly)
+        reset = datetime.fromtimestamp(now + seconds, UTC)
+        return replace(sample, windows=tuple(replace(w, reset_at=reset) if w.label == "Session" else w for w in sample.windows))
+
     def test_ping_retries_only_the_failed_account_and_stops_on_shared_write_failure(self):
         ping, first, second = self._ping_setup()
         self.assertTrue(ping.configure(second, mode="reset", model="small")["ok"])
@@ -2220,13 +2225,20 @@ class CodexMultiAccountSuite(unittest.TestCase):
     def test_ping_blocks_unsafe_accounts_and_conflicting_updates(self):
         ping, first, _ = self._ping_setup()
         moment = int(time.time()) + 1
+        cases = ((0, 100, 18000, "weekly"), (0, None, 18000, "quota"), (0, 30, 7200, "quota"), (3, 10, 18000, "active"))
         with patch.object(ping, "send_ping") as send:
-            for i, (used, weekly, length) in enumerate(((0, 100, 18000), (0, None, 18000), (0, 30, 7200), (3, 10, 18000))):
+            for i, (used, weekly, length, reason) in enumerate(cases):
                 now = moment + 180 * i
+                self.assertTrue(ping.configure(first, mode="off")["ok"])
                 self.assertTrue(ping.configure(first, mode="reset", model="small", consent=True)["ok"])
-                with patch("time.time", return_value=now), patch.object(service, "fetch_account_usage", return_value=self._sample(now, used, weekly, length)):
+                sample = self._sample(now, used, weekly, length)
+                with patch("time.time", return_value=now), patch.object(service, "fetch_account_usage", return_value=sample) as fetch:
                     ping.tick()
-                send.assert_not_called()
+                with self.subTest(reason=reason, used=used, weekly=weekly):
+                    fetch.assert_called_once()
+                    cfg = service.load_plugin_state()["auto_ping"][first]
+                    self.assertEqual(cfg["reason"], reason)
+                    self.assertGreater(cfg["next"], now)
             with patch.object(ping, "borrowed_pool_root", return_value=self.case_dir):
                 self.assertFalse(ping.configure(first, mode="reset", model="small", consent=True)["ok"])
                 ping.tick()
@@ -2235,6 +2247,167 @@ class CodexMultiAccountSuite(unittest.TestCase):
                 ping.tick()
                 usage.assert_not_called()
             send.assert_not_called()
+
+    def test_ping_reconciles_stale_forecast_waits_on_fresh_quota_and_preserves_invariants(self):
+        ping, key, _ = self._ping_setup()
+        base = int(time.time()) + 1
+        clock = {"now": base}
+        reading = {"sample": (0, 100, 18000)}
+
+        def fetch(*args, **kwargs):
+            return self._sample_resetting_in(time.time(), *reading["sample"])
+
+        def refresh(at, *sample):
+            clock["now"] = at
+            reading["sample"] = sample
+            service.refresh_quotas(entry_id=key, force=True)
+            return service.load_plugin_state()["auto_ping"][key]
+
+        def tick(at):
+            clock["now"] = at
+            ping.tick()
+
+        def forecast(**fields):
+            state = service.load_plugin_state()
+            cfg = {k: v for k, v in state["auto_ping"][key].items() if k != "verify"}
+            state["auto_ping"][key] = {**cfg, "reason": "weekly", "next": base + 40000, **fields}
+            service.save_plugin_state(state)
+
+        with (
+            patch("time.time", side_effect=lambda: clock["now"]),
+            patch.object(service, "fetch_account_usage", side_effect=fetch),
+            patch.object(ping, "send_ping", return_value="answered") as send,
+        ):
+            tick(base)
+            cfg = service.load_plugin_state()["auto_ping"][key]
+            identity = {name: cfg[name] for name in ("generation", "revision", "armed")}
+            self.assertEqual((cfg["reason"], cfg["next"]), ("weekly", base + 604800))
+
+            cfg = refresh(base + 600, 100, 16, 2400)
+            self.assertEqual((cfg["reason"], cfg["next"]), ("active", base + 3000))
+            self.assertEqual({name: cfg[name] for name in identity}, identity)
+
+            cfg = refresh(base + 800, 100, 100, 2400)
+            self.assertEqual((cfg["reason"], cfg["next"]), ("active", base + 3000))
+
+            cfg = refresh(base + 1000, 0, 16, 18000)
+            self.assertEqual(cfg["next"], base + 1000)
+            self.assertNotIn("reason", cfg)
+            tick(base + 1000)
+            send.assert_not_called()
+            tick(base + 1061)
+            send.assert_called_once()
+
+            now = base + 2000
+            forecast(last=now - 3600)
+            cfg = refresh(now, 0, 16, 18000)
+            self.assertEqual((cfg["reason"], cfg["next"]), ("interval", cfg["last"] + ping.WINDOW))
+
+            forecast(last=now - 100000)
+            state = service.load_plugin_state()
+            state["redemption"] = {"id": key, "at": now + 70, "until": now + 3600, "status": "reset"}
+            service.save_plugin_state(state)
+            cfg = refresh(now + 100, 0, 16, 18000)
+            self.assertEqual((cfg["reason"], cfg["next"]), ("reset_pending", now + 190))
+
+            state = service.load_plugin_state()
+            state["redemption"] = {}
+            service.save_plugin_state(state)
+            refresh(now + 100, 0, 16, 18000)
+            forecast(last=now - 100000)
+            entry = load_pool("openai-codex").entries()[0]
+            stale = {"fetched_at": service.load_plugin_state()["auto_ping"][key]["armed"] - 1}
+            cases = (
+                ("control", {}, {}, {}, True),
+                ("paused", {}, {"pings_paused": True}, {}, False),
+                ("verifying", {"verify": True}, {}, {}, False),
+                ("other owner", {"owner": "another-owner"}, {}, {}, False),
+                ("schedule", {"mode": "schedule"}, {}, {}, False),
+                ("parked", {}, {"parked_ids": [key]}, {}, False),
+                ("stale quota", {}, {}, stale, False),
+            )
+            for name, cfg_change, state_change, quota_change, moves in cases:
+                with self.subTest(case=name):
+                    state = service.load_plugin_state()
+                    state["auto_ping"][key].update(cfg_change)
+                    state.update(state_change)
+                    before = dict(state["auto_ping"][key])
+                    ping.on_usage(state, entry, {}, {**state["quota_cache"][key], **quota_change})
+                    self.assertEqual(state["auto_ping"][key] != before, moves)
+
+    def test_ping_failed_attempt_stays_unconfirmed_while_an_answered_one_confirms(self):
+        ping, key, _ = self._ping_setup()
+        clock = {"now": int(time.time()) + 100}
+        entry = load_pool("openai-codex").entries()[0]
+        with (
+            patch("time.time", side_effect=lambda: clock["now"]),
+            patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._sample_resetting_in(time.time(), 5, 30, 17940)),
+        ):
+            for result, confirmed in (("failed", False), ("answered", True)):
+                with self.subTest(result=result):
+                    sent = clock["now"] - 60
+                    state = service.load_plugin_state()
+                    state["auto_ping"][key].update(
+                        last=sent, result=result, confirmed=False, sent_requests=entry.request_count, verify=True,
+                    )
+                    service.save_plugin_state(state)
+                    service.refresh_quotas(entry_id=key, force=True)
+                    self.assertEqual(service.load_plugin_state()["auto_ping"][key]["confirmed"], confirmed)
+                    clock["now"] += 1000
+
+    def test_ping_logs_allowlisted_failure_diagnostics_without_leaking_secrets(self):
+        ping, key, _ = self._ping_setup()
+        token = load_pool("openai-codex").entries()[0].access_token
+        hostile = 'data: {"type":"response.failed","error":{"code":"sk-live-SECRET","message":"leak user@example.com"}}'
+        cases = (
+            (429, [], "limited", ("Auto-ping limited", "stage=http", "http=429")),
+            (502, [], "failed", ("Auto-ping failed", "stage=http", "http=502")),
+            (401, [], "failed", ("http=401",)),
+            (200, ['data: {"type":"response.failed","response":{"error":{"code":"server_error","message":"boom"}}}'], "failed",
+             ("stage=sse", "http=200", "event=response.failed", "code=server_error")),
+            (200, [hostile], "failed", ("event=response.failed", "code=other")),
+            (200, ['data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}'], "failed",
+             ("event=response.incomplete", "code=max_output_tokens")),
+            (200, ["data: [DONE]"], "unknown", ("Auto-ping unknown", "event=missing_completion", "code=none")),
+            (200, ["data: {broken"], "unknown", ("event=invalid_json",)),
+        )
+        for status, lines, expected, fragments in cases:
+            with self.subTest(status=status, lines=lines):
+                client = unittest.mock.MagicMock()
+                response = client.__enter__.return_value.stream.return_value.__enter__.return_value
+                response.status_code = status
+                response.iter_lines.return_value = lines
+                with patch.object(ping.httpx, "Client", return_value=client), self.assertLogs(ping.logger, level="WARNING") as logged:
+                    self.assertEqual(ping.send_ping(token, "small"), expected)
+                message = logged.records[0].getMessage()
+                self.assertEqual(len(logged.records), 1)
+                self.assertRegex(message, r"slot=\? .*elapsed_ms=\d+$")
+                for fragment in fragments:
+                    self.assertIn(fragment, message)
+                for secret in (token, "SECRET", "user@example.com", "boom"):
+                    self.assertNotIn(secret, message)
+
+        completed = 'data: {"type":"response.completed","response":{"status":"completed"}}'
+        client = unittest.mock.MagicMock()
+        response = client.__enter__.return_value.stream.return_value.__enter__.return_value
+        response.status_code = 200
+        response.iter_lines.return_value = [completed]
+        with patch.object(ping.httpx, "Client", return_value=client), self.assertNoLogs(ping.logger, level="WARNING"):
+            self.assertEqual(ping.send_ping(token, "small"), "answered")
+
+        base = int(time.time()) + 1
+        with (
+            patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._sample(time.time())),
+            patch.object(ping, "send_ping", side_effect=OSError("lost reply sk-live-SECRET")),
+            self.assertLogs(ping.logger, level="WARNING") as logged,
+        ):
+            for now in (base, base + 61):
+                with patch("time.time", return_value=now):
+                    ping.tick()
+        message = logged.records[0].getMessage()
+        self.assertEqual(len(logged.records), 1)
+        self.assertRegex(message, r"^Auto-ping response unavailable \(OSError\) slot=1 stage=transport elapsed_ms=\d+$")
+        self.assertEqual(service.load_plugin_state()["auto_ping"][key]["result"], "unknown")
 
     def test_ping_short_request_stays_on_the_selected_account_after_a_429(self):
         ping, first, _ = self._ping_setup()

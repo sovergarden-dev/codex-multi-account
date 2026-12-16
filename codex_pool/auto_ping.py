@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from contextvars import copy_context
+from contextvars import ContextVar, copy_context
 from datetime import datetime
 
 import httpx
@@ -33,6 +33,16 @@ SAMPLE = 60
 SAMPLE_GAP = 30
 RETRY = 15 * 60
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_PING_SLOT: ContextVar[str] = ContextVar("codex_auto_ping_slot", default="?")
+_STREAM_EVENTS = frozenset({
+    "error", "response.failed", "response.incomplete", "response.cancelled", "response.completed",
+    "invalid_json", "invalid_event", "missing_completion",
+})
+_ERROR_CODES = frozenset({
+    "server_error", "rate_limit_exceeded", "insufficient_quota", "invalid_request_error", "authentication_error",
+    "invalid_api_key", "permission_error", "model_not_found", "context_length_exceeded", "content_filter",
+    "max_output_tokens", "timeout", "overloaded", "bad_gateway", "service_unavailable", "stream_error",
+})
 logger = logging.getLogger(__name__)
 
 
@@ -310,7 +320,26 @@ def configure(key, *, mode, model="", expected_model=None, expected_revision=Non
     return {"ok": True}
 
 
-def stream_result(lines):
+def _tag(value, allowed):
+    if not value:
+        return "none"
+    return value if isinstance(value, str) and value in allowed else "other"
+
+
+def _error_code(event):
+    response = event.get("response")
+    errors = [event.get("error")]
+    if isinstance(response, dict):
+        errors.append(response.get("error"))
+    for error in errors:
+        if isinstance(error, dict):
+            return error.get("code") or error.get("type")
+    details = response.get("incomplete_details") if isinstance(response, dict) else None
+    return details.get("reason") if isinstance(details, dict) else None
+
+
+def _parse_stream(lines):
+    """Return the outcome with allowlisted event and error tags that are safe to log."""
     completed = False
     for line in lines:
         if not line.startswith("data:"):
@@ -321,18 +350,28 @@ def stream_result(lines):
         try:
             event = json.loads(payload)
         except ValueError:
-            return "unknown"
+            return "unknown", "invalid_json", "none"
         if not isinstance(event, dict):
-            return "unknown"
+            return "unknown", "invalid_event", "none"
         kind = event.get("type")
         if event.get("error") or kind in ("error", "response.failed", "response.incomplete", "response.cancelled"):
-            return "failed"
+            return "failed", _tag(kind or "error", _STREAM_EVENTS), _tag(_error_code(event), _ERROR_CODES)
         if kind == "response.completed":
             response = event.get("response")
             if not isinstance(response, dict) or response.get("status") != "completed" or response.get("error"):
-                return "unknown"
+                return "unknown", "response.completed", _tag(_error_code(event), _ERROR_CODES)
             completed = True
-    return "answered" if completed else "unknown"
+    if completed:
+        return "answered", "response.completed", "none"
+    return "unknown", "missing_completion", "none"
+
+
+def stream_result(lines):
+    return _parse_stream(lines)[0]
+
+
+def _elapsed_ms(started):
+    return int((time.monotonic() - started) * 1000)
 
 
 def send_ping(token, model):
@@ -344,13 +383,23 @@ def send_ping(token, model):
         "model": model, "store": False, "stream": True, "instructions": "Reply with OK.",
         "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
     }
+    started = time.monotonic()
     with httpx.Client(timeout=20, follow_redirects=False) as client:
         with client.stream("POST", f"{CODEX_DEFAULT_BASE_URL}/responses", headers=headers, json=body) as response:
-            if response.status_code == 429:
-                return "limited"
-            if response.status_code != 200:
-                return "failed"
-            return stream_result(response.iter_lines())
+            status = response.status_code
+            if status != 200:
+                result = "limited" if status == 429 else "failed"
+                logger.warning(
+                    "Auto-ping %s slot=%s stage=http http=%s elapsed_ms=%d", result, _PING_SLOT.get(), status, _elapsed_ms(started),
+                )
+                return result
+            outcome, event, code = _parse_stream(response.iter_lines())
+            if outcome != "answered":
+                logger.warning(
+                    "Auto-ping %s slot=%s stage=sse http=200 event=%s code=%s elapsed_ms=%d",
+                    outcome, _PING_SLOT.get(), event, code, _elapsed_ms(started),
+                )
+            return outcome
 
 
 def _wait(cfg, reason, until):
@@ -359,7 +408,7 @@ def _wait(cfg, reason, until):
     cfg.update(reason=reason, next=until)
 
 
-def _observe(entry, cfg, quota, now):
+def _classify_quota(cfg, quota, now):
     fetched = quota.get("fetched_at", 0)
     deadline = timestamp(quota.get("session_reset_at"))
     weekly = timestamp(quota.get("weekly_reset_at"))
@@ -369,11 +418,21 @@ def _observe(entry, cfg, quota, now):
         or quota.get("session_used_pct") is None or quota.get("weekly_used_pct") is None
         or inspect_quota(quota, now, SAMPLE)["uncertain"] or fetched <= quota.get("invalidated_at", 0)
     ):
+        return "quota", None
+    if quota["weekly_used_pct"] >= 100:
+        return "weekly", weekly
+    if quota["session_used_pct"] or abs(deadline - fetched - WINDOW) > 30:
+        return "active", deadline
+    return "idle", deadline
+
+
+def _observe(entry, cfg, quota, now):
+    kind, deadline = _classify_quota(cfg, quota, now)
+    fetched = quota.get("fetched_at", 0)
+    if kind == "quota":
         _wait(cfg, "quota", now + RETRY)
-    elif quota["weekly_used_pct"] >= 100:
-        _wait(cfg, "weekly", weekly)
-    elif quota["session_used_pct"] or abs(deadline - fetched - WINDOW) > 30:
-        _wait(cfg, "active", deadline)
+    elif kind != "idle":
+        _wait(cfg, kind, deadline)
     elif "sample" not in cfg or fetched - cfg["sample"] > 3 * SAMPLE or entry.request_count != cfg.get("requests"):
         cfg.update(sample=fetched, deadline=deadline, requests=entry.request_count, reason="baseline", next=fetched + SAMPLE)
     elif fetched - cfg["sample"] < SAMPLE_GAP or deadline - cfg.get("deadline", deadline) < SAMPLE_GAP:
@@ -395,10 +454,15 @@ def _snapshot(key, revision):
     return state, cfg, pool, entry
 
 
-def _record(state, key, kind):
+def _slot_number(key):
     ids = [entry.id for entry in load_pool(CODEX_PROVIDER_ID).entries()]
-    if key in ids:
-        service._record_event(state, "ping_" + kind, ids.index(key) + 1)
+    return ids.index(key) + 1 if key in ids else None
+
+
+def _record(state, key, kind):
+    slot = _slot_number(key)
+    if slot:
+        service._record_event(state, "ping_" + kind, slot)
 
 
 def _matches_attempt(cfg, entry, quota):
@@ -427,6 +491,39 @@ def confirm_from_usage(state, entry, previous, quota):
         return
     cfg["confirmed"] = True
     _record(state, entry.id, "confirmed")
+
+
+def _reconcile_wait(state, entry, quota, now):
+    """Pull a forecast wait (weekly or active) forward when fresh quota shows the window recovered sooner."""
+    cfg = state["auto_ping"].get(entry.id)
+    if (
+        not cfg or state["pings_paused"] or cfg["mode"] != "reset" or cfg.get("verify")
+        or cfg.get("reason") not in ("weekly", "active") or cfg["owner"] != _owner(entry)
+        or entry.id in state["parked_ids"] or cfg.get("next", 0) <= now
+    ):
+        return
+    kind, deadline = _classify_quota(cfg, quota, now)
+    if kind == "quota":
+        return
+    interval = cfg.get("last", 0) + WINDOW
+    receipt = state.get("redemption") or {}
+    pending = receipt["at"] + 120 if receipt and service._redemption_pending(state, now, ping_entry_id=entry.id) else 0
+    candidate = now if kind == "idle" else deadline
+    due = max(interval, pending, min(cfg["next"], candidate))
+    if due >= cfg["next"]:
+        return
+    cfg["next"] = due
+    if due > now and due in (interval, pending) and (kind == "idle" or due > deadline):
+        cfg["reason"] = "interval" if due == interval else "reset_pending"
+    elif kind == "idle":
+        cfg.pop("reason")
+    else:
+        cfg["reason"] = kind
+
+
+def on_usage(state, entry, previous, quota):
+    confirm_from_usage(state, entry, previous, quota)
+    _reconcile_wait(state, entry, quota, time.time())
 
 
 def _check_window(entry, cfg, quota, now, token):
@@ -555,12 +652,20 @@ def _dispatch(key, revision, token, model, requests, quota, running):
         )
         _wait(cfg, "checking", now + SAMPLE)
         _record(state, key, "attempt")
+        slot = _slot_number(key)
         service.save_plugin_state(state)
+    binding = _PING_SLOT.set(str(slot or "?"))
+    started = time.monotonic()
     try:
         result = send_ping(token, model)
     except Exception as exc:
-        logger.warning("Auto-ping response unavailable (%s)", type(exc).__name__)
+        logger.warning(
+            "Auto-ping response unavailable (%s) slot=%s stage=transport elapsed_ms=%d",
+            type(exc).__name__, slot or "?", _elapsed_ms(started),
+        )
         result = "unknown"
+    finally:
+        _PING_SLOT.reset(binding)
     with locked_pool():
         state = service.load_plugin_state()
         current = state["auto_ping"].get(key)
