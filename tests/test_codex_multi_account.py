@@ -1451,6 +1451,7 @@ class CodexMultiAccountSuite(unittest.TestCase):
                 release.set()
                 for worker in set(workers):
                     worker.join(12)
+                self._drain_refresh_workers()
         self.assertEqual(len(workers), 2)
         self.assertIs(workers[0], workers[1])
         self.assertFalse(workers[0].is_alive())
@@ -4020,7 +4021,16 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
         self.assertEqual(after_dispatch["reason"], "weekly")
         self.assertGreater(after_dispatch["next"], fresh_now + 40000)
 
-    def test_adaptive_reserve_ttl_and_post_api_request_hook(self) -> None:
+    def _drain_refresh_workers(self) -> None:
+        while True:
+            active = [t for t in threading.enumerate() if t.name == "codex-quota-refresh" and t.is_alive()]
+            if not active:
+                break
+            for worker in active:
+                worker.join(8)
+                self.assertFalse(worker.is_alive())
+
+    def test_active_traffic_reserve_ttls_and_retry_backoff(self) -> None:
         base = 1_700_000_000.0
         reserve = {"session": 10, "weekly": None}
         far = availability.inspect_quota(
@@ -4028,6 +4038,7 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
             base + 120, ttl_seconds=600, reserve=reserve,
         )
         self.assertFalse(far["is_stale"])
+        self.assertEqual(far["next_check_at"], base + 600)
         near_before = availability.inspect_quota(
             {"fetched_at": base, "session_used_pct": 75, "session_reset_at": base + 3600, "session_applicable": True},
             base + 59, ttl_seconds=600, reserve=reserve,
@@ -4038,11 +4049,14 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
             base + 61, ttl_seconds=600, reserve=reserve,
         )
         self.assertTrue(near_due["is_stale"])
+        self.assertEqual(near_due["next_check_at"], base + 60)
         paused = availability.inspect_quota(
             {"fetched_at": base, "session_used_pct": 90, "session_reset_at": base + 3600, "session_applicable": True},
             base + 120, ttl_seconds=600, reserve=reserve,
         )
+        self.assertTrue(paused["quota_reserved"])
         self.assertFalse(paused["is_stale"])
+        self.assertEqual(paused["next_check_at"], base + 600)
 
         far_active_before = availability.inspect_quota(
             {"fetched_at": base, "session_used_pct": 74, "session_reset_at": base + 3600, "session_applicable": True},
@@ -4110,6 +4124,7 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
         )
         self.assertTrue(failed_due["is_stale"])
 
+    def test_hooks_and_virtual_seat_refresh_targeting(self) -> None:
         with patch.object(plugin_entry, "_schedule_refresh") as sched:
             plugin_entry._after_api_request(provider="anthropic")
             sched.assert_not_called()
@@ -4153,6 +4168,17 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
             self.assertEqual(fallback["data"]["skipped"], 1)
             usage.assert_called_once()
 
+        state = service.load_plugin_state()
+        state["seat_slugs"]["deleted-ghost-id"] = "codex-retired"
+        service.save_plugin_state(state)
+        t2 = t1 + 65
+        with patch("time.time", return_value=t2), patch.object(service, "fetch_account_usage", side_effect=lambda *a, **kw: self._sample(t2, used=24, weekly=10)) as usage:
+            stale = service.refresh_quotas(active_traffic=True, provider="codex-retired")
+            self.assertTrue(stale["ok"])
+            self.assertNotIn("error", stale)
+            self.assertEqual(set(stale["data"]["updated_ids"]), {first, second})
+            self.assertEqual(usage.call_count, 2)
+
         entered, release = threading.Event(), threading.Event()
         queued_calls = []
 
@@ -4172,22 +4198,192 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
                 plugin_entry._after_api_request(provider="codex-bob")
             finally:
                 release.set()
-            for worker in list(threading.enumerate()):
-                if worker.name == "codex-quota-refresh":
-                    worker.join(8)
-                    self.assertFalse(worker.is_alive())
-            deadline = time.monotonic() + 8
-            while time.monotonic() < deadline and len(queued_calls) < 2:
-                for worker in list(threading.enumerate()):
-                    if worker.name == "codex-quota-refresh":
-                        worker.join(8)
-                        self.assertFalse(worker.is_alive())
-                time.sleep(0.01)
-            for worker in list(threading.enumerate()):
-                if worker.name == "codex-quota-refresh":
-                    worker.join(8)
-                    self.assertFalse(worker.is_alive())
+                self._drain_refresh_workers()
         self.assertEqual(queued_calls, [(True, "codex-alice"), (True, "codex-bob")])
+
+    def test_refresh_worker_preserves_turn_open_429_reset_and_reload_queues(self) -> None:
+        first, second = self._seed_primary_and_secondary()
+
+        def _exercise_busy_seat_with_followup(with_open: bool) -> None:
+            self.assertTrue(service.update_plugin_settings({"auto_promote_least_used": True})["ok"])
+            self.assertTrue(service.set_pool_strategy("least_used")["ok"])
+            entered, release = threading.Event(), threading.Event()
+            calls = []
+
+            def record_refresh(**kwargs):
+                calls.append(dict(kwargs))
+                if kwargs.get("provider") == "codex-a":
+                    entered.set()
+                    if not release.wait(8):
+                        raise TimeoutError
+                return {"ok": True, "data": {"updated": 0, "benches_changed": False, "errors": {}}}
+
+            with (
+                patch.object(plugin_entry, "refresh_quotas", side_effect=record_refresh),
+                patch.object(plugin_entry, "balance_least_used") as balance_spy,
+            ):
+                plugin_entry._after_api_request(provider="codex-a")
+                try:
+                    self.assertTrue(entered.wait(8))
+                    plugin_entry._after_turn()
+                    if with_open:
+                        plugin_entry._on_session_open()
+                    plugin_entry._after_api_request(provider="codex-b")
+                finally:
+                    release.set()
+                    self._drain_refresh_workers()
+            self.assertEqual(calls, [{"active_traffic": True, "provider": "codex-a"}, {}])
+            if with_open:
+                balance_spy.assert_called_once()
+            else:
+                balance_spy.assert_not_called()
+
+        for with_open in (False, True):
+            with self.subTest(with_open=with_open):
+                _exercise_busy_seat_with_followup(with_open)
+
+        self.assertTrue(service.activate_chat_model(model="gpt-6-sol")["ok"])
+        self.assertTrue(service.update_plugin_settings({"auto_redeem_reset": True})["ok"])
+        self._refresh(first, self._usage(100, seconds=5400, banked=1))
+        self._refresh(second, self._usage(20, seconds=5400))
+        state = service.load_plugin_state()
+        for aid in (first, second):
+            state["quota_cache"][aid]["fetched_at"] -= 600
+        service.save_plugin_state(state)
+
+        entries = {e.id: e.access_token for e in load_pool("openai-codex").entries()}
+        entered_429, release_429 = threading.Event(), threading.Event()
+        events = []
+        real_refresh = service.refresh_quotas
+        real_redeem = service.maybe_redeem_reset
+
+        def spy_refresh(**kwargs):
+            events.append(("refresh", kwargs.get("provider")))
+            return real_refresh(**kwargs)
+
+        def spy_redeem(model=None):
+            events.append(("redeem_check", model))
+            return real_redeem(model)
+
+        def fake_usage(provider, *, api_key=None, **kwargs):
+            if api_key == entries[first]:
+                if not entered_429.is_set():
+                    entered_429.set()
+                    if not release_429.wait(8):
+                        raise TimeoutError
+                return self._usage(100, seconds=5400, banked=1)
+            return self._usage(100, seconds=5400)
+
+        receipt = CodexResetRedeemResult(status="reset", message="Done", available_count=0, windows_reset=1)
+        with (
+            patch.object(plugin_entry, "refresh_quotas", side_effect=spy_refresh),
+            patch.object(plugin_entry, "maybe_redeem_reset", side_effect=spy_redeem),
+            patch.object(service, "fetch_account_usage", side_effect=fake_usage),
+            patch.object(service, "redeem_codex_reset_credit", return_value=receipt) as redeem,
+        ):
+            plugin_entry._after_api_request(provider="codex-alice")
+            try:
+                self.assertTrue(entered_429.wait(8))
+                plugin_entry._on_request_error(
+                    provider="openai-codex", status_code=429, model="gpt-6-sol", session_id="s1", api_request_id="r1",
+                )
+                plugin_entry._on_request_error(
+                    provider="openai-codex", status_code=429, model="gpt-6-other", session_id="s1", api_request_id="r2",
+                )
+            finally:
+                release_429.set()
+                self._drain_refresh_workers()
+        self.assertEqual(
+            events,
+            [("refresh", "codex-alice"), ("refresh", None), ("redeem_check", "gpt-6-sol"), ("redeem_check", "gpt-6-other")],
+        )
+        redeem.assert_called_once()
+
+        direct_events = []
+        with (
+            patch.object(plugin_entry, "refresh_quotas", side_effect=lambda **kw: (direct_events.append(("refresh", kw.get("provider"))), {"ok": True, "data": {"updated": 0}})[1]),
+            patch.object(plugin_entry, "maybe_redeem_reset", side_effect=lambda m=None: direct_events.append(("redeem_check", m))),
+        ):
+            plugin_entry._schedule_refresh(from_api_call=True, provider="codex-alice", limited_model="gpt-6-sol")
+            self._drain_refresh_workers()
+        self.assertEqual(direct_events, [("refresh", "codex-alice"), ("refresh", None), ("redeem_check", "gpt-6-sol")])
+
+        def load_plugin_instance():
+            spec = importlib.util.spec_from_file_location(
+                "codex_multi_account_pkg",
+                REPO_ROOT / "__init__.py",
+                submodule_search_locations=[str(REPO_ROOT)],
+            )
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+        shared = service.SHARED_RUNTIME
+        old_mod = load_plugin_instance()
+        new_mod = load_plugin_instance()
+        old_calls, new_calls = [], []
+        old_entered, old_release = threading.Event(), threading.Event()
+        try:
+            old_ctx = MagicMock(plugin_id="hermes_validate_probe_plugin")
+            new_ctx = MagicMock(plugin_id="hermes_validate_probe_plugin")
+            old_mod.register(old_ctx)
+
+            def old_refresh(**kwargs):
+                old_calls.append(dict(kwargs))
+                old_entered.set()
+                if not old_release.wait(8):
+                    raise TimeoutError
+                return {"ok": True, "data": {"updated": 0, "benches_changed": False, "errors": {}}}
+
+            def new_refresh(**kwargs):
+                new_calls.append(dict(kwargs))
+                return {"ok": True, "data": {"updated": 0, "benches_changed": False, "errors": {}}}
+
+            with (
+                patch.object(old_mod, "refresh_quotas", side_effect=old_refresh),
+                patch.object(new_mod, "refresh_quotas", side_effect=new_refresh),
+            ):
+                old_mod._after_api_request(provider="codex-a")
+                try:
+                    self.assertTrue(old_entered.wait(8))
+                    old_mod._on_plugin_unload()
+                    new_mod.register(new_ctx)
+                    self.assertIs(shared.refresh_owner, new_mod._MODULE_TOKEN)
+                    new_mod._after_api_request(provider="codex-b")
+                    new_mod._after_api_request(provider="codex-c")
+                    self.assertEqual(shared.pending_refreshes[self.hermes_home]["api_providers"], ["codex-b", "codex-c"])
+                finally:
+                    old_release.set()
+                    self._drain_refresh_workers()
+
+            self.assertEqual(old_calls, [{"active_traffic": True, "provider": "codex-a"}])
+            self.assertEqual(new_calls, [{"active_traffic": True, "provider": "codex-b"}, {"active_traffic": True, "provider": "codex-c"}])
+            self.assertNotIn(self.hermes_home, shared.workers)
+            self.assertNotIn(self.hermes_home, shared.pending_refreshes)
+
+            shared.pending_refreshes[self.hermes_home] = {
+                "opening": False, "full_pool": False, "limited_models": [], "api_providers": ["codex-keep"],
+                "owner": new_mod._MODULE_TOKEN, "dispatch": new_mod._schedule_refresh,
+            }
+            old_mod._unloaded.clear()
+            with patch.object(threading.Thread, "start", side_effect=RuntimeError("thread cap")):
+                with self.assertRaises(RuntimeError):
+                    old_mod._schedule_refresh(from_api_call=True, provider="codex-x")
+                self.assertIn(self.hermes_home, shared.pending_refreshes)
+                self.assertNotIn(self.hermes_home, shared.workers)
+                with self.assertRaises(RuntimeError):
+                    new_mod._schedule_refresh(from_api_call=True, provider="codex-y")
+                self.assertNotIn(self.hermes_home, shared.pending_refreshes)
+                self.assertNotIn(self.hermes_home, shared.workers)
+        finally:
+            old_mod._on_plugin_unload()
+            new_mod._on_plugin_unload()
+            self._drain_refresh_workers()
+            shared.pending_refreshes.pop(self.hermes_home, None)
+            shared.workers.discard(self.hermes_home)
+            shared.refresh_owner = plugin_entry._MODULE_TOKEN
+            shared.refresh_dispatch = plugin_entry._schedule_refresh
 
     def test_hermes_plugin_validator_passes_with_zero_errors_and_zero_warnings(self) -> None:
         from hermes_cli.plugin_validate import validate_plugin_dir

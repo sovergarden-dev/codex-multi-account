@@ -924,14 +924,15 @@ def refresh_quotas(
     if entry_id is not None and not entry_id.strip():
         return {"ok": False, "error": "account_not_found"}
     targets = {entry_id} if entry_id is not None else None
+    fallback_to_all = False
     if targets is None and active_traffic and isinstance(provider, str) and provider.startswith("codex-"):
-        matched_id = next(
-            (aid for aid, slug in load_plugin_state()["seat_slugs"].items() if slug == provider),
-            None,
-        )
-        if matched_id:
-            targets = {matched_id}
-    return _refresh_accounts(targets, force=force, reason="quota", active_traffic=active_traffic)
+        seat_targets = {aid for aid, slug in load_plugin_state()["seat_slugs"].items() if slug == provider}
+        if seat_targets:
+            targets = seat_targets
+            fallback_to_all = True
+    return _refresh_accounts(
+        targets, force=force, reason="quota", active_traffic=active_traffic, fallback_to_all=fallback_to_all,
+    )
 
 
 def _refresh_accounts(
@@ -940,6 +941,7 @@ def _refresh_accounts(
     force: bool,
     reason: str,
     active_traffic: bool = False,
+    fallback_to_all: bool = False,
 ) -> dict[str, Any]:
     ttl = read_plugin_settings()["quota_refresh_minutes"] * 60
     updated = []
@@ -948,9 +950,13 @@ def _refresh_accounts(
     parked = set(load_plugin_state()["parked_ids"])
     entries = load_pool(CODEX_PROVIDER_ID).entries()
     if targets is not None:
-        entries = [entry for entry in entries if entry.id in targets]
-        if not entries and reason == "quota":
-            return {"ok": False, "error": "account_not_found"}
+        matched = [entry for entry in entries if entry.id in targets]
+        if matched:
+            entries = matched
+        elif not fallback_to_all:
+            if reason == "quota":
+                return {"ok": False, "error": "account_not_found"}
+            entries = []
     for entry in entries:
         if entry.last_status == STATUS_DEAD or is_entry_parked(entry, parked):
             skipped += 1
