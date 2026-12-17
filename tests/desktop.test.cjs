@@ -39,7 +39,7 @@ function fixture() {
     summary: { healthy: 2, eligible: 2, total: 2, next_slot: 1, model: 'model-a' },
     chat_model: { provider: 'openai-codex', model: 'model-a', using_any_codex: true, using_codex_pool: true,
       recommended_model: 'model-a', available_models: ['model-a', 'model-b'] },
-    diagnostics: { backend_version: version, protocol: 9 }
+    diagnostics: { backend_version: version, protocol: 10 }
   }
 }
 
@@ -76,7 +76,7 @@ async function mount(t, state = fixture(), respond = () => state, opts = {}) {
   }
   const box = ({ children }) => h('div', null, children)
   const sdk = {
-    Badge: ({ variant, children }) => h('span', { 'data-badge': variant || 'default' }, children), Button: ({ variant: _variant, size: _size, loading: _loading, asChild: _asChild, children, ...props }) => h('button', props, children),
+    Badge: ({ variant, children }) => h('span', { 'data-badge': variant || 'default' }, children), Button: ({ variant, size: _size, loading: _loading, asChild: _asChild, children, ...props }) => h('button', variant ? { ...props, 'data-variant': variant } : props, children),
     ConfirmDialog: ({ open, onClose, onConfirm, title, confirmLabel, description }) => {
       const [error, setError] = React.useState('')
       const confirm = async () => {
@@ -335,7 +335,7 @@ test('a rejected quota check offers sign-in and an early recheck on the affected
 test('Vietnamese diagnostics flag an old backend and show model-specific availability', async t => {
   const data = fixture()
   data.settings.ui_language = 'vi'
-  data.diagnostics.protocol = 8
+  data.diagnostics.protocol = 9
   data.accounts[1].quota.last_error = 'Invalid quota record'
   data.accounts[0].model_blocked = true
   data.accounts[0].model_cooldowns = [{ model: 'model-a', until: Date.now() / 1000 + 3600, kind: 'window' }]
@@ -1394,4 +1394,209 @@ test('ProfileSettings and statusbar chip render safely when SDK omits useI18n', 
   await waitForUi(() => document.querySelectorAll('[role=meter]').length === 4)
   assert.match(text(), /ChatGPT \/ Codex Credential Pool/)
   assert.match(text(), /GPT 2\/2 · → #1/)
+})
+
+test('Auto-ping shows On/Paused/Off states across 6 cards in VI with sr-only details', async t => {
+  const nextTs = Math.floor(Date.now() / 1000) + 3600
+  const data = fixture()
+  data.settings.ui_language = 'vi'
+  data.accounts = [
+    { ...data.accounts[0], id: 'a1', index: 1, label: 'Slot1', auto_ping: { mode: 'reset', model: 'gpt-6-luna', reason: 'active', next: nextTs, revision: 'r1' } },
+    { ...data.accounts[0], id: 'a2', index: 2, label: 'Slot2', auto_ping: { mode: 'schedule', model: 'gpt-6-luna', reason: 'scheduled', next: nextTs, revision: 'r2' } },
+    { ...data.accounts[0], id: 'a3', index: 3, label: 'Slot3', auto_ping: { mode: 'reset', model: 'gpt-6-luna', reason: 'interval', next: nextTs, revision: 'r3' } },
+    { ...data.accounts[0], id: 'a4', index: 4, label: 'Slot4', status: 'exhausted', cooldown_remaining_seconds: 600, auto_ping: { mode: 'reset', model: 'gpt-6-luna', reason: 'cooldown', revision: 'r4' } },
+    { ...data.accounts[0], id: 'a5', index: 5, label: 'Slot5', auto_ping: { mode: 'reset', model: 'gpt-6-luna', reason: 'weekly', next: nextTs, revision: 'r5' } },
+    { ...data.accounts[0], id: 'a6', index: 6, label: 'Slot6', auto_ping: { mode: 'off', revision: 'r6' } }
+  ]
+  data.summary = { ...data.summary, total: 6, enabled: 6, eligible: 5, exhausted: 1, next_slot: 1 }
+  await mount(t, data)
+  const pingBtns = [...document.querySelectorAll('button[data-ping-state]')]
+  assert.equal(pingBtns.length, 6)
+  assert.deepEqual(pingBtns.map(b => b.getAttribute('data-ping-state')), ['active', 'active', 'active', 'active', 'active', 'off'])
+  assert.deepEqual(pingBtns.map(b => b.lastElementChild.textContent), ['Đang bật', 'Đang bật', 'Đang bật', 'Đang bật', 'Đang bật', 'Tắt'])
+  assert.equal(pingBtns.filter(b => b.querySelector('span[aria-hidden="true"]')).length, 5)
+  assert.equal(document.querySelectorAll('button[data-ping-state="waiting"]').length, 0)
+  assert.equal(pingBtns.some(b => b.textContent.includes('Chờ')), false)
+  const descId = pingBtns[0].getAttribute('aria-describedby')
+  assert.equal(descId, 'ping-desc-a1')
+  const descEl = document.getElementById(descId)
+  assert.equal(descEl.classList.contains('sr-only'), true)
+  assert.match(descEl.textContent, /Auto-ping · Slot1 · Sau khi hồi · Cửa sổ đang hoạt động · gpt-6-luna · Kiểm tra tiếp/)
+})
+
+test('Auto-ping shows On/Paused/Off states for paused, parked, dead, active, and off cards in EN', async t => {
+  const stopped = fixture()
+  stopped.settings.ui_language = 'en'
+  stopped.accounts = [
+    { ...stopped.accounts[0], id: 's1', index: 1, label: 'GlobalPaused', auto_ping: { mode: 'reset', model: 'gpt-6-luna', reason: 'paused', revision: 'p1' } },
+    { ...stopped.accounts[0], id: 's2', index: 2, label: 'ParkedCard', status: 'parked', enabled: false, auto_ping: { mode: 'reset', model: 'gpt-6-luna', reason: 'parked', revision: 'p2' } },
+    { ...stopped.accounts[0], id: 's3', index: 3, label: 'DeadCard', status: 'dead', auto_ping: { mode: 'reset', model: 'gpt-6-luna', reason: 'reconnect', revision: 'p3' } },
+    { ...stopped.accounts[0], id: 's4', index: 4, label: 'ActiveCard', auto_ping: { mode: 'reset', model: 'gpt-6-luna', reason: 'active', revision: 'p4' } },
+    { ...stopped.accounts[0], id: 's5', index: 5, label: 'OffCard', auto_ping: { mode: 'off', revision: 'p5' } }
+  ]
+  stopped.summary = { ...stopped.summary, total: 5, enabled: 4, eligible: 2, parked: 1, dead: 1, next_slot: 4 }
+  await mount(t, stopped)
+  const enBtns = [...document.querySelectorAll('button[data-ping-state]')]
+  assert.deepEqual(enBtns.map(b => b.getAttribute('data-ping-state')), ['stopped', 'stopped', 'stopped', 'active', 'off'])
+  assert.deepEqual(enBtns.map(b => b.lastElementChild.textContent), ['Paused', 'Paused', 'Paused', 'On', 'Off'])
+  assert.equal(enBtns.slice(0, 3).every(b => !b.querySelector('span[aria-hidden="true"]')), true)
+  assert.equal(enBtns[4].querySelector('span[aria-hidden="true"]'), null)
+})
+
+test('PingDialog blocks exhausted cooldown without /ping-models, allows turning off, and loads models when recovered', async t => {
+  const unlockAt = Math.floor(Date.now() / 1000) + 1800
+  const data = fixture()
+  data.accounts[0] = {
+    ...data.accounts[0],
+    status: 'exhausted',
+    runtime_cooldown_until: unlockAt,
+    cooldown_remaining_seconds: 1800,
+    auto_ping: { mode: 'schedule', model: 'gpt-6-luna', schedule: { start: '10:15', count: 2, timezone: 'UTC', catch_up: true }, revision: 'r1' }
+  }
+  const recovered = structuredClone(data)
+  recovered.snapshot_us = 20
+  recovered.accounts[0] = {
+    ...data.accounts[0],
+    status: 'ok',
+    runtime_cooldown_until: null,
+    cooldown_remaining_seconds: null
+  }
+  let current = data
+  const { client, calls, click, text } = await mount(t, data, url => {
+    if (url.endsWith('/ping-models')) return { models: ['gpt-6-luna', 'small'], suggested_model: 'small' }
+    if (url === '/ping-preview') return { times: [Date.now() / 1000 + 500], daily_max: 2 }
+    return current
+  })
+
+  await act(async () => document.querySelector('button[aria-label="Auto-ping · alice"]').click())
+  assert.equal(calls.some(c => c.url.endsWith('/ping-models')), false)
+  assert.match(text(), /cooling down.*Reset Cooldown/)
+  assert.equal([...document.querySelectorAll('button')].some(b => b.textContent === 'Retry'), false)
+
+  current = recovered
+  await act(async () => client.invalidateQueries())
+  await waitForUi(() => calls.some(c => c.url.endsWith('/ping-models')))
+  assert.equal(document.querySelector('select[name=ping-mode]').value, 'schedule')
+  assert.equal(document.querySelector('select[name=ping-model]').value, 'gpt-6-luna')
+  assert.equal(document.querySelector('input[type=time]').value, '10:15')
+  assert.equal(document.querySelector('input[name=ping-catchup]').checked, true)
+
+  await selectPing('ping-mode', 'off')
+  await click('Save')
+  assert.deepEqual(calls.find(c => c.url.endsWith('/auto-ping'))?.body, { mode: 'off', expected_revision: 'r1' })
+})
+
+for (const [errStr, expectedRe, expectRetry, endpoint] of [
+  ['Error invoking remote method \'hermes:api\': Error: 400: {"detail":"cooldown"}', /cooling down.*Reset Cooldown/, false, 'ping-models'],
+  ['catalog_auth', /OpenAI rejected model verification.*re-authenticate/, false, 'ping-models'],
+  ['catalog_rate_limited', /rate limited by OpenAI.*retry/, true, 'ping-models'],
+  ['catalog_unreachable', /Could not reach OpenAI.*retry/, true, 'ping-models'],
+  ['catalog', /No verifiable models.*Retry/, true, 'ping-models'],
+  ['409: {"detail":"ping_changed"}', /Auto-ping settings changed elsewhere|Reload them/, false, 'auto-ping'],
+  ['422: {"detail":"schedule"}', /Check the time and time zone/, false, 'auto-ping'],
+  ['503', /Could not complete the request.*retry/, false, 'auto-ping']
+]) {
+  test('PingDialog parses IPC/HTTP error ' + errStr + ' cleanly', async t => {
+    const data = fixture()
+    data.accounts[0].cooldown_remaining_seconds = 900
+    const { click, text } = await mount(t, data, url => {
+      if (url.endsWith('/ping-models')) {
+        if (endpoint === 'ping-models') throw new Error(errStr)
+        return { models: ['small'], suggested_model: 'small' }
+      }
+      if (url.endsWith('/auto-ping') && endpoint === 'auto-ping') throw new Error(errStr)
+      return data
+    })
+    await act(async () => document.querySelector('button[aria-label="Auto-ping · alice"]').click())
+    await selectPing('ping-mode', 'reset')
+    if (endpoint === 'auto-ping') await click('Save')
+    assert.match(text(), expectedRe)
+    assert.equal([...document.querySelectorAll('button')].some(b => b.textContent === 'Retry'), expectRetry)
+  })
+}
+
+test('Primary-row Xóa tạm nghỉ and recovered-quota note follow quota health and provenance', async t => {
+  const now = Date.now() / 1000
+  const data = fixture()
+  data.settings.ui_language = 'vi'
+  data.settings.reserve_5h_enabled = true
+  data.settings.reserve_5h_pct = 10
+  data.accounts = [
+    {
+      ...data.accounts[0], id: 'exh-healthy', index: 1, label: 'Work', status: 'exhausted',
+      runtime_cooldown_until: now + 1800, runtime_cooldown_provenance: 'legacy_runtime', last_error_reason: 'runtime_cooldown',
+      quota: { fetched_at: now - 30, session_used_pct: 10, weekly_used_pct: 20, extra_windows: [{ used_percent: 50 }] }
+    },
+    {
+      ...data.accounts[1], id: 'exh-uncertain', index: 2, label: 'Work', status: 'exhausted',
+      runtime_cooldown_until: now + 1800, runtime_cooldown_provenance: 'billing', last_error_reason: 'billing_limit',
+      quota: { fetched_at: now - 30, uncertain: true, session_used_pct: 10, weekly_used_pct: 20 }
+    },
+    {
+      ...data.accounts[0], id: 'exh-extra', index: 3, label: 'ExtraHit', status: 'exhausted',
+      runtime_cooldown_until: now + 1800, runtime_cooldown_provenance: 'auth', last_error_reason: 'auth_error',
+      quota: { fetched_at: now - 30, session_used_pct: 10, weekly_used_pct: 20, extra_windows: [{ used_percent: 100 }] }
+    },
+    {
+      ...data.accounts[0], id: 'exh-unfetched', index: 4, label: 'Unfetched', status: 'exhausted',
+      runtime_cooldown_until: now + 1800, runtime_cooldown_provenance: 'rate_limit', last_error_reason: 'rate_limit',
+      quota: { session_used_pct: 10, weekly_used_pct: 20 }
+    }
+  ]
+  data.summary = { ...data.summary, total: 4, enabled: 4, eligible: 0, exhausted: 4, next_slot: null }
+  let conflictOnce = true
+  const { calls, click, notices, text } = await mount(t, data, url => {
+    if (url.endsWith('/reset-runtime')) {
+      if (conflictOnce) {
+        conflictOnce = false
+        throw new Error('409: {"detail":"cooldown_changed"}')
+      }
+      return { ...data, snapshot_us: 99 }
+    }
+    return data
+  })
+
+  assert.equal(document.querySelectorAll('details[data-account-actions] button[aria-label^="Xóa tạm nghỉ"]').length, 0)
+  const card1 = document.querySelector('[data-account-rank="1"]').closest('.rounded-xl')
+  const card2 = document.querySelector('[data-account-rank="2"]').closest('.rounded-xl')
+  const card3 = document.querySelector('[data-account-rank="3"]').closest('.rounded-xl')
+  const card4 = document.querySelector('[data-account-rank="4"]').closest('.rounded-xl')
+
+  assert.match(card1.textContent, /Hạn mức đã hồi\. Hermes vẫn đang giữ thời gian nghỉ cũ\./)
+  assert.doesNotMatch(card2.textContent, /Hạn mức đã hồi/)
+  assert.doesNotMatch(card3.textContent, /Hạn mức đã hồi/)
+  assert.doesNotMatch(card4.textContent, /Hạn mức đã hồi/)
+
+  assert.equal(card1.querySelector('button[aria-label="Xóa tạm nghỉ · Work (#1)"]').getAttribute('data-variant'), 'secondary')
+  assert.equal(card1.querySelector('button[aria-label="Kiểm tra hạn mức · Work (#1)"]').getAttribute('data-variant'), 'ghost')
+  assert.equal(card2.querySelector('button[aria-label="Xóa tạm nghỉ · Work (#2)"]').getAttribute('data-variant'), 'outline')
+  assert.equal(card2.querySelector('button[aria-label="Kiểm tra hạn mức · Work (#2)"]').getAttribute('data-variant'), 'secondary')
+
+  await act(async () => card2.querySelector('button[aria-label="Xóa tạm nghỉ · Work (#2)"]').click())
+  assert.equal(document.querySelector('[data-dialog-title]').textContent, 'Xóa tạm nghỉ cho "Work (#2)"?')
+  assert.match(text(), /lỗi hạn mức thanh toán.*không tốn vé Reset.*giữ nguyên các giới hạn riêng/)
+  await click('Cancel')
+
+  await act(async () => card3.querySelector('button[aria-label="Xóa tạm nghỉ · ExtraHit"]').click())
+  assert.match(text(), /lỗi xác thực \(HTTP 401 hoặc 403\).*không tốn vé Reset/)
+  await click('Cancel')
+
+  await act(async () => card1.querySelector('button[aria-label="Xóa tạm nghỉ · Work (#1)"]').click())
+  assert.equal(document.querySelector('[data-dialog-title]').textContent, 'Xóa tạm nghỉ cho "Work (#1)"?')
+  assert.match(text(), /tạm nghỉ cũ chưa rõ nguyên nhân.*không tốn vé Reset/)
+  const confirmBtn = [...document.querySelectorAll('button')].find(b => b.textContent === 'Xóa tạm nghỉ' && !b.getAttribute('aria-label'))
+  await act(async () => confirmBtn.click())
+  assert.equal(calls[0].url, '/accounts/exh-healthy/reset-runtime')
+  assert.deepEqual(calls[0].body, { expected_until: data.accounts[0].runtime_cooldown_until, expected_reason: 'runtime_cooldown' })
+  assert.equal(calls[1].url, '/state')
+  assert.equal(document.querySelector('[data-dialog-title]'), null)
+  assert.equal(notices[0], 'Trạng thái tạm nghỉ của tài khoản đã thay đổi. Hãy kiểm tra trạng thái mới trước khi xóa.')
+
+  await act(async () => card4.querySelector('button[aria-label="Xóa tạm nghỉ · Unfetched"]').click())
+  assert.match(text(), /giới hạn lượt gọi \(HTTP 429\).*không tốn vé Reset/)
+  const confirmBtn2 = [...document.querySelectorAll('button')].find(b => b.textContent === 'Xóa tạm nghỉ' && !b.getAttribute('aria-label'))
+  await act(async () => confirmBtn2.click())
+  assert.equal(calls.at(-1).url, '/accounts/exh-unfetched/reset-runtime')
+  assert.deepEqual(calls.at(-1).body, { expected_until: data.accounts[3].runtime_cooldown_until, expected_reason: 'rate_limit' })
+  assert.equal(document.querySelector('[data-dialog-title]'), null)
 })

@@ -42,7 +42,7 @@ import {
 } from '@hermes/plugin-sdk'
 
 const PLUGIN_ID = 'codex-multi-account'
-const PROTOCOL = 9
+const PROTOCOL = 10
 const DESKTOP_VERSION = '1.6.2'
 const SETTINGS_PAGE_ID = 'accounts'
 const QUERY_ROOT = ['plugin', PLUGIN_ID, 'state']
@@ -161,7 +161,7 @@ const MESSAGES = {
     reserveHeadroomAt: 'At reserve floor',
     reserveHeadroomBelow: n => `${n}% below floor`,
     staleQuotaLabel: 'Cached quota (unverified)',
-    pingState: { active: 'Active', waiting: 'Wait', stopped: 'Paused', off: 'Off' },
+    pingState: { active: 'On', stopped: 'Paused', off: 'Off' },
     seatActiveTip: 'Selectable as an independent provider in Models, True-MoA, and Subagent Delegation.',
     seatReservedTip: 'Virtual provider is paused while remaining quota is within your reserve floor.',
     seatPausedTip: 'Virtual provider is paused automatically while quota is at 0% so True-MoA and pickers avoid 429s.',
@@ -209,6 +209,8 @@ const MESSAGES = {
     unavailableModel: 'This model is unavailable. Choose another model or Auto.',
     modelChanged: 'The model list changed. Refresh it before saving.',
     pingChanged: 'Auto-ping settings changed in another window. Reload them before saving.',
+    cooldownChanged: 'Account cooldown changed. Check the updated status before clearing.',
+    recoveredCooldownNote: 'Quota has recovered. Hermes is still holding a prior cooldown.',
     reloadPing: 'Reload settings',
     lastPing: 'Last attempt',
     checkNext: 'Next check',
@@ -222,7 +224,34 @@ const MESSAGES = {
       endpoint: 'Requires the official Codex endpoint', reset_pending: 'Reset pending', catalog: 'Could not verify models for this account.',
       attempt: 'Attempt recorded', answered: 'Model replied', confirmed: 'New window confirmed', unknown: 'Unconfirmed', failed: 'Request failed', limited: 'Rate limited'
     },
+    pingError: {
+      cooldown: wall => (wall ? `This account is cooling down until ${wall}. Close this dialog and use Reset Cooldown on the card, or wait until the cooldown ends.` : 'This account is cooling down. Close this dialog and use Reset Cooldown on the card, or wait until the cooldown ends.'),
+      reconnect: 'This account needs sign-in again. Close this dialog and click Re-auth on the card.',
+      parked: 'This account is turned off. Turn it back on from the card before enabling Auto-ping.',
+      endpoint: 'Auto-ping requires the official Codex endpoint for this account.',
+      borrowed: 'This account belongs to another profile pool. Open the profile that owns it.',
+      login: 'A sign-in is currently in progress. Finish or cancel sign-in, then retry.',
+      reset_pending: 'A Reset credit is awaiting verification. Refresh quota, then retry.',
+      restricted: 'This model is restricted on this account. Choose another model or Auto.',
+      catalog_auth: 'OpenAI rejected model verification for this account. Close this dialog and re-authenticate the account.',
+      catalog_rate_limited: 'Model verification was rate limited by OpenAI. Wait a moment and retry.',
+      catalog_unreachable: 'Could not reach OpenAI to verify models. Check your connection and retry.',
+      catalog: 'No verifiable models were returned for this account. Retry or check account access.',
+      mode: 'Choose Off, After reset, or Scheduled before saving.',
+      consent: 'Confirm Auto-ping settings before saving.',
+      conflict: 'Auto-ping settings changed elsewhere. Reload them before saving.',
+      rateLimited: 'Too many requests. Wait a moment and retry.',
+      server: 'Could not complete the request. Check your connection and retry.'
+    },
     resetCooldownBtn: 'Reset Cooldown',
+    resetCooldownTitle: label => (label ? `Reset Cooldown for "${label}"?` : 'Reset Cooldown?'),
+    resetCooldownDesc: {
+      legacy_runtime: 'Hermes is holding an older runtime cooldown with no remaining failure detail. Clearing this only lifts the Hermes runtime pause, does not spend a banked Reset credit, and keeps any model-specific restrictions intact.',
+      billing: 'This account was paused for a billing or credit limit error. If the issue persists, new requests may pause again. Clearing this only lifts the Hermes runtime pause, does not spend a banked Reset credit, and keeps any model-specific restrictions intact.',
+      auth: 'This account was paused after an authorization error (HTTP 401 or 403). If sign-in has not been refreshed, new requests may fail again. Clearing this only lifts the Hermes runtime pause, does not spend a banked Reset credit, and keeps any model-specific restrictions intact.',
+      rate_limit: 'This account was paused after a runtime rate limit or HTTP 429 cooldown. Clearing this only lifts the Hermes runtime pause, does not spend a banked Reset credit, and keeps any model-specific restrictions intact.',
+      runtime: 'This account is in a temporary Hermes runtime cooldown. Clearing this only lifts the Hermes runtime pause, does not spend a banked Reset credit, and keeps any model-specific restrictions intact.'
+    },
     reauthBtn: 'Re-auth',
     checkQuotaBtn: 'Check Quota',
     renameBtn: 'Rename',
@@ -475,7 +504,7 @@ const MESSAGES = {
     reserveHeadroomAt: 'Đúng ngưỡng giữ lại',
     reserveHeadroomBelow: n => `Dưới ngưỡng ${n}%`,
     staleQuotaLabel: 'Hạn mức cũ (chưa xác minh)',
-    pingState: { active: 'Bật', waiting: 'Chờ', stopped: 'Dừng', off: 'Tắt' },
+    pingState: { active: 'Đang bật', stopped: 'Tạm dừng', off: 'Tắt' },
     seatActiveTip: 'Có thể chọn làm nhà cung cấp độc lập trong Models, True-MoA và Subagent.',
     seatReservedTip: 'Ghế riêng tự động tạm ẩn khi tài khoản chạm ngưỡng giữ hạn mức.',
     seatPausedTip: 'Ghế riêng tự động tạm ẩn khi tài khoản cạn 0% để True-MoA và bảng chọn Model không đâm vào lỗi 429.',
@@ -523,6 +552,8 @@ const MESSAGES = {
     unavailableModel: 'Model này chưa khả dụng. Hãy chọn model khác hoặc Auto.',
     modelChanged: 'Danh sách model đã thay đổi. Hãy tải lại trước khi lưu.',
     pingChanged: 'Cấu hình Auto-ping đã thay đổi ở nơi khác. Hãy tải lại trước khi lưu.',
+    cooldownChanged: 'Trạng thái tạm nghỉ của tài khoản đã thay đổi. Hãy kiểm tra trạng thái mới trước khi xóa.',
+    recoveredCooldownNote: 'Hạn mức đã hồi. Hermes vẫn đang giữ thời gian nghỉ cũ.',
     reloadPing: 'Tải lại cấu hình',
     lastPing: 'Lần thử cuối',
     checkNext: 'Kiểm tra tiếp',
@@ -536,7 +567,34 @@ const MESSAGES = {
       endpoint: 'Cần kết nối trực tiếp với Codex', reset_pending: 'Chờ xác nhận Reset', catalog: 'Chưa xác minh được model của tài khoản này.',
       attempt: 'Đã ghi nhận lượt thử', answered: 'Model đã trả lời', confirmed: 'Đã xác nhận cửa sổ mới', unknown: 'Chưa xác nhận', failed: 'Yêu cầu thất bại', limited: 'Bị giới hạn lượt gọi'
     },
-    resetCooldownBtn: 'Xóa thời gian chờ',
+    pingError: {
+      cooldown: wall => (wall ? `Tài khoản này đang tạm nghỉ đến ${wall}. Đóng hộp thoại và bấm Xóa tạm nghỉ trên thẻ tài khoản, hoặc chờ hết thời gian nghỉ.` : 'Tài khoản này đang tạm nghỉ. Đóng hộp thoại và bấm Xóa tạm nghỉ trên thẻ tài khoản, hoặc chờ hết thời gian nghỉ.'),
+      reconnect: 'Tài khoản này cần đăng nhập lại. Đóng hộp thoại và bấm Đăng nhập lại trên thẻ tài khoản.',
+      parked: 'Tài khoản này đang tắt. Hãy bật lại tài khoản trên thẻ trước khi bật Auto-ping.',
+      endpoint: 'Auto-ping chỉ hỗ trợ khi tài khoản dùng điểm cuối Codex chính thức.',
+      borrowed: 'Tài khoản này thuộc hồ sơ khác. Hãy mở đúng hồ sơ sở hữu pool để cấu hình.',
+      login: 'Đang có phiên đăng nhập chạy dở. Hãy hoàn tất hoặc hủy đăng nhập rồi thử lại.',
+      reset_pending: 'Đang chờ xác minh vé Reset. Hãy làm mới hạn mức rồi thử lại.',
+      restricted: 'Model đang chọn bị giới hạn trên tài khoản này. Hãy chọn model khác hoặc Auto.',
+      catalog_auth: 'OpenAI từ chối xác thực danh sách model cho tài khoản này. Đóng hộp thoại và đăng nhập lại tài khoản.',
+      catalog_rate_limited: 'OpenAI đang giới hạn lượt kiểm tra danh sách model. Đợi một lát rồi thử lại.',
+      catalog_unreachable: 'Không thể kết nối OpenAI để kiểm tra model. Kiểm tra mạng rồi thử lại.',
+      catalog: 'Không có model khả dụng được xác minh cho tài khoản này. Hãy thử lại hoặc kiểm tra quyền tài khoản.',
+      mode: 'Hãy chọn Tắt, Sau khi hồi hoặc Theo lịch trước khi lưu.',
+      consent: 'Hãy xác nhận cấu hình Auto-ping trước khi lưu.',
+      conflict: 'Cấu hình Auto-ping đã thay đổi ở nơi khác. Hãy tải lại trước khi lưu.',
+      rateLimited: 'Quá nhiều yêu cầu trong lúc kiểm tra. Đợi một lát rồi thử lại.',
+      server: 'Chưa thể hoàn thành yêu cầu. Kiểm tra kết nối rồi thử lại.'
+    },
+    resetCooldownBtn: 'Xóa tạm nghỉ',
+    resetCooldownTitle: label => (label ? `Xóa tạm nghỉ cho "${label}"?` : 'Xóa tạm nghỉ?'),
+    resetCooldownDesc: {
+      legacy_runtime: 'Hermes đang giữ thời gian tạm nghỉ cũ chưa rõ nguyên nhân chi tiết. Thao tác này chỉ gỡ trạng thái tạm nghỉ của Hermes, không tốn vé Reset và vẫn giữ nguyên các giới hạn riêng theo từng model.',
+      billing: 'Tài khoản này từng bị tạm nghỉ do lỗi hạn mức thanh toán hoặc hết credit. Nếu lỗi bên OpenAI chưa được xử lý, lượt gọi mới có thể bị tạm nghỉ lại. Thao tác này chỉ gỡ trạng thái tạm nghỉ của Hermes, không tốn vé Reset và vẫn giữ nguyên các giới hạn riêng theo từng model.',
+      auth: 'Tài khoản này từng bị tạm nghỉ do lỗi xác thực (HTTP 401 hoặc 403). Nếu chưa đăng nhập lại, lượt gọi mới có thể tiếp tục lỗi. Thao tác này chỉ gỡ trạng thái tạm nghỉ của Hermes, không tốn vé Reset và vẫn giữ nguyên các giới hạn riêng theo từng model.',
+      rate_limit: 'Tài khoản này đang tạm nghỉ sau khi gặp giới hạn lượt gọi (HTTP 429). Thao tác này chỉ gỡ trạng thái tạm nghỉ của Hermes, không tốn vé Reset và vẫn giữ nguyên các giới hạn riêng theo từng model.',
+      runtime: 'Tài khoản này đang trong thời gian tạm nghỉ của Hermes. Thao tác này chỉ gỡ trạng thái tạm nghỉ của Hermes, không tốn vé Reset và vẫn giữ nguyên các giới hạn riêng theo từng model.'
+    },
     reauthBtn: 'Đăng nhập lại',
     checkQuotaBtn: 'Kiểm tra hạn mức',
     renameBtn: 'Đổi tên',
@@ -812,7 +870,33 @@ function formatExactResetWallClock(isoStr, lang) {
 }
 
 const STOPPED_PING_REASONS = new Set(['paused', 'parked', 'reconnect', 'borrowed', 'endpoint'])
-const WAITING_PING_REASONS = new Set(['scheduled', 'baseline', 'interval', 'quota', 'weekly', 'active', 'cooldown', 'restricted', 'login', 'reset_pending', 'preparation_failed'])
+const KNOWN_API_ERROR_CODES = [
+  'catalog_rate_limited',
+  'catalog_unreachable',
+  'selection_changed',
+  'cooldown_changed',
+  'account_not_found',
+  'catalog_changed',
+  'reset_pending',
+  'catalog_auth',
+  'ping_changed',
+  'park_changed',
+  'order_changed',
+  'restricted',
+  'reconnect',
+  'borrowed',
+  'cooldown',
+  'endpoint',
+  'schedule',
+  'consent',
+  'catalog',
+  'parked',
+  'login',
+  'mode'
+]
+const KNOWN_API_ERROR_SET = new Set(KNOWN_API_ERROR_CODES)
+const CONTEXT_SENSITIVE_CODES = new Set(['login', 'mode'])
+const NETWORK_ERROR_RE = /ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|socket hang up|timed?\s*out|offline|disconnected|network|failed to fetch|load failed/i
 
 function normalizedAccountLabel(label) {
   return String(label || '').normalize('NFC').trim().toLocaleLowerCase()
@@ -841,18 +925,184 @@ function localizedQuotaErrorText(lastError, copy) {
   return Object.hasOwn(copy.quotaErrors, lastError) ? copy.quotaErrors[lastError] : lastError
 }
 
-function pingStateMeta(account, enabled, ping, copy, controlLabel = account.label) {
+function pingStateMeta(account, enabled, ping, copy, controlLabel = account.label, lang = 'en') {
   const pingOn = Boolean(ping && ping.mode !== 'off')
   const reason = ping?.reason || ''
   const running = pingOn && enabled && account.status !== 'dead' && !STOPPED_PING_REASONS.has(reason)
-  const state = !pingOn ? 'off' : !running ? 'stopped' : WAITING_PING_REASONS.has(reason) ? 'waiting' : 'active'
+  const state = !pingOn ? 'off' : !running ? 'stopped' : 'active'
+  const nextWall = ping?.next
+    ? formatExactResetWallClock(typeof ping.next === 'number' ? ping.next * 1000 : ping.next, lang)
+    : ''
   const title = [
     'Auto-ping · ' + controlLabel,
     copy.ping[ping?.mode || 'off'],
     reason && copy.ping[reason],
-    ping?.model
+    ping?.model,
+    nextWall && `${copy.checkNext} ${nextWall}`
   ].filter(Boolean).join(' · ')
   return { pingOn, running, state, word: copy.pingState[state], title }
+}
+
+function parseApiError(err) {
+  const raw = String(err?.message ?? (typeof err === 'string' ? err : '')).trim()
+  const body = raw.replace(/^(?:Error invoking remote method [^:]+:\s*|Error:\s*)+/i, '').trim()
+  const explicitStatus = err?.statusCode ?? err?.status
+  let status = Number.isInteger(explicitStatus) && explicitStatus > 0 ? explicitStatus : null
+  let rest = body
+  const statusMatch = body.match(/^(\d{3})(?:\s*:\s*|\s+|$)/)
+  if (statusMatch) {
+    if (status === null) status = Number(statusMatch[1])
+    rest = body.slice(statusMatch[0].length).trim()
+  }
+  let detail = rest
+  const locTokens = []
+  const braceIdx = rest.indexOf('{')
+  if (braceIdx >= 0) {
+    try {
+      const parsed = JSON.parse(rest.slice(braceIdx))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (typeof parsed.detail === 'string') {
+          detail = parsed.detail.trim()
+        } else if (Array.isArray(parsed.detail)) {
+          const msgs = []
+          for (const item of parsed.detail) {
+            if (typeof item === 'string') {
+              msgs.push(item)
+            } else if (item && typeof item === 'object') {
+              if (typeof item.msg === 'string') msgs.push(item.msg)
+              if (Array.isArray(item.loc)) {
+                for (const part of item.loc) {
+                  if (typeof part === 'string') locTokens.push(part.toLowerCase())
+                }
+              }
+            }
+          }
+          detail = msgs.join('; ').trim()
+        } else if (typeof parsed.error === 'string') {
+          detail = parsed.error.trim()
+        } else if (typeof parsed.code === 'string') {
+          detail = parsed.code.trim()
+        }
+      }
+    } catch {
+      // Keep raw trailing detail when the payload is not valid JSON.
+    }
+  }
+  const normDetail = detail.toLowerCase()
+  let code = ''
+  if (KNOWN_API_ERROR_SET.has(normDetail)) {
+    code = normDetail
+  } else {
+    const locMatch = locTokens.find(tok => KNOWN_API_ERROR_SET.has(tok))
+    if (locMatch) {
+      code = locMatch
+    } else {
+      const haystack = normDetail || body.toLowerCase()
+      for (const candidate of KNOWN_API_ERROR_CODES) {
+        if (CONTEXT_SENSITIVE_CODES.has(candidate)) continue
+        const pattern = new RegExp(`(?:^|[^a-z0-9_])${candidate}(?:$|[^a-z0-9_])`)
+        if (pattern.test(haystack)) {
+          code = candidate
+          break
+        }
+      }
+      if (!code && /\baccount\s+not\s+found\b/.test(haystack)) {
+        code = 'account_not_found'
+      }
+    }
+  }
+  const isNetwork = !code && status === null && NETWORK_ERROR_RE.test(body)
+  return { status, code, detail, isNetwork }
+}
+
+function pingErrorMeta(err, account, copy, lang = 'en') {
+  const { status, code, isNetwork } = parseApiError(err)
+  const unlockMs = typeof account?.runtime_cooldown_until === 'number' && Number.isFinite(account.runtime_cooldown_until) && account.runtime_cooldown_until > 0
+    ? account.runtime_cooldown_until * 1000
+    : typeof account?.cooldown_remaining_seconds === 'number' && account.cooldown_remaining_seconds > 0
+      ? Date.now() + account.cooldown_remaining_seconds * 1000
+      : 0
+  const untilWall = unlockMs ? formatExactResetWallClock(unlockMs, lang) : ''
+  const primaryNote = account?.is_primary_singleton ? ` ${copy.reconnectPrimary}` : ''
+
+  if (code === 'ping_changed') {
+    return { message: copy.pingChanged, canRetry: false, isConflict: true, isCatalogChanged: false }
+  }
+  if (code === 'catalog_changed') {
+    return { message: copy.modelChanged, canRetry: true, isConflict: false, isCatalogChanged: true }
+  }
+  if (code === 'catalog') {
+    return { message: copy.pingError.catalog, canRetry: true, isConflict: false, isCatalogChanged: true }
+  }
+  if (code === 'cooldown') {
+    return { message: copy.pingError.cooldown(untilWall), canRetry: false, isConflict: false, isCatalogChanged: false }
+  }
+  if (code === 'reconnect' || code === 'catalog_auth') {
+    return { message: copy.pingError[code] + primaryNote, canRetry: false, isConflict: false, isCatalogChanged: false }
+  }
+  if (code === 'parked' || code === 'endpoint' || code === 'borrowed' || code === 'restricted' || code === 'mode' || code === 'consent') {
+    return { message: copy.pingError[code], canRetry: false, isConflict: false, isCatalogChanged: false }
+  }
+  if (code === 'login' || code === 'reset_pending' || code === 'catalog_rate_limited' || code === 'catalog_unreachable') {
+    return { message: copy.pingError[code], canRetry: true, isConflict: false, isCatalogChanged: false }
+  }
+  if (code === 'schedule') {
+    return { message: copy.scheduleError, canRetry: false, isConflict: false, isCatalogChanged: false }
+  }
+  if (code === 'cooldown_changed') {
+    return { message: copy.cooldownChanged, canRetry: false, isConflict: false, isCatalogChanged: false }
+  }
+  if (code === 'account_not_found' || status === 404) {
+    return { message: copy.accountGone, canRetry: false, isConflict: false, isCatalogChanged: false }
+  }
+  if (status === 401 || status === 403) {
+    return { message: copy.pingError.catalog_auth + primaryNote, canRetry: false, isConflict: false, isCatalogChanged: false }
+  }
+  if (status === 409) {
+    return { message: copy.pingError.conflict, canRetry: false, isConflict: true, isCatalogChanged: false }
+  }
+  if (status === 422) {
+    return { message: copy.scheduleError, canRetry: false, isConflict: false, isCatalogChanged: false }
+  }
+  if (status === 429) {
+    return { message: copy.pingError.rateLimited, canRetry: true, isConflict: false, isCatalogChanged: false }
+  }
+  if ((status !== null && status >= 500) || isNetwork) {
+    return { message: copy.pingError.server, canRetry: true, isConflict: false, isCatalogChanged: false }
+  }
+  return { message: copy.pingError.server, canRetry: status === null || status >= 500, isConflict: false, isCatalogChanged: false }
+}
+
+function isQuotaHealthyForReset(account, reserve5hPct, reserve7dPct) {
+  const q = account?.quota
+  if (!q || !q.fetched_at || q.uncertain || q.last_error || q.quota_exhausted || q.quota_reserved) {
+    return false
+  }
+  const validPct = val => typeof val === 'number' && Number.isFinite(val) && val >= 0 && val <= 100
+  const hasSession = validPct(q.session_used_pct)
+  const hasWeekly = validPct(q.weekly_used_pct)
+  if (!hasSession && !hasWeekly) return false
+  if (hasSession) {
+    const rem5h = 100 - q.session_used_pct
+    if (rem5h <= 0) return false
+    if (typeof reserve5hPct === 'number' && reserve5hPct >= 1 && reserve5hPct <= 99 && rem5h <= reserve5hPct) return false
+  }
+  if (hasWeekly) {
+    const rem7d = 100 - q.weekly_used_pct
+    if (rem7d <= 0) return false
+    if (typeof reserve7dPct === 'number' && reserve7dPct >= 1 && reserve7dPct <= 99 && rem7d <= reserve7dPct) return false
+  }
+  const extras = Array.isArray(q.extra_windows) ? q.extra_windows : []
+  if (extras.some(win => typeof win?.used_percent === 'number' && Number.isFinite(win.used_percent) && win.used_percent >= 100)) {
+    return false
+  }
+  return true
+}
+
+function resetRuntimeDescription(account, copy) {
+  const prov = account?.runtime_cooldown_provenance
+  const key = prov === 'billing' || prov === 'auth' || prov === 'rate_limit' || prov === 'runtime' ? prov : 'legacy_runtime'
+  return copy.resetCooldownDesc[key]
 }
 
 function resolveQuotaTone(remaining, reserveFloorPct, uncertain) {
@@ -1944,9 +2194,11 @@ function PingDialog({ account, accountLabel, initial, pool, ctx, copy, lang, onC
   const available = models.includes(resolved)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const [errorRetryable, setErrorRetryable] = useState(false)
   const path = '/accounts/' + encodeURIComponent(account.id)
   const active = mode !== 'off'
-  const allowed = account.status !== 'parked' && account.status !== 'dead'
+  const blockedReason = account.status === 'dead' ? 'reconnect' : account.status === 'parked' ? 'parked' : account.status === 'exhausted' ? 'cooldown' : ''
+  const allowed = !blockedReason
 
   const [schedule, setSchedule] = useState(() => current.schedule || {
     start: '09:30', count: 3, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', catch_up: false
@@ -1983,7 +2235,8 @@ function PingDialog({ account, accountLabel, initial, pool, ctx, copy, lang, onC
       else setPreview(result)
     }).catch(err => {
       if (cancelled) return
-      const invalid = [400, 422].includes(err?.status) || /\b(?:400|422)\b|^schedule$/.test(err?.message || '')
+      const parsed = parseApiError(err)
+      const invalid = [400, 422].includes(parsed.status) || parsed.code === 'schedule'
       setPreviewError(invalid ? 'invalid' : 'offline')
     })
     return () => { cancelled = true }
@@ -2005,23 +2258,36 @@ function PingDialog({ account, accountLabel, initial, pool, ctx, copy, lang, onC
   }, [expires, expired, mode, allowed, resolved])
 
   useEffect(() => {
-    if (!active || !allowed) return
+    if (!active || !allowed) {
+      setError('')
+      setErrorRetryable(false)
+      return
+    }
     let cancelled = false
     setCatalog(null)
     setError('')
+    setErrorRetryable(false)
     ctx.rest(path + '/ping-models').then(result => {
       if (cancelled) return
-      if (result?.models?.length && result.models.includes(result.suggested_model)) setCatalog(result)
-      else setError(copy.ping.catalog)
-    }).catch(() => {
-      if (!cancelled) setError(copy.ping.catalog)
+      if (result?.models?.length && result.models.includes(result.suggested_model)) {
+        setCatalog(result)
+      } else {
+        setError(copy.pingError.catalog)
+        setErrorRetryable(true)
+      }
+    }).catch(err => {
+      if (cancelled) return
+      const meta = pingErrorMeta(err, account, copy, lang)
+      setError(meta.message)
+      setErrorRetryable(meta.canRetry)
     })
     return () => { cancelled = true }
-  }, [active, allowed, path, ctx, copy, reload])
+  }, [active, allowed, path, ctx, copy, lang, reload])
 
   async function review() {
     setSaving(true)
     setError('')
+    setErrorRetryable(false)
     try {
       const latest = onReview(await ctx.rest('/state'))
       if (!latest) return
@@ -2036,8 +2302,10 @@ function PingDialog({ account, accountLabel, initial, pool, ctx, copy, lang, onC
       setComparing(edited)
       setConflict(false)
       if (edited) setReload(n => n + 1)
-    } catch {
-      setError(copy.actionFailed)
+    } catch (err) {
+      const meta = pingErrorMeta(err, account, copy, lang)
+      setError(meta.message)
+      setErrorRetryable(meta.canRetry)
     } finally {
       setSaving(false)
     }
@@ -2052,6 +2320,7 @@ function PingDialog({ account, accountLabel, initial, pool, ctx, copy, lang, onC
     if (!canSave) return
     setSaving(true)
     setError('')
+    setErrorRetryable(false)
     try {
       const body = { mode, expected_revision: revision }
       if (active) body.model = model
@@ -2061,13 +2330,14 @@ function PingDialog({ account, accountLabel, initial, pool, ctx, copy, lang, onC
       onSaved(updated)
       onClose()
     } catch (err) {
-      if (err?.message?.includes('ping_changed')) {
+      const meta = pingErrorMeta(err, account, copy, lang)
+      if (meta.isConflict) {
         setConflict(true)
         return
       }
-      const changed = /catalog_changed|\bcatalog\b/.test(err?.message || '')
-      if (changed) setCatalog(null)
-      setError(changed ? copy.modelChanged : copy.actionFailed)
+      if (meta.isCatalogChanged) setCatalog(null)
+      setError(meta.message)
+      setErrorRetryable(meta.canRetry)
     } finally {
       setSaving(false)
     }
@@ -2077,6 +2347,7 @@ function PingDialog({ account, accountLabel, initial, pool, ctx, copy, lang, onC
     timeZone: schedule.timezone, weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
   })
   const fieldClass = 'w-full min-w-0 rounded-md border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary) px-2 py-2 text-sm'
+  const blockedNotice = !allowed ? pingErrorMeta({ message: blockedReason }, account, copy, lang).message : ''
   return h(Dialog, { open: true, onOpenChange: shown => !shown && !saving && onClose() },
     h(DialogContent, { className: cn(DIALOG_MAX_HEIGHT_CLASS, 'max-w-sm') },
       h(DialogHeader, null,
@@ -2096,6 +2367,7 @@ function PingDialog({ account, accountLabel, initial, pool, ctx, copy, lang, onC
             if (e.target.value === 'off') {
               setCatalog(null)
               setError('')
+              setErrorRetryable(false)
             }
             setMode(e.target.value)
           } },
@@ -2155,11 +2427,11 @@ function PingDialog({ account, accountLabel, initial, pool, ctx, copy, lang, onC
           model === 'auto' && current.model && suggested && current.model !== suggested &&
             h('p', { role: 'status', className: 'break-all text-xs text-muted-foreground' }, copy.autoChange(current.model, suggested)),
           !catalog && !error && h('span', { role: 'status' }, copy.checkingModels),
-          !catalog && error && h(Button, { size: 'sm', variant: 'outline', onClick: () => setReload(n => n + 1) }, copy.retryBtn),
+          !catalog && error && errorRetryable && h(Button, { size: 'sm', variant: 'outline', onClick: () => setReload(n => n + 1) }, copy.retryBtn),
           catalog && !available && h('span', { role: 'alert' }, copy.unavailableModel),
           h('p', { className: 'text-xs text-muted-foreground' }, copy.pingCost)
         ),
-        !allowed && h('p', { role: 'status' }, account.status === 'dead' ? copy.ping.reconnect : copy.ping.parked),
+        blockedNotice && h('p', { role: 'status', className: 'rounded-lg border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary) px-3 py-2 text-xs leading-relaxed text-foreground' }, blockedNotice),
         stale && h('div', { className: 'grid gap-2', role: 'alert' },
           copy.pingChanged,
           h(Button, { size: 'sm', variant: 'outline', onClick: review, disabled: saving }, copy.reloadPing)
@@ -2217,6 +2489,7 @@ function AccountCard({
   onPing,
   compatible,
   onReset,
+  onResetRuntime,
   onRedeemClick,
   onReauth,
   onRenameClick,
@@ -2231,8 +2504,10 @@ function AccountCard({
   const isNextPriority = account.status === 'ok' && !account.model_blocked && account.index === nextSlot
   const ping = account.auto_ping
   const controlLabel = accountControlLabel(account, hasDuplicateLabel)
-  const pingMeta = pingStateMeta(account, enabled, ping, copy, controlLabel)
+  const pingMeta = pingStateMeta(account, enabled, ping, copy, controlLabel, lang)
   const pingLabel = 'Auto-ping · ' + controlLabel
+  const pingDescId = 'ping-desc-' + account.id
+  const quotaHealthy = account.status === 'exhausted' && isQuotaHealthyForReset(account, reserve5hPct, reserve7dPct)
   const detailsSummaryText = copy.moreActions + (account.model_cooldowns?.length ? ' · ' + copy.restricted + ' (' + account.model_cooldowns.length + ')' : '')
   const checkQuotaText = checking ? copy.checkingBtn : copy.checkQuotaBtn
   const q = account.quota || {}
@@ -2261,23 +2536,23 @@ function AccountCard({
   const switchGreen = enabled && !isDead
 
   const statusBadgeNode = h(Badge, { variant: meta.badge }, meta.text)
-  const pingButtonStyle = pingMeta.state === 'active'
-    ? {
-        backgroundColor: 'color-mix(in srgb, var(--ui-green) 12%, var(--ui-bg-elevated))',
-        borderColor: 'color-mix(in srgb, var(--ui-green) 45%, var(--ui-stroke-primary))',
-        color: 'var(--ui-text-primary)'
-      }
-    : pingMeta.state === 'waiting'
-      ? {
-          backgroundColor: 'var(--ui-bg-elevated)',
-          borderColor: 'var(--ui-stroke-primary)',
-          color: 'var(--ui-text-secondary)'
-        }
-      : {
-          backgroundColor: 'transparent',
-          borderColor: 'var(--ui-stroke-secondary)',
-          color: 'var(--ui-text-secondary)'
-        }
+  const pingButtonStyle = {
+    active: {
+      backgroundColor: 'color-mix(in srgb, var(--ui-green) 12%, var(--ui-bg-elevated))',
+      borderColor: 'color-mix(in srgb, var(--ui-green) 45%, var(--ui-stroke-primary))',
+      color: 'var(--ui-text-primary)'
+    },
+    stopped: {
+      backgroundColor: 'var(--ui-bg-elevated)',
+      borderColor: 'var(--ui-stroke-primary)',
+      color: 'var(--ui-text-secondary)'
+    },
+    off: {
+      backgroundColor: 'transparent',
+      borderColor: 'var(--ui-stroke-secondary)',
+      color: 'var(--ui-text-secondary)'
+    }
+  }[pingMeta.state]
 
   return h(
     'div',
@@ -2372,20 +2647,21 @@ function AccountCard({
             className: 'inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition-colors disabled:opacity-50',
             style: pingButtonStyle,
             'aria-label': pingLabel,
+            'aria-describedby': pingDescId,
             'aria-haspopup': 'dialog',
             'data-ping-state': pingMeta.state,
             title: pingMeta.title,
             onClick: onPing
           },
           icons.Zap ? h(icons.Zap, { className: 'size-3.5' }) : '⚡',
-          pingMeta.running &&
+          pingMeta.state === 'active' &&
             h('span', {
               'aria-hidden': true,
-              className: 'size-1.5 rounded-full',
-              style: { backgroundColor: pingMeta.state === 'active' ? 'var(--ui-green)' : 'var(--ui-status-warning, #b45309)' }
+              className: 'size-1.5 rounded-full bg-(--ui-green)'
             }),
           h('span', null, pingMeta.word)
         ),
+        h('span', { id: pingDescId, className: 'sr-only' }, pingMeta.title),
         h(
           'button',
           {
@@ -2458,6 +2734,8 @@ function AccountCard({
             lang
           })
         ),
+    quotaHealthy &&
+      h('p', { role: 'status', className: 'text-xs text-(--ui-text-secondary)' }, copy.recoveredCooldownNote),
     h(
       'div',
       { className: 'flex flex-wrap items-center justify-between gap-2 pt-0.5' },
@@ -2541,13 +2819,25 @@ function AccountCard({
               onClick: () => onReauth(account)
             },
             copy.reauthBtn
+          ),
+        account.status === 'exhausted' &&
+          h(
+            Button,
+            {
+              size: 'sm',
+              variant: quotaHealthy ? 'secondary' : 'outline',
+              disabled: busy || !compatible,
+              'aria-label': `${copy.resetCooldownBtn} · ${controlLabel}`,
+              onClick: () => onResetRuntime?.(account)
+            },
+            copy.resetCooldownBtn
           )
       ),
       h(
         Button,
         {
           size: 'sm',
-          variant: 'ghost',
+          variant: account.status === 'exhausted' && !quotaHealthy ? 'secondary' : 'ghost',
           disabled: busy || !enabled || (isDead && account.status_detail !== 'quota_401'),
           'aria-label': `${checkQuotaText} · ${controlLabel}`,
           onClick: () => onRefreshOne(account.id)
@@ -2627,18 +2917,6 @@ function AccountCard({
                   )
               )
             ),
-            account.status === 'exhausted' &&
-              h(
-                Button,
-                {
-                  size: 'sm',
-                  variant: 'outline',
-                  disabled: busy,
-                  'aria-label': `${copy.resetCooldownBtn} · ${controlLabel}`,
-                  onClick: () => onReset(account.id)
-                },
-                copy.resetCooldownBtn
-              ),
             h(
               Button,
               {
@@ -2943,6 +3221,7 @@ function ProfileSettings({ ctx, activeProfile }) {
   const [parkTarget, setParkTarget] = useState(null)
   const [removeTarget, setRemoveTarget] = useState(null)
   const [redeemTarget, setRedeemTarget] = useState(null)
+  const [resetRuntimeTarget, setResetRuntimeTarget] = useState(null)
 
   const stateQuery = usePoolState(ctx, queryKey)
 
@@ -2973,7 +3252,8 @@ function ProfileSettings({ ctx, activeProfile }) {
       return refreshPoolState(nextData, checkReadiness)
     },
     onError: async (err, { inDialog, parkId }) => {
-      if (err?.message?.includes('park_changed')) {
+      const parsed = parseApiError(err)
+      if (parsed.code === 'park_changed' || err?.message?.includes('park_changed')) {
         setParkTarget(null)
         await qc.invalidateQueries({ queryKey })
         host.notifyError(copy.parkChanged)
@@ -2982,13 +3262,17 @@ function ProfileSettings({ ctx, activeProfile }) {
         if (parkReasons(account, updated).length) setParkTarget(parkId)
         return
       }
-      if (err?.message?.includes('order_changed')) {
+      if (parsed.code === 'cooldown_changed') {
+        setResetRuntimeTarget(null)
+        host.notifyError(copy.cooldownChanged)
+      } else if (parsed.code === 'order_changed' || err?.message?.includes('order_changed')) {
         host.notifyError(copy.orderChanged)
-      } else if (err?.message?.includes('account_not_found')) {
+      } else if (parsed.code === 'account_not_found') {
         setRenameTarget(null)
         setRemoveTarget(null)
         setRedeemTarget(null)
         setParkTarget(null)
+        setResetRuntimeTarget(null)
         host.notifyError(copy.accountGone)
       } else if (!inDialog) {
         host.notifyError(errorText(err, copy.actionFailed))
@@ -3045,6 +3329,7 @@ function ProfileSettings({ ctx, activeProfile }) {
   const resetOption = accounts.find(a => a.id === data.reset_target)
   const resetOwner = accounts.find(a => a.index === data.reset_owner_slot)
   const redeemAccount = accounts.find(a => a.id === redeemTarget)
+  const resetRuntimeAccount = accounts.find(a => a.id === resetRuntimeTarget && a.status === 'exhausted')
   const pingAccount = accounts.find(a => a.id === pingTarget?.id)
   const parkAccount = accounts.find(a => a.id === parkTarget && a.status !== 'parked')
   const parkWarning = account => parkReasons(account, data)
@@ -3234,6 +3519,7 @@ function ProfileSettings({ ctx, activeProfile }) {
               onToggle: account => parkWarning(account) ? setParkTarget(account.id) : toggle(account),
               onPing: () => setPingTarget(acc),
               onReset: (id, model) => runAction.mutate({ path: `/accounts/${encodeURIComponent(id)}/reset`, body: { model } }),
+              onResetRuntime: target => setResetRuntimeTarget(target.id),
               onRedeemClick: target => setRedeemTarget(target),
               onReauth: target => {
                 setReauthTarget(target)
@@ -3438,6 +3724,26 @@ function ProfileSettings({ ctx, activeProfile }) {
           body: { confirmations: parkReasons(parkAccount, data) }, parkId: parkAccount.id, inDialog: true
         })
         setParkTarget(null)
+      }
+    }),
+    h(ConfirmDialog, {
+      open: Boolean(resetRuntimeAccount),
+      onClose: () => setResetRuntimeTarget(null),
+      title: copy.resetCooldownTitle(accountControlLabel(resetRuntimeAccount, duplicateLabels)),
+      description: resetRuntimeDescription(resetRuntimeAccount, copy),
+      confirmLabel: copy.resetCooldownBtn,
+      onConfirm: async () => {
+        if (!resetRuntimeAccount || anyBusy) return
+        await runAction.mutateAsync({
+          path: `/accounts/${encodeURIComponent(resetRuntimeAccount.id)}/reset-runtime`,
+          body: {
+            expected_until: resetRuntimeAccount.runtime_cooldown_until ?? undefined,
+            expected_reason: resetRuntimeAccount.last_error_reason ?? undefined
+          },
+          inDialog: true,
+          checkReadiness: true
+        })
+        setResetRuntimeTarget(null)
       }
     }),
     h(ConfirmDialog, {
