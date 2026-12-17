@@ -59,6 +59,7 @@ refresh_quotas = _service.refresh_quotas
 remove_account = _service.remove_account
 rename_account = _service.rename_account
 reset_account_cooldown = _service.reset_account_cooldown
+reset_runtime_cooldown = _service.reset_runtime_cooldown
 set_pool_strategy = _service.set_pool_strategy
 unpark_account = _service.unpark_account
 update_plugin_settings = _service.update_plugin_settings
@@ -158,6 +159,12 @@ class RedeemResetBody(BaseModel):
 
 class ResetBody(BaseModel):
     model: str | None = Field(default=None, min_length=1)
+
+
+class ResetRuntimeBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    expected_until: float | None = Field(default=None, gt=0)
+    expected_reason: str | None = Field(default=None, max_length=128)
 
 
 class StrategyBody(BaseModel):
@@ -311,6 +318,19 @@ def api_unpark_account(entry_id: str) -> dict[str, Any]:
 @router.post("/accounts/{entry_id}/reset")
 def api_reset_account(entry_id: str, body: ResetBody | None = None) -> dict[str, Any]:
     _unwrap_or_400(reset_account_cooldown(AccountId(entry_id), model=body.model if body else None))
+    return get_pool_overview(refresh_quota=False)
+
+
+@router.post("/accounts/{entry_id}/reset-runtime")
+def api_reset_runtime_cooldown(entry_id: str, body: ResetRuntimeBody | None = None) -> dict[str, Any]:
+    params = body or ResetRuntimeBody()
+    _unwrap_or_400(
+        reset_runtime_cooldown(
+            AccountId(entry_id),
+            expected_until=params.expected_until,
+            expected_reason=params.expected_reason,
+        )
+    )
     return get_pool_overview(refresh_quota=False)
 
 

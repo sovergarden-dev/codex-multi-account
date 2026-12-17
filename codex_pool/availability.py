@@ -425,9 +425,33 @@ def _is_hermes_probe_clearable(code: Any, reason: Any, message: Any, failure_rea
 
 
 def _is_rate_limit_shaped(code: Any, reason: Any, message: Any, failure_reason: Any) -> bool:
-    if failure_reason in (FAILURE_REASON_BILLING, FAILURE_REASON_BILLING_UNVERIFIED):
+    if code in (401, 402, 403):
+        return False
+    if failure_reason in ("auth", "auth_permanent", FAILURE_REASON_BILLING, FAILURE_REASON_BILLING_UNVERIFIED):
         return False
     return _is_hermes_probe_clearable(code, reason, message, failure_reason)
+
+
+def classify_runtime_cooldown(entry: PooledCredential, now: float, *, sole: bool = False) -> tuple[float, str] | None:
+    if entry.last_error_reason == PARKED_REASON or is_quota_pause(entry) or entry.last_status != STATUS_EXHAUSTED:
+        return None
+    until = runtime_deadline(entry, sole)
+    if until is None or until <= now:
+        return None
+    if (
+        entry.last_error_code == 503
+        and entry.last_error_reason == "runtime_cooldown"
+        and entry.last_error_message == "Resuming prior cooldown"
+        and entry.failure_reason is None
+    ):
+        return until, "legacy_runtime"
+    if entry.last_error_code == 402 or entry.failure_reason in (FAILURE_REASON_BILLING, FAILURE_REASON_BILLING_UNVERIFIED):
+        return until, "billing"
+    if entry.last_error_code in (401, 403) or entry.failure_reason in ("auth", "auth_permanent"):
+        return until, "auth"
+    if _is_rate_limit_shaped(entry.last_error_code, entry.last_error_reason, entry.last_error_message, entry.failure_reason):
+        return until, "rate_limit"
+    return until, "runtime"
 
 
 def _capture_runtime_meta(entry: PooledCredential, until: float) -> dict[str, Any]:
@@ -522,6 +546,10 @@ def _clear_pause(entry: PooledCredential, now: float) -> PooledCredential:
         last_error_message=None, last_error_reset_at=None, status_cleared_at=max(now, (entry.last_status_at or 0) + 0.001),
         extra={k: v for k, v in entry.extra.items() if k not in _POOL_STATUS_EXTRA_FIELDS},
     )
+
+
+def clear_runtime_pause(entry: PooledCredential, now: float) -> PooledCredential:
+    return _clear_pause(entry, now)
 
 
 def _paused(entry: PooledCredential, reason: str, message: str, until: float, now: float, *, failure_reason: str | None = None):

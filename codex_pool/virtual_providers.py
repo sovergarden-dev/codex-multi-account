@@ -158,27 +158,53 @@ def resolve_available_codex_models() -> list[str]:
     return model_catalog()[0]
 
 
-def _fetch_live_codex_models(token: str, base_url: str, *, verified_only: bool = False) -> list[str] | None:
+def _fetch_live_codex_models_result(
+    token: str,
+    base_url: str,
+    *,
+    verified_only: bool = False,
+) -> tuple[list[str] | None, str | None]:
     clean_base = (base_url or CODEX_DEFAULT_BASE_URL).rstrip("/")
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/json",
         **codex_headers_for_token(token, base_url=clean_base),
     }
+    saw_empty = False
+    last_error: str | None = None
     try:
         with httpx.Client(timeout=8.0) as client:
             for client_ver in _CODEX_CLIENT_VERSIONS:
                 url = f"{clean_base}/models?client_version={client_ver}"
                 resp = client.get(url, headers=headers)
+                if resp.status_code in (401, 403):
+                    return None, "catalog_auth"
+                if resp.status_code == 429:
+                    return None, "catalog_rate_limited"
                 if resp.status_code != 200:
+                    last_error = "catalog_unreachable"
                     continue
-                payload = resp.json() if resp.content else {}
-                slugs = _ranked_visible_slugs(payload.get("models") if isinstance(payload, dict) else [])
+                try:
+                    payload = resp.json() if resp.content else None
+                except (ValueError, TypeError):
+                    last_error = "catalog_unreachable"
+                    continue
+                if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
+                    last_error = "catalog_unreachable"
+                    continue
+                slugs = _ranked_visible_slugs(payload["models"])
                 if slugs:
-                    return slugs if verified_only else _finalize_model_list(slugs)
-    except Exception:
-        return None
-    return None
+                    return (slugs if verified_only else _finalize_model_list(slugs)), None
+                saw_empty = True
+    except (httpx.HTTPError, OSError, ValueError):
+        return None, "catalog_unreachable"
+    if saw_empty:
+        return [], "catalog"
+    return None, last_error or "catalog"
+
+
+def _fetch_live_codex_models(token: str, base_url: str, *, verified_only: bool = False) -> list[str] | None:
+    return _fetch_live_codex_models_result(token, base_url, verified_only=verified_only)[0]
 
 
 def _seat_bindings() -> dict[str, dict[Path, dict[str, Any]]]:

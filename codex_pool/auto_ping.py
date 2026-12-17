@@ -247,10 +247,19 @@ def _prepared_token(pool, entry):
     return token
 
 
-def live_models(token):
-    from .virtual_providers import _fetch_live_codex_models
+class _CatalogFetchError(RuntimeError):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
 
-    return _fetch_live_codex_models(token, CODEX_DEFAULT_BASE_URL, verified_only=True) or []
+
+def live_models(token):
+    from .virtual_providers import _fetch_live_codex_models_result
+
+    models, error = _fetch_live_codex_models_result(token, CODEX_DEFAULT_BASE_URL, verified_only=True)
+    if models is None:
+        raise _CatalogFetchError(error or "catalog")
+    return models
 
 
 def catalog(key):
@@ -264,8 +273,12 @@ def catalog(key):
     reason = _blocked(current, service.load_plugin_state(), time.time())
     if reason or not token or current.runtime_api_key != token:
         return {"ok": False, "error": reason or "reconnect"}
+    try:
+        fetched = live_models(token)
+    except _CatalogFetchError as exc:
+        return {"ok": False, "error": exc.code}
     models = [
-        m for m in live_models(token)
+        m for m in fetched
         if _MODEL.fullmatch(m) and m.lower() != "auto" and not model_cooldown_until(current, m)
     ]
     if not models:

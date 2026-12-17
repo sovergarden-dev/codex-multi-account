@@ -35,10 +35,10 @@ from . import CODEX_DEFAULT_BASE_URL, CODEX_PROVIDER_ID, PLUGIN_ID, PLUGIN_VERSI
 from . import auto_ping
 from .availability import (
     PARKED_REASON, QUOTA_AUTH_ERROR, PoolConflict, PoolSaveError, _drop_runtime, _hold_runtime, account_status,  # noqa: F401
-    borrowed_pool_root, clear_held_quota_runtime, has_auth_episode, inspect_quota, is_empty_refresh_bench,
-    is_quota_pause, is_reserve_pause, locked_pool, matches_own_refresh_bench, model_limits, normalize_quota_cache,
-    reconcile_pauses, reserve_policy, runtime_deadline, save_pool_changes, secret_fingerprint, timestamp,
-    try_profile_lock, valid_percent,
+    borrowed_pool_root, classify_runtime_cooldown, clear_held_quota_runtime, clear_runtime_pause, has_auth_episode,
+    inspect_quota, is_empty_refresh_bench, is_quota_pause, is_reserve_pause, locked_pool, matches_own_refresh_bench,
+    model_limits, normalize_quota_cache, reconcile_pauses, reserve_policy, runtime_deadline, save_pool_changes,
+    secret_fingerprint, timestamp, try_profile_lock, valid_percent,
 )
 from .jwt_meta import (
     build_seat_provider_id,
@@ -1095,6 +1095,11 @@ def _pool_snapshot(*, read_only=False, config=None) -> PoolSnapshot:
         session_pct = None if q_info["session_reset_passed"] else cached_q.get("session_used_pct")
         weekly_pct = None if q_info["weekly_reset_passed"] else cached_q.get("weekly_used_pct")
         banked_resets = max(0, int(cached_q.get("banked_resets") or 0))
+        runtime_info = (
+            None
+            if (eff_status != "exhausted" or matches_own_refresh_bench(entry, cached_q))
+            else classify_runtime_cooldown(entry, now, sole=sole_cred)
+        )
 
         accounts.append({
             "id": entry.id,
@@ -1113,6 +1118,8 @@ def _pool_snapshot(*, read_only=False, config=None) -> PoolSnapshot:
             "model_cooldowns": model_limits(entry, now),
             "status_detail": status_detail,
             "cooldown_remaining_seconds": cooldown_remaining,
+            "runtime_cooldown_until": runtime_info[0] if runtime_info else None,
+            "runtime_cooldown_provenance": runtime_info[1] if runtime_info else None,
             "last_error_code": None if is_quota_pause(entry) else entry.last_error_code,
             "last_error_reason": (
                 None if (eff_status == "parked" or is_quota_pause(entry)) else entry.last_error_reason
@@ -1140,6 +1147,7 @@ def _pool_snapshot(*, read_only=False, config=None) -> PoolSnapshot:
                 "last_error": cached_q.get("last_error"),
                 "reserved_floor_pct": q_info["reserved_floor_pct"],
                 "quota_exhausted": bool(q_info["quota_exhausted"]),
+                "quota_reserved": bool(q_info["quota_reserved"]),
             },
         })
 
@@ -1178,7 +1186,7 @@ def _pool_snapshot(*, read_only=False, config=None) -> PoolSnapshot:
         "reset_target": reset_target,
         "reset_status": state["redemption"].get("status"),
         "diagnostics": {
-            "backend_version": PLUGIN_VERSION, "protocol": 9,
+            "backend_version": PLUGIN_VERSION, "protocol": 10,
             "restart_required": any(not p.exists() or p.stat().st_mtime_ns != stamp for p, stamp in _LOADED_STAMPS.items()),
             "last_quota_at": max((a["quota"]["fetched_at"] or 0 for a in accounts), default=0),
         },
@@ -1406,6 +1414,61 @@ def park_account(target: PoolTarget, *, confirmations: set[str] | None = None) -
 
 def unpark_account(target: PoolTarget) -> dict[str, Any]:
     return _set_parked(target, False)
+
+
+def reset_runtime_cooldown(
+    target: PoolTarget,
+    *,
+    expected_until: float | None = None,
+    expected_reason: str | None = None,
+) -> dict[str, Any]:
+    with locked_pool():
+        pool, _idx, entry, err = _resolve_pool_target(target)
+        if entry is None:
+            return {"ok": False, "error": err or "account_not_found"}
+        state = load_plugin_state()
+        parked = set(state["parked_ids"])
+        now = time.time()
+        if entry.last_status == STATUS_DEAD or is_entry_parked(entry, parked):
+            return {"ok": False, "error": "Reconnect or unpark this account first."}
+        entries = pool.entries()
+        sole = sum(e.last_status != STATUS_DEAD for e in entries) <= 1
+        cached_q, _, _ = normalize_quota_cache(entry, state["quota_cache"].get(entry.id))
+        reserve, reserve_unknown = _read_reserve_policy_strict()
+        eff_status, _, _ = account_status(
+            entry, parked, now, cached_q=cached_q, sole_credential=sole,
+            reserve=reserve, preserve_existing_reserve=reserve_unknown,
+        )
+        runtime_info = (
+            None
+            if matches_own_refresh_bench(entry, cached_q)
+            else classify_runtime_cooldown(entry, now, sole=sole)
+        )
+        if eff_status != "exhausted" or runtime_info is None:
+            if expected_until is not None or expected_reason is not None:
+                return {"ok": False, "conflict": "cooldown_changed", "error": "Account cooldown changed. Refresh and retry."}
+            return {"ok": False, "error": "Account is not in a runtime cooldown."}
+        until, _provenance = runtime_info
+        if (
+            (expected_until is not None and not (abs(until - expected_until) <= 1.0))
+            or (expected_reason is not None and (entry.last_error_reason or "") != expected_reason)
+        ):
+            return {"ok": False, "conflict": "cooldown_changed", "error": "Account cooldown changed. Refresh and retry."}
+        cleared_entry = clear_runtime_pause(entry, now)
+        applied = save_pool_changes(entries, [cleared_entry], clear_ids=[entry.id])
+        if entry.id not in applied:
+            return {"ok": False, "conflict": "cooldown_changed", "error": "The account changed or was removed during reset."}
+        dropped = _drop_runtime(state, entry.id)
+        reconciled = reconcile_pauses(
+            state, persist_state=save_plugin_state, reserve=reserve, preserve_existing_reserve=reserve_unknown,
+        )
+        if reconciled or dropped:
+            save_plugin_state(state)
+    from .virtual_providers import sync_virtual_providers
+
+    sync_virtual_providers()
+    notify_state_updated("reset")
+    return {"ok": True, "data": {"id": entry.id, "cleared": 1}}
 
 
 def reset_account_cooldown(target: PoolTarget | None = None, *, model: str | None = None) -> dict[str, Any]:

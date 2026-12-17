@@ -2738,7 +2738,8 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
         entry = load_pool("openai-codex").entries()[0]
         for catch_up, limit in ((True, 1800), (False, 60)):
             schedule = {"start": start, "count": 2, "timezone": "UTC", "catch_up": catch_up}
-            self.assertTrue(ping.configure(key, mode="schedule", model="small", schedule=schedule)["ok"])
+            with patch("time.time", return_value=slot - 90):
+                self.assertTrue(ping.configure(key, mode="schedule", model="small", schedule=schedule)["ok"])
             for delay in (14, 15, 16, 45, 90, limit - 31, limit - 30, limit):
                 with self.subTest(delay=delay, catch_up=catch_up), patch("time.time", return_value=slot - 60):
                     cfg = service.load_plugin_state()["auto_ping"][key]
@@ -2783,7 +2784,7 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
         url = f"/accounts/{first}/auto-ping"
         with client, patch.object(api._ping, "live_models", return_value=["small"]):
             initial = client.get("/state").json()
-            self.assertEqual(initial["diagnostics"]["protocol"], 9)
+            self.assertEqual(initial["diagnostics"]["protocol"], 10)
             self.assertEqual(initial["accounts"][0]["auto_ping"]["revision"], "")
             enable = {"mode": "reset", "model": "small", "expected_revision": ""}
             current = client.post(url, json=enable).json()["accounts"][0]["auto_ping"]
@@ -4720,6 +4721,277 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
 
         decl = read_python_declaration(REPO_ROOT)
         self.assertFalse(decl.installs_packages)
+
+    def test_legacy_runtime_cooldown_marker_stays_exhausted_with_provenance(self) -> None:
+        first, _ = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(0, weekly=0))
+        now = time.time()
+        until = now + 94 * 3600
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        rows[0].update({
+            "last_status": "exhausted",
+            "last_status_at": now - 60,
+            "last_error_code": 503,
+            "last_error_reason": "runtime_cooldown",
+            "last_error_message": "Resuming prior cooldown",
+            "last_error_reset_at": until,
+            "cooldown_kind": "window",
+        })
+        rows[0].pop("failure_reason", None)
+        persist_pool_entries("openai-codex", rows)
+
+        with patch("time.time", return_value=now):
+            overview = service.get_pool_overview(refresh_quota=False)
+        acc = overview["accounts"][0]
+        self.assertEqual((acc["status"], acc["status_detail"]), ("exhausted", "runtime_cooldown"))
+        self.assertEqual(acc["runtime_cooldown_provenance"], "legacy_runtime")
+        self.assertAlmostEqual(acc["runtime_cooldown_until"], until, delta=1.0)
+        live = load_pool("openai-codex").entries()[0]
+        self.assertEqual((live.last_status, live.last_error_code, live.last_error_reason), ("exhausted", 503, "runtime_cooldown"))
+
+    def test_protected_runtime_cooldown_markers_never_autoclear_and_reject_held_clear(self) -> None:
+        first, _ = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(0, weekly=0))
+        now = time.time()
+        cases = [
+            ("billing_402_quota_msg", {"last_error_code": 402, "last_error_reason": "billing_limit", "last_error_message": "Billing quota reached", "last_error_reset_at": now + 3600, "cooldown_kind": "window"}, "billing", True),
+            ("auth_401_quota_msg", {"last_error_code": 401, "last_error_reason": "unauthorized", "last_error_message": "Quota check failed 401", "last_error_reset_at": now + 1800, "cooldown_kind": "window"}, "auth", True),
+            ("auth_403_perm", {"last_error_code": 403, "last_error_reason": "forbidden", "last_error_message": "Rate limit forbidden", "last_error_reset_at": now + 1800, "failure_reason": "auth_permanent"}, "auth", True),
+            ("billing_unverified", {"last_error_code": 503, "last_error_reason": "billing_check", "last_error_message": "Billing quota unverified", "last_error_reset_at": now + 900, "failure_reason": "billing_unverified"}, "billing", True),
+            ("server_502", {"last_error_code": 502, "last_error_reason": "server_error", "last_error_message": "Upstream bad gateway", "last_error_reset_at": now + 900}, "runtime", False),
+        ]
+        for label, fields, expected_prov, check_held in cases:
+            with self.subTest(case=label):
+                rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+                for k in ("failure_reason", "cooldown_kind", "transient_strikes", "transient_at"):
+                    rows[0].pop(k, None)
+                rows[0].update({"last_status": "exhausted", "last_status_at": now - 5, **fields})
+                persist_pool_entries("openai-codex", rows)
+
+                with patch("time.time", return_value=now):
+                    overview = service.get_pool_overview(refresh_quota=False)
+                acc = overview["accounts"][0]
+                self.assertEqual(acc["status"], "exhausted")
+                self.assertEqual(acc["runtime_cooldown_provenance"], expected_prov)
+                live = load_pool("openai-codex").entries()[0]
+                self.assertEqual(live.last_status, "exhausted")
+
+                if check_held:
+                    state = service.load_plugin_state()
+                    availability._hold_runtime(state, live, fields["last_error_reset_at"])
+                    self.assertFalse(availability.clear_held_quota_runtime(state, first))
+
+    def test_reset_runtime_cooldown_clears_only_account_pause_and_preserves_models_priority_and_banked(self) -> None:
+        first, second = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(10, weekly=15, banked=3))
+        self._refresh(second, self._usage(10, weekly=15))
+        now = time.time()
+        until = now + 94 * 3600
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        rows[0].update({
+            "last_status": "exhausted",
+            "last_status_at": now - 60,
+            "last_error_code": 503,
+            "last_error_reason": "runtime_cooldown",
+            "last_error_message": "Resuming prior cooldown",
+            "last_error_reset_at": until,
+            "cooldown_kind": "window",
+            "model_cooldowns": {"gpt-6-sol": now + 7200, "gpt-6-luna": now + 5400},
+            "model_cooldown_kinds": {"gpt-6-sol": "entitlement", "gpt-6-luna": "window"},
+        })
+        persist_pool_entries("openai-codex", rows)
+        state = service.load_plugin_state()
+        availability._hold_runtime(state, load_pool("openai-codex").entries()[0], until)
+        service.save_plugin_state(state)
+
+        _, client = self._dashboard_client()
+        with client:
+            before = client.get("/state").json()
+            acc1 = before["accounts"][0]
+            self.assertEqual(acc1["runtime_cooldown_provenance"], "legacy_runtime")
+            resp = client.post(
+                f"/accounts/{first}/reset-runtime",
+                json={"expected_until": acc1["runtime_cooldown_until"], "expected_reason": "runtime_cooldown"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            after = resp.json()
+
+        cleared = after["accounts"][0]
+        self.assertEqual([a["id"] for a in after["accounts"]], [first, second])
+        self.assertEqual(cleared["status"], "ok")
+        self.assertIsNone(cleared["runtime_cooldown_until"])
+        self.assertIsNone(cleared["runtime_cooldown_provenance"])
+        self.assertEqual(cleared["quota"]["banked_resets"], 3)
+        self.assertFalse(cleared["quota"]["quota_reserved"])
+        self.assertEqual(
+            {(m["model"], m["kind"]) for m in cleared["model_cooldowns"]},
+            {("gpt-6-sol", "entitlement"), ("gpt-6-luna", "window")},
+        )
+        live = load_pool("openai-codex").entries()[0]
+        self.assertIsNone(live.last_status)
+        self.assertEqual(live.model_cooldown_kinds, {"gpt-6-sol": "entitlement", "gpt-6-luna": "window"})
+        final_state = service.load_plugin_state()
+        self.assertNotIn(first, final_state["runtime_until"])
+        self.assertNotIn(first, final_state["runtime_meta"])
+
+    def test_reset_runtime_cooldown_conflicts_and_reapplies_active_quota(self) -> None:
+        first, second = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(100, seconds=600, weekly=10, week_seconds=50000, banked=1))
+        self._refresh(second, self._usage(10, seconds=600, weekly=10, week_seconds=50000))
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        now = max(time.time(), float(rows[0].get("last_status_at") or 0), float(rows[0].get("status_cleared_at") or 0)) + 1.0
+        until = now + 3600
+        rows[0].update({
+            "last_status": "exhausted",
+            "last_status_at": now,
+            "last_error_code": 429,
+            "last_error_reason": "rate_limit",
+            "last_error_message": "Rate limit reached",
+            "last_error_reset_at": until,
+            "failure_reason": "rate_limit",
+            "model_cooldowns": {"gpt-6-luna": now + 5400},
+            "model_cooldown_kinds": {"gpt-6-luna": "window"},
+        })
+        persist_pool_entries("openai-codex", rows)
+
+        _, client = self._dashboard_client()
+        with client, patch("time.time", return_value=now + 1.0):
+            acc1 = client.get("/state").json()["accounts"][0]
+            self.assertEqual(acc1["status"], "exhausted")
+            self.assertEqual(acc1["runtime_cooldown_provenance"], "rate_limit")
+            self.assertEqual(client.post(f"/accounts/{first}/reset-runtime", json={"expected_until": until + 30}).status_code, 409)
+            mismatch_reason = client.post(f"/accounts/{first}/reset-runtime", json={"expected_reason": "other"})
+            self.assertEqual((mismatch_reason.status_code, mismatch_reason.json()["detail"]), (409, "cooldown_changed"))
+            self.assertEqual(client.post(f"/accounts/{first}/reset-runtime", json={"unexpected": 1}).status_code, 422)
+            self.assertEqual(client.post(f"/accounts/{first}/reset-runtime", json={"expected_until": -5}).status_code, 422)
+
+            reapplied = client.post(
+                f"/accounts/{first}/reset-runtime",
+                json={"expected_until": acc1["runtime_cooldown_until"], "expected_reason": "rate_limit"},
+            )
+            self.assertEqual(reapplied.status_code, 200)
+            after = reapplied.json()["accounts"][0]
+            self.assertEqual(after["status"], "quota_exhausted")
+            self.assertTrue(after["quota"]["quota_exhausted"])
+            self.assertFalse(after["quota"]["quota_reserved"])
+            self.assertEqual([m["model"] for m in after["model_cooldowns"]], ["gpt-6-luna"])
+
+            already_cleared = client.post(
+                f"/accounts/{first}/reset-runtime",
+                json={"expected_until": acc1["runtime_cooldown_until"], "expected_reason": "rate_limit"},
+            )
+            self.assertEqual((already_cleared.status_code, already_cleared.json()["detail"]), (409, "cooldown_changed"))
+
+        self.assertFalse(service.reset_runtime_cooldown(first)["ok"])
+        self.assertTrue(service.reset_account_cooldown(first, model="gpt-6-luna")["ok"])
+
+    def test_reset_runtime_cooldown_reapplies_active_reserve_pause(self) -> None:
+        first, _ = self._seed_primary_and_secondary()
+        self.assertTrue(service.update_plugin_settings({"reserve_5h_enabled": True, "reserve_5h_pct": 10})["ok"])
+        self._refresh(first, self._usage(92, seconds=600, weekly=10, week_seconds=50000))
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        now = max(time.time(), float(rows[0].get("last_status_at") or 0), float(rows[0].get("status_cleared_at") or 0)) + 1.0
+        rows[0].update({
+            "last_status": "exhausted",
+            "last_status_at": now,
+            "last_error_code": 402,
+            "last_error_reason": "billing_limit",
+            "last_error_message": "Insufficient billing balance",
+            "last_error_reset_at": now + 7200,
+            "failure_reason": "billing",
+        })
+        persist_pool_entries("openai-codex", rows)
+        state = service.load_plugin_state()
+        availability._hold_runtime(state, load_pool("openai-codex").entries()[0], now + 7200)
+        service.save_plugin_state(state)
+
+        with patch("time.time", return_value=now + 1.0):
+            res = service.reset_runtime_cooldown(first, expected_until=now + 7200, expected_reason="billing_limit")
+            self.assertTrue(res["ok"])
+            reserved_acc = service.get_pool_overview(refresh_quota=False)["accounts"][0]
+        self.assertEqual(reserved_acc["status"], "quota_reserved")
+        self.assertTrue(reserved_acc["quota"]["quota_reserved"])
+        self.assertNotIn(first, service.load_plugin_state()["runtime_until"])
+        self.assertNotIn(first, service.load_plugin_state()["runtime_meta"])
+
+    def test_auto_ping_blocks_cooldown_and_distinguishes_catalog_failures(self) -> None:
+        import httpx
+
+        ping = importlib.import_module("codex_multi_account_pkg.codex_pool.auto_ping")
+        first, second = self._seed_primary_and_secondary()
+        self._refresh(first, self._usage(10, seconds=600, weekly=10, week_seconds=50000))
+        self._refresh(second, self._usage(10, seconds=600, weekly=10, week_seconds=50000))
+        now = time.time()
+
+        with patch.object(ping, "live_models", return_value=["gpt-6-luna"]):
+            self.assertTrue(ping.configure(first, mode="reset", model="gpt-6-luna", consent=True)["ok"])
+
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        rows[0].update({
+            "last_status": "exhausted",
+            "last_status_at": now - 5,
+            "last_error_code": 503,
+            "last_error_reason": "runtime_cooldown",
+            "last_error_message": "Resuming prior cooldown",
+            "last_error_reset_at": now + 3600,
+        })
+        persist_pool_entries("openai-codex", rows)
+        self.assertEqual(ping.catalog(first), {"ok": False, "error": "cooldown"})
+        self.assertEqual(ping.configure(first, mode="reset", model="gpt-6-luna", consent=True), {"ok": False, "error": "cooldown"})
+        self.assertTrue(ping.configure(first, mode="off")["ok"])
+
+        self.assertTrue(service.update_plugin_settings({"reserve_5h_enabled": True, "reserve_5h_pct": 10})["ok"])
+        self._refresh(first, self._usage(92, seconds=600, weekly=10, week_seconds=50000))
+        now2 = time.time() + 5
+        rows = [e.to_dict() for e in load_pool("openai-codex").entries()]
+        rows[0].update({
+            "last_status": "exhausted",
+            "last_status_at": now2,
+            "last_error_code": 429,
+            "last_error_reason": "rate_limit",
+            "last_error_message": "Rate limit reached",
+            "last_error_reset_at": now2 + 1800,
+            "failure_reason": "rate_limit",
+        })
+        persist_pool_entries("openai-codex", rows)
+        with patch("time.time", return_value=now2 + 1):
+            reserved_overview = service.get_pool_overview(refresh_quota=False)
+            self.assertEqual(reserved_overview["accounts"][0]["status"], "quota_reserved")
+            self.assertGreater(service.load_plugin_state()["runtime_until"].get(first, 0), now2 + 1)
+            self.assertEqual(ping.catalog(first), {"ok": False, "error": "cooldown"})
+            self.assertEqual(ping.configure(first, mode="reset", model="gpt-6-luna", consent=True), {"ok": False, "error": "cooldown"})
+            self.assertTrue(ping.configure(first, mode="off")["ok"])
+
+        class _CatalogResp:
+            def __init__(self, status_code: int, *, content: bytes = b"{}", body=None, json_err: Exception | None = None):
+                self.status_code = status_code
+                self.content = content
+                self._body = body
+                self._json_err = json_err
+
+            def json(self):
+                if self._json_err is not None:
+                    raise self._json_err
+                return self._body
+
+        _, client = self._dashboard_client()
+        error_cases = [
+            ("http_401", lambda *_a, **_kw: _CatalogResp(401), "catalog_auth"),
+            ("http_403", lambda *_a, **_kw: _CatalogResp(403), "catalog_auth"),
+            ("http_429", lambda *_a, **_kw: _CatalogResp(429), "catalog_rate_limited"),
+            ("http_503", lambda *_a, **_kw: _CatalogResp(503), "catalog_unreachable"),
+            ("malformed_json", lambda *_a, **_kw: _CatalogResp(200, content=b"{bad", json_err=ValueError("bad json")), "catalog_unreachable"),
+            ("missing_models_list", lambda *_a, **_kw: _CatalogResp(200, body={"unexpected": 1}), "catalog_unreachable"),
+            ("httpx_error", MagicMock(side_effect=httpx.ConnectError("down")), "catalog_unreachable"),
+            ("os_error", MagicMock(side_effect=OSError("socket closed")), "catalog_unreachable"),
+            ("genuine_empty", lambda *_a, **_kw: _CatalogResp(200, body={"models": []}), "catalog"),
+        ]
+        with client:
+            for name, fake_get, expected_error in error_cases:
+                with self.subTest(case=name), patch("httpx.Client.get", fake_get):
+                    self.assertEqual(ping.catalog(second), {"ok": False, "error": expected_error})
+                    resp = client.get(f"/accounts/{second}/ping-models")
+                    self.assertEqual((resp.status_code, resp.json()["detail"]), (400, expected_error))
 
 
 if __name__ == "__main__":
