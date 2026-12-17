@@ -4,6 +4,23 @@ All notable changes to the **Codex Multi-Account** plugin are documented in this
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.3] - 2026-12-17
+
+### Added
+- Add `reset_runtime_cooldown()` (`codex_pool/service.py`), `classify_runtime_cooldown()` and `clear_runtime_pause()` (`codex_pool/availability.py`), `POST /accounts/{entry_id}/reset-runtime` (`dashboard/plugin_api.py`), and `runtime_cooldown_until`, `runtime_cooldown_provenance`, and `quota.quota_reserved` snapshot fields (`Protocol 10`) so Desktop can lift account-level Hermes runtime pauses with optimistic `expected_until` and `expected_reason` checks (`409 cooldown_changed`) without spending banked Reset credits or clearing model-specific cooldowns.
+- Add recovered-quota status gating and notice (`isQuotaHealthyForReset` and `recoveredCooldownNote` in `desktop/plugin.js`) plus provenance-aware `ConfirmDialog` descriptions explaining `legacy_runtime`, `billing`, `auth`, `rate_limit`, and `runtime` cooldowns before clearing.
+
+### Changed
+- Simplify Desktop Auto-ping button states (`desktop/plugin.js`) from four states (`WAITING_PING_REASONS` and amber `Wait` removed) to three (`On`, `Paused`, and `Off`; `Đang bật`, `Tạm dừng`, and `Tắt` in Vietnamese), moving the mode, waiting reason, model, and formatted next-check time into button `title` tooltips, `sr-only` `aria-describedby` descriptions, and `Details`.
+- Promote **Reset Cooldown** (`Xóa tạm nghỉ` in Vietnamese) from `Details` onto the primary action row of `exhausted` Desktop account cards, styling **Reset Cooldown** as secondary when verified quota has recovered and **Check Quota** as secondary when it has not, and update `README.md` for Protocol 10, runtime cooldown reset conflict checks, and the simplified Auto-ping states.
+- Split Codex live model discovery (`_fetch_live_codex_models_result` in `codex_pool/virtual_providers.py`, wrapped by `_fetch_live_codex_models`, and `_CatalogFetchError` in `codex_pool/auto_ping.py`) to surface allowlisted `catalog_auth`, `catalog_rate_limited`, `catalog_unreachable`, and `catalog` error codes through `PingDialog`'s shared `parseApiError` and `pingErrorMeta` parsers (`desktop/plugin.js`).
+- Expand test coverage in `tests/test_codex_multi_account.py` (6 new tests covering legacy and protected cooldown markers, runtime reset isolation, conflict guards, active quota/reserve re-application, and Auto-ping catalog error codes) and `tests/desktop.test.cjs` (EN/VI 3-state Auto-ping buttons, `PingDialog` cooldown blocking and 8 IPC/HTTP error cases, primary-row cooldown reset placement, recovered-quota note gating, and `409 cooldown_changed` handling).
+
+### Fixed
+- Tighten `_is_rate_limit_shaped()` in `codex_pool/availability.py` to exclude HTTP `401`, `402`, and `403` and `auth`/`auth_permanent` markers, preventing `_reconcile()`, `account_status()`, and `clear_held_quota_runtime()` from automatically clearing `legacy_runtime`, `billing`, `auth`, and `5xx` runtime cooldowns.
+- Block `PingDialog` (`desktop/plugin.js`) from requesting `/ping-models` or showing `Retry` when an account is in `exhausted` (`cooldown`), `dead` (`reconnect`), or `parked` status, show localized cooldown guidance while still allowing switching Auto-ping to `Off`, preserve unsaved drafts when returning to `ok`, and offer `Retry` only for retryable errors.
+- Pin `time.time` during `ping.configure()` in `test_schedule_rechecks_active_windows_only_with_room_for_two_samples` (`tests/test_codex_multi_account.py`) to eliminate real wall-clock minute-boundary test flakes.
+
 ## [1.6.2] - 2026-12-17
 
 ### Changed

@@ -43,7 +43,7 @@ import {
 
 const PLUGIN_ID = 'codex-multi-account'
 const PROTOCOL = 10
-const DESKTOP_VERSION = '1.6.2'
+const DESKTOP_VERSION = '1.6.3'
 const SETTINGS_PAGE_ID = 'accounts'
 const QUERY_ROOT = ['plugin', PLUGIN_ID, 'state']
 const REFRESH_INTERVAL_PRESETS = [1, 3, 5, 10, 15, 30, 60]
