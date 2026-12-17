@@ -4986,9 +4986,25 @@ with patch("time.time", return_value=float(sys.argv[1])), patch.object(ping, "se
             ("os_error", MagicMock(side_effect=OSError("socket closed")), "catalog_unreachable"),
             ("genuine_empty", lambda *_a, **_kw: _CatalogResp(200, body={"models": []}), "catalog"),
         ]
+        def _fake_httpx(fake_get):
+            class _FakeClient:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return False
+
+                def get(self, url, headers=None):
+                    return fake_get(self, url, headers=headers)
+
+            return SimpleNamespace(Client=_FakeClient, HTTPError=httpx.HTTPError)
+
         with client:
             for name, fake_get, expected_error in error_cases:
-                with self.subTest(case=name), patch("httpx.Client.get", fake_get):
+                with self.subTest(case=name), patch.object(virtual_providers, "httpx", _fake_httpx(fake_get)):
                     self.assertEqual(ping.catalog(second), {"ok": False, "error": expected_error})
                     resp = client.get(f"/accounts/{second}/ping-models")
                     self.assertEqual((resp.status_code, resp.json()["detail"]), (400, expected_error))
