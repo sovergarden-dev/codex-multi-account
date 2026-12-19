@@ -7,7 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ## [Unreleased]
 
 ### Added
-- Add Codex Multi-Account Monitor as an independent Desktop package for the Hermes catalog. It uses the focused profile’s model inventory to display per-account usage and local threshold alerts in English and Vietnamese.
+- Add Codex Multi-Account Monitor as an independent Desktop package for the Hermes catalog. It uses the focused profile’s model inventory to display per-account usage and local threshold alerts.
+- Support nine interface languages in Monitor. Start in English, restore saved choices and offer a Follow Hermes setting alongside English, Vietnamese, Simplified Chinese, Japanese, Korean, Spanish, Brazilian Portuguese, French and German.
 
 ## [1.6.3] - 2026-12-17
 

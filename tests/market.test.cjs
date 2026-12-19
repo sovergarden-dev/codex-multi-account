@@ -37,7 +37,7 @@ async function mount(t, read, options = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
   const calls = []
   const visited = []
-  const storage = new Map()
+  const storage = options.storage ?? new Map()
   let owner = routeA
   let epoch = 1
   let page, chip
@@ -45,6 +45,13 @@ async function mount(t, read, options = {}) {
     Badge: ({ children }) => h('span', null, children),
     Button: ({ size, variant, ...props }) => h('button', props),
     Input: props => h('input', props),
+    Select: ({ value, onValueChange, children }) => h('select', {
+      value, onChange: event => onValueChange(event.target.value), 'aria-label': children[0].props['aria-label']
+    }, children[1]),
+    SelectContent: ({ children }) => children,
+    SelectItem: ({ value, children }) => h('option', { value }, children),
+    SelectTrigger: () => null,
+    SelectValue: () => null,
     icons: { RefreshCw: () => null },
     STATUSBAR_AREAS: { right: 'statusBar.right' },
     pluginSettingsHref: key => 'plugins/' + key,
@@ -93,6 +100,16 @@ async function mount(t, read, options = {}) {
     epoch++
     await render()
   }
+  const language = () => container.querySelector('select')
+  const chooseLanguage = async value => {
+    const select = language()
+    assert.ok(select, 'Language picker is missing')
+    assert.ok([...select.options].some(option => option.value === value), 'Missing language ' + value)
+    await act(async () => {
+      select.value = value
+      select.dispatchEvent(new window.Event('change', { bubbles: true }))
+    })
+  }
   const click = async label => {
     const target = Array.from(container.querySelectorAll('button')).find(button => button.textContent === label)
     assert.ok(target, 'Expected button ' + label)
@@ -108,7 +125,7 @@ async function mount(t, read, options = {}) {
   }
   await render()
   return {
-    calls, storage, visited, click, input, switchTo, render,
+    calls, storage, visited, click, input, switchTo, render, language, chooseLanguage,
     text: () => container.textContent,
     cards: () => [...container.querySelectorAll('article')].map(node => node.textContent),
     meters: () => [...container.querySelectorAll('[role="meter"]')].map(node => Number(node.getAttribute('aria-valuenow'))),
@@ -233,7 +250,7 @@ test('a failed refresh clears the old balance and keeps private error details of
 test('a custom provider with the Codex slug is excluded and sign-in stays in Hermes', async t => {
   const ui = await mount(t, () => ({ providers: [
     { slug: 'openai-codex', is_user_defined: true, usage: { windows: [usage('Weekly', 3)] } }
-  ] }), { locale: 'vi-VN' })
+  ] }), { locale: 'vi-VN', storage: new Map([['language', 'auto']]) })
   assert.match(ui.text(), /Kết nối tài khoản/)
   assert.deepEqual(ui.meters(), [])
   await ui.click('Quản lý tài khoản')
@@ -243,7 +260,7 @@ test('a custom provider with the Codex slug is excluded and sign-in stays in Her
 test('the language switch works on English-only hosts and preserves unsaved percentages', async t => {
   const ui = await mount(t, () => inventory([account('Studio', 91, 25)]))
   await ui.input('weekly', '11')
-  await ui.click('Tiếng Việt')
+  await ui.chooseLanguage('vi')
   assert.match(ui.text(), /Hạn mức|hạn mức/)
   assert.equal(ui.chip().textContent, 'Codex 1 cảnh báo')
   assert.equal(document.querySelector('input[name="weekly"]').value, '11')
@@ -252,6 +269,74 @@ test('the language switch works on English-only hosts and preserves unsaved perc
   assert.equal(document.querySelector('input[name="weekly"]').value, '6')
   await ui.switchTo(routeA)
   assert.equal(document.querySelector('input[name="weekly"]').value, '11')
-  await ui.click('English')
+  await ui.chooseLanguage('en')
   assert.match(ui.text(), /Low-quota alerts/)
+})
+
+test('first launch uses English even on a Vietnamese host, with explicit follow-Hermes mode', async t => {
+  const options = { locale: 'vi-VN' }
+  const ui = await mount(t, () => inventory([account('Work', 91, 25)]), options)
+  assert.match(ui.text(), /Codex accounts/)
+  assert.equal(ui.language().value, 'en')
+  assert.equal(ui.storage.size, 0)
+  await ui.chooseLanguage('auto')
+  assert.equal(ui.storage.get('language'), 'auto')
+  assert.match(ui.text(), /Tài khoản Codex/)
+  for (const [locale, title] of [['zh_Hans_CN', 'Codex 账户'], ['pt-BR', 'Contas Codex'], ['de-AT', 'Codex-Konten'], ['pl-PL', 'Codex accounts']]) {
+    options.locale = locale
+    await ui.render()
+    assert.equal(document.querySelector('h2').textContent, title)
+    assert.equal(ui.language().value, 'auto')
+  }
+  await ui.chooseLanguage('en')
+  options.locale = 'vi'
+  await ui.render()
+  assert.equal(document.querySelector('h2').textContent, 'Codex accounts')
+  assert.equal(ui.calls.length, 1)
+})
+
+test('all languages update the page, quota, alerts and status bar without refetching', async t => {
+  const ui = await mount(t, () => inventory([account('Studio', 91.5, 25), account('Other', 40, 94)]))
+  const cases = [
+    ['vi', 'Tài khoản Codex', '2 cảnh báo', '8,5% còn lại'],
+    ['es', 'Cuentas de Codex', '2 alertas', 'Queda un 8,5 %'],
+    ['fr', 'Comptes Codex', '2 alertes', '8,5 % restants'],
+    ['de', 'Codex-Konten', '2 Warnungen', '8,5 % übrig'],
+    ['pt-BR', 'Contas Codex', '2 alertas', '8,5% restantes'],
+    ['zh-CN', 'Codex 账户', '2 条提醒', '剩余 8.5%'],
+    ['ja', 'Codex アカウント', 'アラート 2 件', '残り 8.5%'],
+    ['ko', 'Codex 계정', '알림 2개', '8.5% 남음'],
+    ['en', 'Codex accounts', '2 alerts', '8.5% left']
+  ]
+  for (const [locale, heading, alerts, left] of cases) {
+    await ui.chooseLanguage(locale)
+    assert.equal(ui.storage.get('language'), locale)
+    assert.equal(document.querySelector('h2').textContent, heading)
+    assert.equal(ui.chip().textContent, 'Codex ' + alerts)
+    assert.equal(document.querySelector('article strong').textContent.replaceAll('\u00a0', ' '), left)
+    assert.deepEqual(ui.meters(), [8.5, 75, 60, 6])
+  }
+  assert.equal(ui.calls.length, 1)
+})
+
+test('a previously saved language survives host changes and stays selected on a failed write', async t => {
+  const storage = new Map([['language', 'vi']])
+  const ui = await mount(t, () => inventory([]), { storage, locale: 'ja-JP', readOnly: true })
+  assert.equal(ui.language().value, 'vi')
+  await ui.chooseLanguage('fr')
+  assert.equal(ui.language().value, 'vi')
+  assert.equal(storage.get('language'), 'vi')
+  assert.match(document.querySelector('[role="alert"]').textContent, /Chưa lưu/)
+})
+
+test('invalid saved locale falls back to English and the language picker works without an owner', async t => {
+  const storage = new Map([['language', 'constructor']])
+  const ui = await mount(t, () => inventory([]), { storage, locale: 'vi' })
+  await ui.switchTo(null)
+  assert.equal(ui.language().value, 'en')
+  await ui.chooseLanguage('es')
+  assert.match(ui.text(), /Selecciona un perfil/)
+  assert.equal(ui.chip(), null)
+  await ui.switchTo(routeA)
+  assert.equal(document.querySelector('h2').textContent, 'Cuentas de Codex')
 })

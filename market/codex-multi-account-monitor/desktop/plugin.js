@@ -3,6 +3,11 @@ import {
   Badge,
   Button,
   Input,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
   STATUSBAR_AREAS,
   host,
   icons,
@@ -22,6 +27,9 @@ const REFRESH_MS = 60_000
 
 const messages = {
   en: {
+    name: 'English',
+    language: 'Language',
+    auto: 'Follow Hermes',
     heading: 'Codex accounts',
     profile: 'Profile',
     refresh: 'Refresh',
@@ -34,7 +42,7 @@ const messages = {
     missingOwner: 'Select a profile in Hermes to see its accounts.',
     session: '5 hours',
     weekly: 'Weekly',
-    left: 'left',
+    remaining: value => value + ' left',
     resets: 'Resets',
     ready: 'Above thresholds',
     low: 'Low quota',
@@ -53,6 +61,9 @@ const messages = {
     above: 'above thresholds'
   },
   vi: {
+    name: 'Tiếng Việt',
+    language: 'Ngôn ngữ',
+    auto: 'Theo Hermes',
     heading: 'Tài khoản Codex',
     profile: 'Hồ sơ',
     refresh: 'Làm mới',
@@ -65,7 +76,7 @@ const messages = {
     missingOwner: 'Chọn hồ sơ trong Hermes để xem danh sách tài khoản.',
     session: '5 giờ',
     weekly: 'Tuần',
-    left: 'còn lại',
+    remaining: value => value + ' còn lại',
     resets: 'Đặt lại',
     ready: 'Trên ngưỡng',
     low: 'Sắp hết',
@@ -82,7 +93,274 @@ const messages = {
     alerts: count => count + ' cảnh báo',
     unavailableValue: 'Chưa có số liệu',
     above: 'trên ngưỡng'
+  },
+  es: {
+    name: 'Español',
+    language: 'Idioma',
+    auto: 'Usar el idioma de Hermes',
+    heading: 'Cuentas de Codex',
+    profile: 'Perfil',
+    refresh: 'Actualizar',
+    refreshing: 'Actualizando…',
+    accounts: 'Gestionar cuentas',
+    account: 'Cuenta',
+    checking: 'Consultando el uso de Codex en Hermes…',
+    empty: 'Conecta una cuenta de Codex en Hermes para ver el uso.',
+    failed: 'Hermes no ha podido obtener los datos de uso. Intenta actualizar de nuevo.',
+    missingOwner: 'Selecciona un perfil en Hermes para ver sus cuentas.',
+    session: '5 horas',
+    weekly: 'Semanal',
+    remaining: value => 'Queda un ' + value,
+    resets: 'Se restablece el',
+    ready: 'Por encima de los umbrales',
+    low: 'Poca cuota',
+    limited: 'Uso limitado',
+    unavailable: 'Inicia sesión',
+    unknown: 'Esperando datos',
+    incomplete: 'Datos parciales',
+    thresholds: 'Alertas de cuota baja',
+    hint: 'Se marca la cuenta cuando la cuota restante de cualquiera de los dos períodos llega al umbral. Hermes decide qué cuenta usar.',
+    save: 'Guardar alertas',
+    saved: 'Alertas guardadas',
+    invalid: 'Introduce porcentajes enteros del 1 al 99.',
+    saveError: 'No se ha podido guardar la configuración. Inténtalo de nuevo.',
+    alerts: count => count + (count === 1 ? ' alerta' : ' alertas'),
+    unavailableValue: 'Sin datos',
+    above: 'por encima de los umbrales'
+  },
+  fr: {
+    name: 'Français',
+    language: 'Langue',
+    auto: 'Suivre la langue de Hermes',
+    heading: 'Comptes Codex',
+    profile: 'Profil',
+    refresh: 'Actualiser',
+    refreshing: 'Actualisation…',
+    accounts: 'Gérer les comptes',
+    account: 'Compte',
+    checking: 'Lecture des quotas Codex dans Hermes…',
+    empty: 'Connectez un compte Codex dans Hermes pour voir votre consommation.',
+    failed: 'Hermes n’a pas pu récupérer les derniers relevés. Réessayez d’actualiser.',
+    missingOwner: 'Sélectionnez un profil dans Hermes pour voir ses comptes.',
+    session: '5 heures',
+    weekly: 'Semaine',
+    remaining: value => value + ' restants',
+    resets: 'Réinitialisation le',
+    ready: 'Au-dessus des seuils',
+    low: 'Quota faible',
+    limited: 'Usage limité',
+    unavailable: 'Connexion requise',
+    unknown: 'En attente',
+    incomplete: 'Données partielles',
+    thresholds: 'Alertes de quota faible',
+    hint: 'Un compte est signalé dès que le quota restant atteint le seuil d’une des deux périodes. Hermes choisit le compte à utiliser.',
+    save: 'Enregistrer les alertes',
+    saved: 'Alertes enregistrées',
+    invalid: 'Saisissez des pourcentages entiers de 1 à 99.',
+    saveError: 'Échec de l’enregistrement des paramètres. Réessayez.',
+    alerts: count => count + (count === 1 ? ' alerte' : ' alertes'),
+    unavailableValue: 'Aucun relevé',
+    above: 'au-dessus des seuils'
+  },
+  de: {
+    name: 'Deutsch',
+    language: 'Sprache',
+    auto: 'Sprache von Hermes',
+    heading: 'Codex-Konten',
+    profile: 'Profil',
+    refresh: 'Aktualisieren',
+    refreshing: 'Wird aktualisiert…',
+    accounts: 'Konten verwalten',
+    account: 'Konto',
+    checking: 'Codex-Nutzung wird von Hermes abgerufen…',
+    empty: 'Verbinde ein Codex-Konto in Hermes, um die Nutzung zu sehen.',
+    failed: 'Hermes konnte die aktuellen Nutzungsdaten nicht laden. Versuche es erneut.',
+    missingOwner: 'Wähle in Hermes ein Profil aus, um dessen Konten zu sehen.',
+    session: '5 Stunden',
+    weekly: 'Woche',
+    remaining: value => value + ' übrig',
+    resets: 'Zurücksetzung am',
+    ready: 'Über den Schwellenwerten',
+    low: 'Wenig Kontingent',
+    limited: 'Eingeschränkt',
+    unavailable: 'Anmeldung erforderlich',
+    unknown: 'Warte auf Daten',
+    incomplete: 'Unvollständige Daten',
+    thresholds: 'Warnungen bei knappem Kontingent',
+    hint: 'Ein Konto wird markiert, sobald das Restkontingent in einem der beiden Zeiträume den Schwellenwert erreicht. Hermes wählt das Konto aus.',
+    save: 'Warnungen speichern',
+    saved: 'Warnungen gespeichert',
+    invalid: 'Gib ganze Prozentwerte von 1 bis 99 ein.',
+    saveError: 'Die Einstellungen konnten nicht gespeichert werden. Versuche es erneut.',
+    alerts: count => count + (count === 1 ? ' Warnung' : ' Warnungen'),
+    unavailableValue: 'Keine Angabe',
+    above: 'über den Schwellenwerten'
+  },
+  'pt-BR': {
+    name: 'Português (Brasil)',
+    language: 'Idioma',
+    auto: 'Usar idioma do Hermes',
+    heading: 'Contas Codex',
+    profile: 'Perfil',
+    refresh: 'Atualizar',
+    refreshing: 'Atualizando…',
+    accounts: 'Gerenciar contas',
+    account: 'Conta',
+    checking: 'Consultando o uso do Codex no Hermes…',
+    empty: 'Conecte uma conta Codex no Hermes para ver seu consumo.',
+    failed: 'O Hermes não conseguiu carregar os dados de uso. Tente atualizar novamente.',
+    missingOwner: 'Selecione um perfil no Hermes para ver as contas.',
+    session: '5 horas',
+    weekly: 'Semanal',
+    remaining: value => value + ' restantes',
+    resets: 'Renova em',
+    ready: 'Acima dos limites de alerta',
+    low: 'Cota baixa',
+    limited: 'Uso limitado',
+    unavailable: 'Login necessário',
+    unknown: 'Aguardando dados',
+    incomplete: 'Dados parciais',
+    thresholds: 'Alertas de cota baixa',
+    hint: 'A conta é sinalizada quando a cota restante de um dos períodos atinge o limite de alerta. O Hermes escolhe qual conta usar.',
+    save: 'Salvar alertas',
+    saved: 'Alertas salvos',
+    invalid: 'Digite porcentagens inteiras de 1 a 99.',
+    saveError: 'Não foi possível salvar as configurações. Tente novamente.',
+    alerts: count => count + (count === 1 ? ' alerta' : ' alertas'),
+    unavailableValue: 'Sem dados',
+    above: 'acima dos limites de alerta'
+  },
+  'zh-CN': {
+    name: '简体中文',
+    language: '语言',
+    auto: '跟随 Hermes',
+    heading: 'Codex 账户',
+    profile: '配置文件',
+    refresh: '刷新',
+    refreshing: '正在刷新…',
+    accounts: '管理账户',
+    account: '账户',
+    checking: '正在从 Hermes 读取 Codex 用量…',
+    empty: '请在 Hermes 中连接 Codex 账户以查看用量。',
+    failed: 'Hermes 未能获取最新用量，请重新刷新。',
+    missingOwner: '请在 Hermes 中选择配置文件以查看对应的账户。',
+    session: '5 小时',
+    weekly: '每周',
+    remaining: value => '剩余 ' + value,
+    resets: '重置时间',
+    ready: '高于提醒阈值',
+    low: '额度不足',
+    limited: '已受限',
+    unavailable: '需要登录',
+    unknown: '等待数据',
+    incomplete: '数据不完整',
+    thresholds: '低额度提醒',
+    hint: '任一周期的剩余额度达到提醒阈值时，系统会标记该账户。由 Hermes 决定使用哪个账户。',
+    save: '保存提醒',
+    saved: '提醒已保存',
+    invalid: '请输入 1 到 99 之间的整数百分比。',
+    saveError: '无法保存设置，请重试。',
+    alerts: count => count + ' 条提醒',
+    unavailableValue: '暂无数据',
+    above: '高于阈值'
+  },
+  ja: {
+    name: '日本語',
+    language: '言語',
+    auto: 'Hermes の言語に合わせる',
+    heading: 'Codex アカウント',
+    profile: 'プロファイル',
+    refresh: '更新',
+    refreshing: '更新中…',
+    accounts: 'アカウントを管理',
+    account: 'アカウント',
+    checking: 'Hermes から Codex の使用状況を取得中…',
+    empty: 'Hermes で Codex アカウントを接続すると、使用状況が表示されます。',
+    failed: '最新の使用状況を取得できませんでした。もう一度更新してください。',
+    missingOwner: 'Hermes でプロファイルを選択すると、アカウントが表示されます。',
+    session: '5 時間',
+    weekly: '週間',
+    remaining: value => '残り ' + value,
+    resets: 'リセット',
+    ready: '残量に余裕あり',
+    low: '残量わずか',
+    limited: '制限中',
+    unavailable: 'ログインが必要',
+    unknown: 'データ待ち',
+    incomplete: '一部のデータのみ',
+    thresholds: '残量アラート',
+    hint: 'いずれかの期間の残量がしきい値に達すると、そのアカウントにアラートが表示されます。使用するアカウントは Hermes が選択します。',
+    save: 'アラートを保存',
+    saved: 'アラートを保存しました',
+    invalid: '1 から 99 までの整数で割合を入力してください。',
+    saveError: '設定を保存できませんでした。もう一度お試しください。',
+    alerts: count => 'アラート ' + count + ' 件',
+    unavailableValue: 'データなし',
+    above: '残量に余裕あり'
+  },
+  ko: {
+    name: '한국어',
+    language: '언어',
+    auto: 'Hermes 언어 설정 따르기',
+    heading: 'Codex 계정',
+    profile: '프로필',
+    refresh: '새로고침',
+    refreshing: '새로고침 중…',
+    accounts: '계정 관리',
+    account: '계정',
+    checking: 'Hermes에서 Codex 사용량을 불러오는 중…',
+    empty: 'Hermes에서 Codex 계정을 연결하면 사용량을 확인할 수 있습니다.',
+    failed: '최신 사용량을 불러오지 못했습니다. 다시 새로고침해 주세요.',
+    missingOwner: 'Hermes에서 프로필을 선택하면 계정이 표시됩니다.',
+    session: '5시간',
+    weekly: '주간',
+    remaining: value => value + ' 남음',
+    resets: '초기화',
+    ready: '잔여량 충분',
+    low: '잔여량 부족',
+    limited: '사용 제한',
+    unavailable: '로그인 필요',
+    unknown: '데이터 대기 중',
+    incomplete: '일부 데이터만 표시',
+    thresholds: '잔여량 부족 알림',
+    hint: '두 기간 중 하나라도 잔여량이 기준치에 도달하면 해당 계정에 알림이 표시됩니다. 사용할 계정은 Hermes가 선택합니다.',
+    save: '알림 저장',
+    saved: '알림을 저장했습니다',
+    invalid: '1부터 99까지의 정수로 백분율을 입력하세요.',
+    saveError: '설정을 저장하지 못했습니다. 다시 시도해 주세요.',
+    alerts: count => '알림 ' + count + '개',
+    unavailableValue: '데이터 없음',
+    above: '잔여량 충분'
   }
+}
+
+function validLanguage(value) {
+  return typeof value === 'string' && (value === 'auto' || Object.hasOwn(messages, value))
+}
+
+function resolveLanguage(preference, appLocale) {
+  if (preference !== 'auto') return preference
+  const tag = String(appLocale || '').trim().replaceAll('_', '-').toLowerCase()
+  const [language] = tag.split('-')
+  if (language === 'pt') return 'pt-BR'
+  if (language === 'zh') return /^zh-(hant|tw|hk|mo)(-|$)/.test(tag) ? 'en' : 'zh-CN'
+  return Object.hasOwn(messages, language) ? language : 'en'
+}
+
+function LanguagePicker({ copy, preference, setLocale }) {
+  const [failed, setFailed] = useState(false)
+  return h('div', { className: 'grid min-w-0 gap-1' },
+    h(Select, { value: preference, onValueChange: value => setFailed(!setLocale(value)) },
+      h(SelectTrigger, { 'aria-label': copy.language, size: 'sm' }, h(SelectValue)),
+      h(SelectContent, null,
+        ...Object.entries(messages).map(([code, translation]) =>
+          h(SelectItem, { key: code, value: code, lang: code }, translation.name)
+        ),
+        h(SelectItem, { value: 'auto' }, copy.auto)
+      )
+    ),
+    failed && h('p', { role: 'alert', className: 'text-xs text-destructive' }, copy.saveError)
+  )
 }
 
 function readWindows(windows) {
@@ -232,16 +510,23 @@ function ResetTime({ copy, locale, reset }) {
   )
 }
 
+function formatBalance(left, locale) {
+  const tiny = left > 0 && left < 0.1
+  const fraction = (tiny ? 0.1 : left) / 100
+  const percent = fraction.toLocaleString(locale, { style: 'percent', maximumFractionDigits: 1 })
+  return tiny ? '<' + percent : percent
+}
+
 function Gauge({ copy, locale, name, label, reading, threshold }) {
   const left = reading?.remaining
   const low = left <= threshold
   const reset = reading?.reset
-  const percentage = left > 0 && left < 0.1 ? '<0.1' : left?.toLocaleString(locale, { maximumFractionDigits: 1 })
+  const percentage = reading && formatBalance(left, locale)
   const color = low ? 'var(--ui-status-warning)' : 'var(--ui-green)'
   return h('div', { className: 'grid min-w-0 gap-1.5' },
     h('div', { className: 'flex flex-wrap items-center justify-between gap-1 text-xs' },
       h('span', { className: 'text-muted-foreground' }, label),
-      h('strong', { className: 'tabular-nums' }, reading ? percentage + '% ' + copy.left : '—')
+      h('strong', { className: 'tabular-nums' }, reading ? copy.remaining(percentage) : '—')
     ),
     reading && h('div', {
       role: 'meter', 'aria-label': name + ' · ' + label, 'aria-valuemin': 0, 'aria-valuemax': 100,
@@ -272,9 +557,8 @@ function Account({ row, index, copy, locale, alerts }) {
   )
 }
 
-function Monitor({ ctx, owner, epoch, compact, copy, locale, setLocale }) {
+function Monitor({ ctx, owner, epoch, compact, copy, locale, picker }) {
   const { query, accounts, alerts, save, attention, above } = useMonitor(ctx, owner, epoch)
-  const [languageError, setLanguageError] = useState(false)
   const total = accounts.length
   const summary = above + '/' + total + ' ' + copy.above
   const status = attention > 0 ? copy.alerts(attention) : summary
@@ -285,27 +569,25 @@ function Monitor({ ctx, owner, epoch, compact, copy, locale, setLocale }) {
 
   if (compact) {
     return h('button', {
-      type: 'button', className: 'inline-flex items-center gap-1 text-xs tabular-nums',
+      type: 'button', lang: locale, className: 'inline-flex items-center gap-1 text-xs tabular-nums',
       title: TITLE + ' · ' + owner.profile + ' · ' + (message || status),
       onClick: () => host.navigate(pluginSettingsHref(ID + ':accounts'))
     }, 'Codex ', message ? '—' : status)
   }
 
-  return h('div', { className: 'mx-auto grid max-w-3xl gap-3 py-4' },
+  return h('div', { lang: locale, className: 'mx-auto grid max-w-3xl gap-3 py-4' },
     h('div', { className: 'flex flex-wrap items-center justify-between gap-3' },
       h('div', { className: 'grid min-w-0 gap-1' },
         h('h2', { className: 'text-lg font-semibold text-foreground' }, copy.heading),
         h('span', { className: 'truncate text-xs text-muted-foreground' }, copy.profile + ' · ' + owner.profile)
       ),
-      h('div', { className: 'flex flex-wrap gap-2' },
-        h(Button, { size: 'sm', variant: 'ghost', onClick: () => setLanguageError(!setLocale(locale === 'vi' ? 'en' : 'vi')) },
-          locale === 'vi' ? 'English' : 'Tiếng Việt'),
+      h('div', { className: 'flex min-w-0 flex-wrap items-center gap-2' },
+        picker,
         h(Button, { size: 'sm', variant: 'outline', disabled: query.isFetching, onClick: () => query.refetch() },
           h(icons.RefreshCw, { className: 'size-3.5', 'aria-hidden': true }), query.isFetching ? copy.refreshing : copy.refresh),
         h(Button, { size: 'sm', variant: 'secondary', onClick: () => host.navigate('/settings?tab=providers&pview=accounts') }, copy.accounts)
       )
     ),
-    languageError && h('p', { role: 'alert' }, copy.saveError),
     message ? h('p', { role: 'status', className: 'py-4 text-sm text-muted-foreground' }, message) :
       h('div', { className: 'flex flex-wrap items-center gap-2', role: 'status' },
         h(Badge, { variant: 'default' }, summary),
@@ -319,12 +601,15 @@ function Monitor({ ctx, owner, epoch, compact, copy, locale, setLocale }) {
 function Surface({ ctx, compact }) {
   const owner = useValue(host.state.focusedSessionOwner)
   const epoch = useGatewayActivationEpoch()
-  const language = useI18n().locale?.startsWith('vi') ? 'vi' : 'en'
-  const [preference, setLocale] = usePreference(ctx, 'language', null, value => value === 'en' || value === 'vi')
-  const locale = preference || language
+  const [savedLanguage, setLocale] = usePreference(ctx, 'language', 'en', validLanguage)
+  const preference = savedLanguage ?? 'en'
+  const locale = resolveLanguage(preference, useI18n()?.locale)
   const copy = messages[locale]
-  if (!owner?.connectionId || !owner.profile) return compact ? null : h('p', { role: 'status' }, copy.missingOwner)
-  return h(Monitor, { key: JSON.stringify([owner.connectionId, owner.profile, epoch]), ctx, owner, epoch, compact, copy, locale, setLocale })
+  const picker = !compact && h(LanguagePicker, { copy, preference, setLocale })
+  if (!owner?.connectionId || !owner.profile) {
+    return compact ? null : h('div', { lang: locale, className: 'grid gap-3' }, picker, h('p', { role: 'status' }, copy.missingOwner))
+  }
+  return h(Monitor, { key: JSON.stringify([owner.connectionId, owner.profile, epoch]), ctx, owner, epoch, compact, copy, locale, picker })
 }
 
 export default {
