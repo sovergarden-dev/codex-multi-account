@@ -17,7 +17,7 @@ jobs:
       - name: Install Desktop test dependencies
         run: npm install --ignore-scripts --no-audit --no-fund --no-save --no-package-lock react@19.2.8 react-dom@19.2.8 jsdom@26.1.0 @tanstack/react-query@5.101.4
       - name: Exercise Desktop in React
-        run: node --experimental-vm-modules --test tests/desktop.test.cjs
+        run: node --experimental-vm-modules --test tests/desktop.test.cjs tests/market.test.cjs
 
   validate-and-test:
     strategy:
@@ -58,7 +58,9 @@ jobs:
 
       - name: Check Desktop plugin JavaScript syntax
         working-directory: codex-multi-account
-        run: node --check desktop/plugin.js
+        run: |
+          node --check desktop/plugin.js
+          node --check market/codex-multi-account-monitor/desktop/plugin.js
 
       - name: Run Ruff lint
         working-directory: codex-multi-account

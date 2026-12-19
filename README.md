@@ -2,6 +2,8 @@
 
 Unified Hermes Agent + Desktop plugin to connect, monitor, rotate, redeem banked resets, and pin multiple ChatGPT / OpenAI Codex OAuth subscriptions (`Plus`, `Pro`, `Team`, `Enterprise`) directly inside Hermes's native `credential_pool["openai-codex"]` with zero external proxy processes and zero duplicated OAuth secrets.
 
+For a read-only Desktop view, use Codex Multi-Account Monitor in `market/codex-multi-account-monitor`. It shows balances and alerts through the Hermes SDK. The instructions below apply to the full plugin at the repository root.
+
 ## Features
 
 1. **Multi-Account OAuth Sign-In (`Settings > Plugins > Codex Multi-Account` & `hermes codex-pool login`)**
@@ -102,7 +104,7 @@ python tests/test_codex_multi_account.py
 For Desktop, use Node.js 22 and the pinned test dependencies in the [Desktop job](.github/workflows/ci.yml). The tests mount the plugin in React with a simulated Hermes SDK and synthetic accounts.
 
 ```powershell
-node --experimental-vm-modules --test tests/desktop.test.cjs
+node --experimental-vm-modules --test tests/desktop.test.cjs tests/market.test.cjs
 ```
 
 The concurrent move and removal tests cover a Hermes integration detail. The plugin supplies ID-based updates to `persist_pool_entries`, which reads the iterable under the credential store lock in the tested versions. A public Hermes operation to update a row by ID under that lock would remove this dependency.

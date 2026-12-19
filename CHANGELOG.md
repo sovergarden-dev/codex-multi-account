@@ -4,6 +4,11 @@ All notable changes to the **Codex Multi-Account** plugin are documented in this
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Add Codex Multi-Account Monitor as an independent Desktop package for the Hermes catalog. It uses the focused profile’s model inventory to display per-account usage and local threshold alerts in English and Vietnamese.
+
 ## [1.6.3] - 2026-12-17
 
 ### Added

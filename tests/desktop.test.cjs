@@ -1172,7 +1172,7 @@ test('RedeemResetDialog allows unforced confirm when quota.quota_exhausted is tr
 
 test('Desktop EN and VI message dictionaries keep full key parity excluding locale-specific quotaErrors entries', () => {
   const entry = fs.readFileSync(path.join(__dirname, '..', 'desktop', 'plugin.js'), 'utf8')
-  const match = entry.match(/const MESSAGES = (\{[\s\S]*?\n\})\n/)
+  const match = entry.match(/const MESSAGES = (\{[\s\S]*?\r?\n\})\r?\n/)
   assert.ok(match, 'MESSAGES definition found')
   const messages = vm.runInNewContext('(' + match[1] + ')')
   const collectKeys = (obj, prefix = '') => Object.keys(obj).sort().flatMap(key => {
