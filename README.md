@@ -1,8 +1,21 @@
 # Codex Multi-Account (`codex-multi-account`)
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Hermes Plugin Catalog](https://img.shields.io/badge/Hermes%20Catalog-codex--multi--account--monitor-blueviolet.svg)](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/codex-multi-account-monitor.yaml)
+[![CI](https://github.com/sovergarden-dev/codex-multi-account/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sovergarden-dev/codex-multi-account/actions/workflows/ci.yml)
+
+![Codex Multi-Account banner](assets/banner.webp)
+
 Unified Hermes Agent + Desktop plugin to connect, monitor, rotate, redeem banked resets, and pin multiple ChatGPT / OpenAI Codex OAuth subscriptions (`Plus`, `Pro`, `Team`, `Enterprise`) directly inside Hermes's native `credential_pool["openai-codex"]` with zero external proxy processes and zero duplicated OAuth secrets.
 
-For a read-only Desktop view, use Codex Multi-Account Monitor in `market/codex-multi-account-monitor`. It shows balances and alerts through the Hermes SDK. The instructions below apply to the full plugin at the repository root.
+### Choose Your Edition
+
+| Edition | Best for | Install |
+| --- | --- | --- |
+| **Codex Multi-Account Monitor** *(read-only, official Hermes Marketplace)* | Side-by-side 5h/weekly quota bars, local reset times, low-quota alerts, 9 UI languages ([details](market/codex-multi-account-monitor/README.md)) | `hermes plugins install codex-multi-account-monitor` *(or Hermes Desktop Marketplace)* |
+| **Codex Multi-Account** *(full plugin, repo root)* | Multi-account OAuth login/import, quota-aware failover, per-account `codex-<seat>` virtual providers, Auto-ping & banked reset redemption | See [Installation & Sync](#installation--sync) below |
+
+![Codex Multi-Account Monitor preview](market/codex-multi-account-monitor/assets/accounts.png)
 
 ## Features
 
